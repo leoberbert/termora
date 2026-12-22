@@ -1,0 +1,2 @@
+# termora
+Your terminal. Reimagined.
