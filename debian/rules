@@ -1,6 +1,6 @@
 #!/usr/bin/make -f
 
-export DESTDIR = debian/cosmic-term
+export DESTDIR = debian/termora
 export VENDOR ?= 1
 
 %:

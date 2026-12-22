@@ -410,6 +410,7 @@ impl Default for PasswordManager {
 }
 
 mod store {
+    use crate::identity::{APP_ID, APP_NAME};
     use std::string::FromUtf8Error;
 
     use thiserror::Error;
@@ -430,7 +431,7 @@ mod store {
         let collection = ss.get_default_collection().await?;
 
         let mut attributes = std::collections::HashMap::new();
-        attributes.insert("application", "com.system76.CosmicTerm");
+        attributes.insert("application", APP_ID);
 
         let search_items = collection.search_items(attributes).await?;
 
@@ -453,10 +454,10 @@ mod store {
         let collection = ss.get_default_collection().await?;
 
         let mut attributes = std::collections::HashMap::new();
-        attributes.insert("application", "com.system76.CosmicTerm");
+        attributes.insert("application", APP_ID);
         attributes.insert("identifier", &identifier);
 
-        let label = format!("CosmicTerm - {}", identifier);
+        let label = format!("{APP_NAME} - {identifier}");
 
         collection
             .create_item(&label, attributes, password.as_bytes(), true, "text/plain")
@@ -469,7 +470,7 @@ mod store {
         let collection = ss.get_default_collection().await?;
 
         let mut attributes = std::collections::HashMap::new();
-        attributes.insert("application", "com.system76.CosmicTerm");
+        attributes.insert("application", APP_ID);
         attributes.insert("identifier", &identifier);
 
         let search_items = collection.search_items(attributes).await?;
@@ -486,7 +487,7 @@ mod store {
         let collection = ss.get_default_collection().await?;
 
         let mut attributes = std::collections::HashMap::new();
-        attributes.insert("application", "com.system76.CosmicTerm");
+        attributes.insert("application", APP_ID);
         attributes.insert("identifier", &identifier);
 
         let search_items = collection.search_items(attributes).await?;

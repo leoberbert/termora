@@ -1,3 +1,9 @@
+termora (1.12.0) UNRELEASED; urgency=medium
+
+  * Package Termora separately from COSMIC Terminal.
+
+ -- Leonardo Berbert <leo4berbert@gmail.com>  Tue, 22 Dec 2026 09:57:53 -0300
+
 cosmic-term (1.12.0) noble; urgency=medium
 
   * Epoch 1.12.0 version update

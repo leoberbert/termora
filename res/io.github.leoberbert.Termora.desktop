@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Termora
+Comment=Terminal emulator derived from COSMIC Terminal
+Exec=termora
+Terminal=false
+Type=Application
+StartupNotify=true
+Icon=io.github.leoberbert.Termora
+StartupWMClass=io.github.leoberbert.Termora
+Categories=System;TerminalEmulator;
+Keywords=Command;Shell;Terminal;CLI;

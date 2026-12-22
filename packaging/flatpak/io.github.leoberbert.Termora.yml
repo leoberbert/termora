@@ -1,0 +1,41 @@
+# Flatpak build of Termora. Shells, ssh and sftp run on the host through
+# flatpak-spawn (see src/host.rs), so the sandbox needs the Flatpak portal.
+app-id: io.github.leoberbert.Termora
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: termora
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # Host devpts: host programs resolve the terminal name (tty, tmux, utmp).
+  - --device=all
+  # Terminals, ssh and sftp run on the host: this is a full sandbox escape by
+  # design, like every terminal emulator on Flatpak.
+  - --talk-name=org.freedesktop.Flatpak
+  # Passwords and passphrases in the Secret Service.
+  - --talk-name=org.freedesktop.secrets
+  # SFTP downloads (progress and removal of cancelled partial files).
+  - --filesystem=xdg-download
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: termora
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/termora/cargo
+    build-commands:
+      # dist tarball: sources plus vendor.tar (.cargo/config.toml and vendor/).
+      - tar xf vendor.tar
+      - cargo build --release --frozen --offline
+      - install -Dm0755 target/release/termora /app/bin/termora
+      - install -Dm0644 target/xdgen/io.github.leoberbert.Termora.desktop /app/share/applications/io.github.leoberbert.Termora.desktop
+      - install -Dm0644 target/xdgen/io.github.leoberbert.Termora.metainfo.xml /app/share/metainfo/io.github.leoberbert.Termora.metainfo.xml
+      - for size in res/icons/hicolor/*; do install -Dm0644 "$size/apps/io.github.leoberbert.Termora.svg" "/app/share/icons/hicolor/${size##*/}/apps/io.github.leoberbert.Termora.svg"; done
+    sources:
+      - type: archive
+        path: ../../dist/termora-1.12.0-vendored.tar.gz

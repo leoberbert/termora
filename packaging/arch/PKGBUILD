@@ -1,0 +1,39 @@
+# Maintainer: Leonardo Berbert <leo4berbert@gmail.com>
+pkgname=termora
+pkgver=1.12.0
+pkgrel=1
+pkgdesc='Terminal emulator with SSH session management, derived from COSMIC Terminal'
+arch=(x86_64 aarch64)
+url='https://github.com/leoberbert/termora'
+license=(GPL-3.0-only)
+depends=(gcc-libs glibc libglvnd libx11 libxcb libxi libxkbcommon libxkbcommon-x11 openssh vulkan-icd-loader wayland)
+makedepends=(cargo git just)
+optdepends=('gnome-keyring: store SSH passwords and passphrases (any Secret Service provider works)'
+            'noto-fonts: default interface and terminal fonts')
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  just build-release --frozen
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  just rootdir="$pkgdir" install
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

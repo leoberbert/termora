@@ -2,9 +2,8 @@ name: Rust Checks
 
 on:
   push:
-    branches: [master]
+    branches: [main, foundation]
   pull_request:
-    branches: [master]
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,7 +42,7 @@ jobs:
           components: clippy
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   test:
     name: Test
@@ -63,4 +62,4 @@ jobs:
           components: clippy
 
       - name: Run Tests
-        run: cargo test --all-targets --all-features
+        run: cargo test --locked --release --all-targets --all-features

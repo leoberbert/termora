@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.leoberbert.Termora</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.leoberbert">
+    <name>Termora contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/leoberbert/termora</url>
+  <url type="bugtracker">https://github.com/leoberbert/termora/issues</url>
+  <name>Termora</name>
+  <summary>Terminal emulator derived from COSMIC Terminal</summary>
+  <description>
+    <p>Termora is an independent Linux terminal emulator derived from System76's COSMIC Terminal. It retains the upstream terminal engine, tabs, split panes and configurable keyboard shortcuts.</p>
+  </description>
+  <keywords>
+    <keyword>Command</keyword>
+    <keyword>Shell</keyword>
+    <keyword>Terminal</keyword>
+    <keyword>CLI</keyword>
+  </keywords>
+  <launchable type="desktop-id">io.github.leoberbert.Termora.desktop</launchable>
+  <provides>
+    <binaries>
+      <binary>termora</binary>
+    </binaries>
+  </provides>
+</component>

@@ -1,19 +1,23 @@
-Source: cosmic-term
-Section: admin
+Source: termora
+Section: x11
 Priority: optional
-Maintainer: Jeremy Soller <jeremy@system76.com>
+Maintainer: Leonardo Berbert <leo4berbert@gmail.com>
 Build-Depends:
     debhelper-compat (=13),
     git,
     just (>= 1.13.0),
     pkg-config,
-    rust-all,
+    cargo (>= 1.93) | rust-all,
     libxkbcommon-dev,
 Standards-Version: 4.6.2
-Homepage: https://github.com/pop-os/cosmic-term
+Homepage: https://github.com/leoberbert/termora
 
-Package: cosmic-term
+Package: termora
 Architecture: amd64 arm64
-Depends: ${misc:Depends}, ${shlibs:Depends}
+Depends: ${misc:Depends}, ${shlibs:Depends}, openssh-client, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-xcb1, libxi6, libegl1, libvulkan1
+Recommends: gnome-keyring | kwalletmanager, fonts-noto-mono
 Provides: x-terminal-emulator
-Description: COSMIC Terminal
+Description: Terminal emulator with SSH session management
+ Termora is a terminal emulator derived from COSMIC Terminal with saved
+ sessions, OpenSSH connections, tunnels, SFTP and broadcast. Secrets are
+ kept only in the Secret Service.

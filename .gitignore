@@ -9,3 +9,5 @@
 /.direnv/
 /.idea/
 nohup.out
+/dist
+/vendor.tar

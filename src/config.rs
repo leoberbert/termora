@@ -2,6 +2,7 @@
 
 use cosmic::{
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
+    cosmic_theme::Density,
     theme,
 };
 use cosmic_text::{Metrics, Stretch, Weight};
@@ -22,6 +23,11 @@ pub enum AppTheme {
     Dark,
     Light,
     System,
+    Graphite,
+    Obsidian,
+    Nordic,
+    Carbon,
+    Paper,
 }
 
 impl AppTheme {
@@ -38,8 +44,25 @@ impl AppTheme {
                 t
             }
             Self::System => theme::system_preference(),
+            Self::Graphite => crate::design::GRAPHITE.theme(),
+            Self::Obsidian => crate::design::OBSIDIAN.theme(),
+            Self::Nordic => crate::design::NORDIC.theme(),
+            Self::Carbon => crate::design::CARBON.theme(),
+            Self::Paper => crate::design::PAPER.theme(),
         }
     }
+
+    /// Order of the settings list (after "match desktop", dark and light).
+    pub const ALL: [Self; 8] = [
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::Graphite,
+        Self::Obsidian,
+        Self::Nordic,
+        Self::Carbon,
+        Self::Paper,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -241,6 +264,10 @@ pub struct Config {
     pub default_profile: Option<ProfileId>,
     #[serde(default)]
     pub shortcuts_custom: Shortcuts,
+    #[serde(default)]
+    pub show_sessions: bool,
+    #[serde(default)]
+    pub density: Density,
 }
 
 impl Default for Config {
@@ -267,11 +294,18 @@ impl Default for Config {
             use_bright_bold: false,
             default_profile: None,
             shortcuts_custom: Shortcuts::default(),
+            show_sessions: false,
+            density: Density::Standard,
         }
     }
 }
 
 impl Config {
+    /// Interface theme with the chosen density applied.
+    pub fn ui_theme(&self) -> theme::Theme {
+        crate::design::with_density(self.app_theme.theme(), self.density)
+    }
+
     pub fn color_schemes(
         &self,
         color_scheme_kind: ColorSchemeKind,
@@ -294,8 +328,12 @@ impl Config {
 
     pub fn color_scheme_kind(&self, system_theme: &theme::Theme) -> ColorSchemeKind {
         match self.app_theme {
-            AppTheme::Dark => ColorSchemeKind::Dark,
-            AppTheme::Light => ColorSchemeKind::Light,
+            AppTheme::Dark
+            | AppTheme::Graphite
+            | AppTheme::Obsidian
+            | AppTheme::Nordic
+            | AppTheme::Carbon => ColorSchemeKind::Dark,
+            AppTheme::Light | AppTheme::Paper => ColorSchemeKind::Light,
             AppTheme::System => {
                 if system_theme.theme_type.is_dark() {
                     ColorSchemeKind::Dark

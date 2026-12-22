@@ -3,7 +3,8 @@ name: Validate .desktop files
 on:
   push:
     branches:
-      - master
+      - main
+      - foundation
   pull_request:
 
 jobs:

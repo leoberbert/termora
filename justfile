@@ -1,5 +1,5 @@
-name := 'cosmic-term'
-export APPID := 'com.system76.CosmicTerm'
+name := 'termora'
+export APPID := 'io.github.leoberbert.Termora'
 
 rootdir := ''
 prefix := '/usr'
@@ -60,7 +60,7 @@ dev *args:
 
 # Run with debug logs
 run *args:
-    env RUST_LOG=cosmic_term=debug RUST_BACKTRACE=full cargo run --release {{args}}
+    env RUST_LOG=termora=debug RUST_BACKTRACE=full cargo run --release {{args}}
 
 # Installs files
 install:
@@ -73,7 +73,10 @@ install:
 
 # Uninstalls installed files
 uninstall:
-    rm {{bin-dst}}
+    rm -f "{{bin-dst}}" "{{desktop-dst}}" "{{metainfo-dst}}"
+    for size in {{icons-src}}/*; do \
+        rm -f "{{icons-dst}}/${size##*/}/apps/{{APPID}}.svg"; \
+    done
 
 # Vendor dependencies locally
 vendor:
@@ -99,3 +102,16 @@ vendor:
 vendor-extract:
     rm -rf vendor
     tar pxf vendor.tar
+
+# Source tarball with vendored crates for offline package builds: dist/termora-VERSION-vendored.tar.gz
+dist:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+    name="{{name}}-$version"
+    just vendor
+    mkdir -p dist
+    { git ls-files -co --exclude-standard | grep -v '^dist/'; echo vendor.tar; } \
+        | tar --transform "s,^,$name/," -czf "dist/$name-vendored.tar.gz" -T -
+    rm -f vendor.tar
+    echo "dist/$name-vendored.tar.gz"

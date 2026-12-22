@@ -1,0 +1,106 @@
+name: Release
+
+# Tag vX.Y.Z (matching Cargo.toml) to build every package and attach them to a
+# draft GitHub release. Manual runs build the same artifacts without releasing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dist:
+    name: Source tarball (vendored)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - name: Check tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "${GITHUB_REF_NAME}"
+      - run: just dist
+      - uses: actions/upload-artifact@v4
+        with: {name: dist, path: dist/*.tar.gz}
+
+  deb:
+    name: Debian/Ubuntu (.deb)
+    needs: dist
+    runs-on: ubuntu-latest
+    # Oldest supported glibc: packages built here install on Ubuntu 24.04+ and Debian 13+.
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - run: packaging/ci/build-deb.sh dist/*.tar.gz out
+      - uses: actions/upload-artifact@v4
+        with: {name: deb, path: out/*.deb}
+
+  rpm:
+    name: Fedora (.rpm)
+    needs: dist
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - run: packaging/ci/build-rpm.sh dist/*.tar.gz out
+      - uses: actions/upload-artifact@v4
+        with: {name: rpm, path: out/*.rpm}
+
+  arch:
+    name: Arch Linux (.pkg.tar.zst)
+    needs: dist
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - run: packaging/ci/build-arch.sh dist/*.tar.gz out
+      - uses: actions/upload-artifact@v4
+        with: {name: arch, path: out/*.pkg.tar.zst}
+
+  flatpak:
+    name: Flatpak bundle
+    needs: dist
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
+        with:
+          bundle: termora.flatpak
+          manifest-path: packaging/flatpak/io.github.leoberbert.Termora.yml
+          cache: false
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [dist, deb, rpm, arch, flatpak]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: artifacts}
+      - name: Checksums
+        run: cd artifacts && find . -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' -o -name '*.flatpak' \) -exec sha256sum {} + | sed 's, \./[^/]*/,  ,' > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.deb
+            artifacts/**/*.rpm
+            artifacts/**/*.pkg.tar.zst
+            artifacts/**/*.flatpak
+            artifacts/SHA256SUMS

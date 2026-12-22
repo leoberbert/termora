@@ -337,6 +337,10 @@ impl Terminal {
         )));
 
         let window_id = 0;
+        let mut options = options;
+        if options.shell.is_none() {
+            options.shell = crate::host::default_shell(&options.env);
+        }
         let pty = tty::new(&options, size.into(), window_id)?;
         #[cfg(not(windows))]
         let shell_pid = Some(pty.child().id());
@@ -454,6 +458,11 @@ impl Terminal {
 
     pub fn input_no_scroll<I: Into<Cow<'static, [u8]>>>(&self, input: I) {
         self.notifier.notify(input);
+    }
+
+    /// Pid of the process started in the PTY.
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.shell_pid
     }
 
     pub fn working_directory(&self) -> Option<PathBuf> {

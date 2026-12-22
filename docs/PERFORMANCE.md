@@ -1,0 +1,208 @@
+# Baseline do COSMIC Terminal original
+
+Revisão `82c36f04fb0c6f1121947234a0682dab4ee7dd16`, `cosmic-term 1.12.0`. Checkout destacável, `Cargo.lock` original e sem alterações no código. Linux x86_64, Rust/Cargo 1.100.1, Xeon E5-2640 v3, NVIDIA RTX 3060 (driver 620.85.02), niri 26.04 sob Wayland. O X11 observado é **Xwayland no niri**, não Xorg. Binário release: 61.464.384 bytes, sem stripping adicional por esta análise.
+
+## Build e testes
+
+| Comando | Resultado observado |
+|---|---|
+| `cargo build --locked --release -j 8` | Build original concluído, 4 min 56 s |
+| `cargo test --locked --release --all-targets --all-features -j 8` | 12 passaram, 0 falharam: scroll/autoscroll e desenho de bordas/divisores |
+| `target/release/cosmic-term --version` | `cosmic-term 1.12.0` |
+
+Os testes acima não cobrem a interface profissional, rede ou portabilidade. Tempos de compilação são resultados deste host/cache, não metas.
+
+## Startup, idle e saída PTY
+
+Cada célula tem **mediana [mín.–máx.]**. Um processo, uma janela e um PTY por rodada. CPU é porcentagem de **um núcleo**, arredondada pela resolução do contador do kernel; `0` não implica CPU literalmente nula.
+
+| Ambiente e renderer forçado | Rodadas | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY até título final (ms) | CPU do app no lote (ms) | RSS após lote (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wayland, `wgpu` | 5 | 585 [551–809] | 222,7 [221,8–222,7] | 0,0 [0,0–0,5] | 127 [96–155] | 150 [130–170] | 253,3 [252,3–253,4] |
+| Wayland, `tiny-skia` | 3 | 157 [145–166] | 45,7 [45,6–45,9] | 0,0 [0,0–0,0] | 124 [122–155] | 160 [150–190] | 76,0 [76,0–76,3] |
+| Xwayland, `wgpu` | 3 | 575 [569–666] | 183,5 [183,5–184,0] | 0,0 [0,0–0,5] | 99 [99–104] | 120 [100–120] | 214,2 [214,1–214,5] |
+
+**Protocolo para repetir:** lançar `cosmic-term --no-daemon -e /bin/sh -c '<programa de teste>'` em `dbus-run-session`, com diretórios `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` e `XDG_STATE_HOME` novos a cada rodada. Manter `XDG_RUNTIME_DIR` para alcançar o compositor. Remover `DISPLAY` para Wayland ou `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` para Xwayland; fixar `ICED_BACKEND=wgpu` ou `tiny-skia`. O shell verifica `isatty` na entrada/saída e `TERM=xterm-256color`, e publica um título OSC 0 único. Relógio monotônico da criação do processo à primeira leitura do título via `niri msg --json windows` (filtrada por PID) ou `xprop -name` (título único); amostragem com pausa de 15 ms. Após 300 ms de acomodação, amostrar `/proc/<pid>/status` (`VmRSS`) e `/proc/<pid>/stat` (`utime+stime`) nos extremos de 2 s de idle. Por FIFO, iniciar 12 mil linhas ASCII com número em ANSI e payload fixo; terminar com segundo OSC 0, observar o título e repetir leitura de contadores. Por FIFO, pedir saída e confirmar código zero e desaparecimento do PID do filho. O tempo do lote inclui a observação do título, **não** é latência de entrada nem tempo de apresentação do último frame.
+
+Nas 11 rodadas, o shell recebeu PTY, a janela refletiu ambos os títulos e app/filho encerraram. Em uma sonda adicional no Wayland, o mesmo fluxo funcionou com um **bus privado sem autoativação de serviços**, sem daemon COSMIC, portal ou Secret Service naquele bus. Em 40 lotes de 4 mil linhas, com pausas de 50 ms, foram 3.112 ms até o título final e 1.460 ms de CPU do app. `nvidia-smi pmon -s um -c 2` identificou o PID do terminal com **41 MB de VRAM** nas duas amostras; o driver não retornou porcentagem de utilização. Isso confirma o caminho GPU nesse ensaio, não mede ocupação nem implica GPU sempre ativa no modo padrão. A sonda foi encerrada sem filho remanescente.
+
+## Fase 1 — identidade independente
+
+Medido no mesmo host e protocolo, na mesma sessão, com o binário `termora` (sem alteração em PTY, renderer ou eventos) alternado com o `/usr/bin/cosmic-term` 1.12.0 instalado como referência contemporânea. Mediana [mín.–máx.].
+
+| Binário · ambiente | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) | RSS após lote (MiB) |
+|---|---:|---:|---:|---:|---:|
+| termora · Wayland `wgpu` (n=5) | 578 [552–874] | 222,1 [221,1–222,9] | 0,0 [0,0–0,5] | 125 [96–148] | 252,8 [252,1–253,6] |
+| cosmic-term · Wayland `wgpu` (n=5) | 597 [546–626] | 221,5 [219,7–221,5] | 0,0 [0,0–0,5] | 125 [101–128] | 252,1 [250,4–252,3] |
+| termora · Wayland `tiny-skia` (n=3) | 173 [148–178] | 45,9 [45,6–45,9] | 0,0 | 129 [126–130] | 76,2 [76,0–76,2] |
+| cosmic-term · Wayland `tiny-skia` (n=3) | 153 [149–158] | 44,2 [44,2–44,5] | 0,0 | 126 [125–129] | 74,7 [74,6–74,9] |
+| termora · Xwayland `wgpu` (n=3) | 579 [574–609] | 183,0 [182,4–183,9] | 0,0 | 113 [111–115] | 213,6 [213,0–214,5] |
+| cosmic-term · Xwayland `wgpu` (n=3) | 587 [576–625] | 182,7 [182,7–183,0] | 0,0 | 112 [88–114] | 213,4 [213,3–213,6] |
+
+| Etapa | Duração |
+|---|---|
+| `cargo build --locked --release -j 8`, cache frio de crates e alvo novo | 4 min 29 s (baseline original: 4 min 56 s) |
+| Rebuild incremental após ajuste do script de build | 27,7 s |
+| `cargo test --locked --release --all-targets --all-features` (12 testes) | ≈ 5 s com o alvo já compilado |
+| `cargo clippy --locked --all-targets --all-features -- -D warnings` (perfil dev, alvo novo) | 65 s, sem avisos |
+| `cargo fmt --all -- --check` | aprovado |
+| Sonda de coexistência, 3 cenários com 2 aplicativos simultâneos | 5,4 s |
+
+Conclusão: sem regressão mensurável. A única diferença observada além da dispersão é +1,4 a +1,5 MiB de RSS no backend de software, contra um binário do sistema compilado separadamente; não foi atribuída a uma causa e deve ser revisitada se se repetir. Encerramento limpo (código 0, sem filho restante) em todas as 22 rodadas; `exit_ms` tem resolução de ~50 ms.
+
+## Fase 2 — gerenciador de sessões
+
+Mesmo protocolo e host; as três variantes foram intercaladas rodada a rodada. `termora` usa o painel oculto (padrão) e catálogo vazio; `termora-panel-1000` abre com o painel visível e um catálogo de 1.000 sessões em 50 pastas (2 níveis). Referência: `/usr/bin/cosmic-term` 1.12.0. Mediana [mín.–máx.].
+
+| Caso · ambiente | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term · Wayland `wgpu` (n=5) | 570 [554–822] | 221,5 [220,2–221,7] | 0,0 [0,0–1,0] | 122 [103–148] |
+| termora · Wayland `wgpu` (n=5) | 599 [582–634] | 223,4 [223,1–223,8] | 0,5 [0,0–1,0] | 128 [99–150] |
+| termora + painel 1.000 · Wayland `wgpu` (n=5) | 614 [593–653] | 230,5 [229,6–230,8] | 0,0 [0,0–0,5] | 101 [96–126] |
+| cosmic-term · Wayland `tiny-skia` (n=3) | 145 [145–155] | 44,5 [44,5–44,6] | 2,0 [1,0–2,5] | 124 [108–127] |
+| termora · Wayland `tiny-skia` (n=3) | 160 [150–164] | 46,4 [46,3–46,5] | 2,0 [1,5–2,5] | 127 [122–130] |
+| termora + painel 1.000 · Wayland `tiny-skia` (n=3) | 204 [202–204] | 53,7 [53,6–53,8] | 2,0 [1,5–2,0] | 97 [96–123] |
+| cosmic-term · Xwayland `wgpu` (n=3) | 537 [536–665] | 182,7 [182,7–182,8] | 0,0 | 114 [112–132] |
+| termora · Xwayland `wgpu` (n=3) | 560 [545–570] | 184,5 [184,3–185,1] | 0,0 | 109 [108–124] |
+| termora + painel 1.000 · Xwayland `wgpu` (n=3) | 596 [587–613] | 192,5 [191,6–192,7] | 0,0 | 107 [66–107] |
+
+| Etapa | Duração |
+|---|---|
+| `cargo build --locked --release` incremental (só `termora`) | 32 s; a primeira compilação com `rusqlite`/SQLite embutido foi 2 min 3 s |
+| `cargo test --locked --release --all-targets --all-features` (24 testes, alvo compilado) | 6 s; 0,01 s de execução |
+| `cargo clippy -D warnings` | sem avisos |
+| Micro-benchmark `perf_rows_large_catalog` (10.000 sessões, 200 pastas, release) | 3,3 ms por cálculo da árvore; 3,8 ms com filtro (antes da otimização: 23,6 ms com filtro) |
+| Binário release | 64,9 MB (Fase 1: 61,5 MB) |
+
+Leitura dos números:
+
+- **Painel oculto:** janela e lote PTY ficam dentro da dispersão da referência. RSS em repouso +1,9 MiB (`wgpu`) e +1,9 MiB (`tiny-skia`) acima do cosmic-term; na Fase 1 a diferença era +0,6 a +1,4 MiB. Uma primeira versão abria o SQLite já na inicialização e custava +4,3 MiB; passou a abrir o banco somente quando o painel é exibido. O restante não foi atribuído; o binário cresceu 3,4 MB, principalmente pelo SQLite embutido.
+- **Painel visível com 1.000 sessões:** +15 a +60 ms até a janela (carga do catálogo e construção dos widgets) e +7 a +8 MiB de RSS. O lote PTY ficou igual ou menor e o RSS depois do lote é menor, porque o painel estreita o terminal (menos colunas no scrollback); não comparar essa linha com as outras.
+- **Custo por quadro:** a árvore é recalculada só quando catálogo, filtro ou expansão mudam. Calcular a árvore a cada `view`, como na primeira versão, custaria cerca de 3 ms por quadro com 10.000 sessões.
+- **`tiny-skia` em Xwayland:** tanto o cosmic-term instalado quanto o termora abortam ("Visual 0x70 does not use softbuffer's pixel format") neste host; problema do backend de software do upstream, não medido.
+
+## Fase 3 — conexões SSH
+
+Mesmo host. Baseline de interface intercalada rodada a rodada com `/usr/bin/cosmic-term` 1.12.0, binário com SSH, painel oculto. Mediana [mín.–máx.].
+
+| Caso · ambiente | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) | RSS após lote (MiB) |
+|---|---:|---:|---:|---:|---:|
+| cosmic-term · Wayland `wgpu` (n=10) | 579 [547–840] | 221,5 [220,7–221,8] | 0,0 [0,0–0,5] | 122 [93–129] | 252,1 [251,4–252,5] |
+| termora · Wayland `wgpu` (n=10) | 569 [556–612] | 223,7 [223,2–223,9] | 0,0 | 126 [96–145] | 254,3 [253,8–254,6] |
+| cosmic-term · Wayland `tiny-skia` (n=3) | 152 [149–155] | 44,6 [44,5–44,7] | 0,0 [0,0–0,5] | 126 [103–127] | 74,9 [74,9–75,0] |
+| termora · Wayland `tiny-skia` (n=3) | 169 [168–175] | 46,8 [46,6–46,8] | 0,0 [0,0–0,5] | 124 [124–137] | 77,1 [76,8–77,1] |
+| cosmic-term · Xwayland `wgpu` (n=3) | 585 [530–589] | 182,7 [181,4–182,9] | 0,5 [0,0–0,5] | 99 [98–125] | 213,4 [212,0–213,6] |
+| termora · Xwayland `wgpu` (n=3) | 571 [569–583] | 184,7 [183,8–184,9] | 0,0 [0,0–0,5] | 106 [98–124] | 215,4 [214,4–215,5] |
+
+Tempo de conexão SSH (sshd local em 127.0.0.1, ed25519). App: do início do `ssh` ao aviso do `LocalCommand`, valor exibido na barra de estado. CLI: `/usr/bin/ssh` até um `LocalCommand` que grava o horário.
+
+| Caso | termora (n=6) | OpenSSH na CLI (n=12) |
+|---|---:|---:|
+| Chave sem passphrase | 134 ms [134–144] | 136 ms [134–137] |
+| Chave com passphrase, segredo via askpass | 480 ms [449–510] (keyring) | 464 ms [403–505] (script) |
+
+| Medida | Resultado |
+|---|---|
+| Custo do gancho `LocalCommand` (`ssh … true` completo, n=15) | sem gancho 133 ms; `/bin/true` 136 ms; `termora --ssh-established` 140 ms (+6 ms, dos quais 3,5 ms são o próprio binário auxiliar) |
+| Leitura do segredo no keyring privado (`secret-tool lookup`, n=10) | 19 ms [16–23]; ocorre antes do início do ssh e não entra no tempo exibido |
+| Cancelar durante a conexão (fechar a aba) | processo `ssh` encerrado em até 252 ms, incluindo ~250 ms de espera do próprio script de clique; nenhum processo restante |
+| `cargo build --locked --release` incremental | 31 s |
+| `cargo test --locked --release` (34 testes; 1 micro-benchmark ignorado) | 7 s com o alvo compilado; 0,03 s de execução |
+| `cargo clippy --locked --all-targets --all-features -D warnings` | 3,4 s incremental, sem avisos |
+| Binário release | 65,0 MB (Fase 2: 64,9 MB) |
+
+Leitura: janela pronta e lote PTY dentro da dispersão da referência (com n=10 a mediana do termora ficou 10 ms abaixo); RSS em repouso +2,2 MiB (Fase 2: +1,9 MiB), sem custo de SSH antes da primeira conexão (o broker é criado sob demanda). A conexão pelo app fica igual à do OpenSSH na CLI; o gancho de estado custa cerca de 6 ms por conexão.
+
+## Fase 4 — túneis, SFTP, broadcast, histórico, workspaces, importação
+
+Interface intercalada rodada a rodada com `/usr/bin/cosmic-term` 1.12.0, painel oculto. Mediana [mín.–máx.].
+
+| Caso · ambiente | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) | RSS após lote (MiB) |
+|---|---:|---:|---:|---:|---:|
+| cosmic-term · Wayland `wgpu` (n=10) | 568 [533–845] | 221,5 [219,9–221,6] | 0,5 [0,0–1,0] | 99 [96–135] | 252,1 |
+| termora · Wayland `wgpu` (n=10) | 564 [562–601] | 224,4 [223,9–224,6] | 0,0 [0,0–1,0] | 104 [95–131] | 255,1 |
+| cosmic-term · Wayland `tiny-skia` (n=3) | 147 [142–179] | 44,5 | 0,5 | 125 [124–128] | 74,8 |
+| termora · Wayland `tiny-skia` (n=3) | 154 [147–171] | 47,3 | 0,0 | 97 [96–128] | 77,6 |
+| cosmic-term · Xwayland `wgpu` (n=3) | 572 [551–602] | 182,4 | 0,0 | 96 [96–123] | 213,1 |
+| termora · Xwayland `wgpu` (n=3) | 597 [524–600] | 185,5 | 0,0 | 125 [100–152] | 216,1 |
+
+Rede (sshd local, ed25519, 3 execuções dos testes `e2e_`):
+
+| Medida | termora | Referência |
+|---|---:|---:|
+| Túnel pronto (`-L` respondendo) | 153 ms [153–212] | — |
+| Conexão de controle SFTP pronta | 151 ms [151–159] | `sftp` CLI: conexão nova a cada comando |
+| Listar diretório | 16 ms [15–16] (uma medição isolada: 149 ms) | `sftp -b` `ls` com conexão nova: 188 ms |
+| Download de 50 MB | 140 ms [134–145] (≈340 MiB/s; primeira execução com cache frio: 728 ms) | `sftp` CLI direto, incluindo ~150 ms de conexão: 177 ms |
+
+| Etapa | Duração |
+|---|---|
+| `cargo build --locked --release` incremental | 41 s |
+| `cargo test --locked --release` (50 testes + 4 ignorados) | ≈ 7 s; 0,45 s de execução |
+| Testes `e2e_` com sshd local | 0,8 s |
+| `cargo clippy -D warnings` | sem avisos |
+| Binário | 66,5 MB (Fase 3: 65,0 MB) |
+
+Leitura: janela pronta e lote PTY dentro da dispersão da referência; RSS em repouso +2,9 MiB (Fase 3: +2,2), nada de rede ou SFTP é iniciado antes de uso. Listar pelo SFTP reaproveita a conexão de controle e fica bem abaixo de uma conexão nova. No loopback, o download pela conexão multiplexada é mais lento por byte que o `sftp` direto (o CLI transfere os 50 MB em ~30 ms depois de conectar); em redes reais a banda tende a dominar, mas isso não foi medido.
+
+## Fase 5 — temas próprios
+
+Intercalado, Wayland, painel oculto. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | Lote PTY (ms) |
+|---|---:|---:|---:|
+| cosmic-term `wgpu` (n=10) | 586 [535–827] | 221,5 | 113 [96–128] |
+| termora tema padrão `wgpu` (n=10) | 603 [561–631] | 224,3 | 127 [97–152] |
+| termora Graphite `wgpu` (n=10) | 583 [559–612] | 224,4 | 107 [96–137] |
+| cosmic-term `tiny-skia` (n=3) | 146 [146–151] | 44,3 | 124 |
+| termora tema padrão `tiny-skia` (n=3) | 154 [151–158] | 47,1 | 125 |
+| termora Graphite `tiny-skia` (n=3) | 176 [165–176] | 47,2 | 122 |
+
+Construir o tema próprio não altera memória nem saída do PTY; em `tiny-skia` a janela ficou ~20 ms mais lenta (n=3, a confirmar).
+
+## Fase 5 — densidade, tema claro, marcadores de estado
+
+Intercalado, Wayland, painel oculto. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | Lote PTY (ms) |
+|---|---:|---:|---:|
+| cosmic-term `wgpu` (n=10) | 572 [556–931] | 221,3 | 126 [97–134] |
+| termora padrão `wgpu` (n=10) | 600 [565–668] | 224,0 | 125 [101–135] |
+| termora Paper + Compacta `wgpu` (n=10) | 590 [569–643] | 224,3 | 110 [98–129] |
+| cosmic-term `tiny-skia` (n=5) | 150 [144–154] | 44,4 | 125 [97–152] |
+| termora padrão `tiny-skia` (n=5) | 174 [149–177] | 47,2 | 124 [96–135] |
+| termora Paper + Compacta `tiny-skia` (n=5) | 174 [162–176] | 47,3 | 126 [103–135] |
+
+Leitura: memória e saída do PTY iguais às fases anteriores. A janela pronta do termora ficou acima da referência nesta rodada (+28 ms em `wgpu`, +24 ms em `tiny-skia`); na rodada anterior da Fase 5 o padrão em `tiny-skia` deu 154 ms e o mínimo agora é 149 ms, então parte é dispersão. A sincronização dos ícones das abas percorre só as abas a cada mensagem e não inicia trabalho em repouso (CPU idle 0–0,5%).
+
+## Fase 6 — pacotes e Flatpak
+
+Intercalado, Wayland. No Flatpak o shell roda no host via `flatpak-spawn`; RSS é do processo da janela. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | Lote PTY (ms) |
+|---|---:|---:|---:|
+| cosmic-term `wgpu` (n=10) | 593 [560–946] | 221,5 | 124 [88–131] |
+| termora nativo `wgpu` (n=10) | 587 [564–623] | 224,5 | 107 [97–130] |
+| termora Flatpak `wgpu` (n=10) | 526 [510–548] | 178,4 | 127 [100–130] |
+| cosmic-term `tiny-skia` (n=3) | 154 [147–176] | 44,6 | 122 |
+| termora nativo `tiny-skia` (n=3) | 172 [149–174] | 47,4 | 124 |
+| termora Flatpak `tiny-skia` (n=3) | 279 [276–286] | 47,4 | 130 |
+
+Leitura: com GPU o Flatpak abriu mais rápido e com menos memória (pilha gráfica do runtime 26.08, não código do Termora); com `tiny-skia` o custo fixo do sandbox e do `flatpak-spawn` (~110 ms) aparece. Saída do PTY igual nos três, já que o processo no host escreve direto no terminal. Hooks do OpenSSH no Flatpak (nova instância do sandbox): 123–129 ms cada.
+
+| Pacote | Tamanho | Build (contêiner, builds em paralelo) |
+|---|---:|---:|
+| tarball de fontes com dependências | 177 MB | ~2,5 min (`just dist`) |
+| `.deb` (Debian 13) | 12,5 MB | 12 min |
+| `.deb` (Ubuntu 24.04) | 13,6 MB | — |
+| `.rpm` (Fedora) | 13,5 MB | 20 min |
+| Arch `.pkg.tar.zst` | 17,6 MB | — |
+| Flatpak (instalado) | 48,4 MB | 4,8 min (sem cache) |
+
+Os tempos de build de contêiner incluem instalar dependências e o `rustup`, e foram medidos com três builds simultâneos; não servem como referência de CI.
+
+## Limites e próximos recortes
+
+- Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.
+- Dados locais, poucas rodadas e caches de sistema não controlados. A primeira amostra inclui efeitos de inicialização de serviços no bus padrão. Não comparar backends como se fossem GPUs/sessões equivalentes nem inferir vazamento do RSS pós-lote: o scrollback retém dados propositalmente.
+- Repetir em Xorg real e em outro hardware; medir latência input-to-present e fluidez de scroll com timestamp de frames; comparar RSS/CPU com múltiplas abas/panes e em ciclos de abertura/fechamento, incluindo processos órfãos. SFTP e seu desempenho só terão baseline de produto após existir uma implementação. Registrar commit, ambiente, backend, carga e dispersão antes de estabelecer metas.

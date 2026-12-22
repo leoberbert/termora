@@ -1,11 +1,16 @@
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 use xdgen::{App, Context, FluentString};
 
+// Shared with the binary; the build script only needs APP_ID.
+#[allow(dead_code)]
+#[path = "src/identity.rs"]
+mod identity;
+
 fn main() {
-    let id = "com.system76.CosmicTerm";
-    let ctx = Context::new("i18n", env::var("CARGO_PKG_NAME").unwrap()).unwrap();
-    let app = App::new(FluentString("cosmic-terminal"))
-        .comment(FluentString("comment"))
+    let id = identity::APP_ID;
+    let ctx = Context::new("i18n", "cosmic_term").unwrap();
+    let app = App::new(FluentString("app-name"))
+        .comment(FluentString("app-description"))
         .keywords(FluentString("keywords"));
     let output = PathBuf::from("target/xdgen");
     fs::create_dir_all(&output).unwrap();

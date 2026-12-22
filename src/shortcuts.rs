@@ -89,7 +89,9 @@ pub enum KeyBindAction {
     TabPrev,
     TabMoveLeft,
     TabMoveRight,
+    ToggleBroadcast,
     ToggleFullscreen,
+    ToggleSessions,
     WindowClose,
     WindowNew,
     ZoomIn,
@@ -132,6 +134,8 @@ impl KeyBindAction {
             Self::TabMoveLeft => Some(Action::TabMoveLeft),
             Self::TabMoveRight => Some(Action::TabMoveRight),
             Self::ToggleFullscreen => Some(Action::ToggleFullscreen),
+            Self::ToggleBroadcast => Some(Action::ToggleBroadcast),
+            Self::ToggleSessions => Some(Action::ToggleSessions),
             Self::WindowClose => Some(Action::WindowClose),
             Self::WindowNew => Some(Action::WindowNew),
             Self::ZoomIn => Some(Action::ZoomIn),
@@ -295,6 +299,8 @@ pub fn action_label(action: KeyBindAction) -> String {
         KeyBindAction::TabMoveLeft => fl!("move-tab-left"),
         KeyBindAction::TabMoveRight => fl!("move-tab-right"),
         KeyBindAction::ToggleFullscreen => fl!("toggle-fullscreen"),
+        KeyBindAction::ToggleBroadcast => fl!("toggle-broadcast"),
+        KeyBindAction::ToggleSessions => fl!("toggle-sessions"),
         KeyBindAction::WindowClose => fl!("close-window"),
         KeyBindAction::WindowNew => fl!("new-window"),
         KeyBindAction::ZoomIn => fl!("zoom-in"),
@@ -359,6 +365,8 @@ pub fn shortcut_groups() -> Vec<ShortcutGroup> {
             KeyBindAction::WindowNew,
             KeyBindAction::WindowClose,
             KeyBindAction::ToggleFullscreen,
+            KeyBindAction::ToggleSessions,
+            KeyBindAction::ToggleBroadcast,
             KeyBindAction::Settings,
         ],
     });
@@ -464,6 +472,8 @@ fn fallback_shortcuts() -> Shortcuts {
     bind!([Ctrl, Shift], "W", TabClose);
     bind!([Ctrl], ",", Settings);
     bind!([], "F11", ToggleFullscreen);
+    bind!([Ctrl, Shift], "B", ToggleSessions);
+    bind!([Ctrl, Shift], "Y", ToggleBroadcast);
 
     // Ctrl+Alt+D splits horizontally, Ctrl+Alt+R splits vertically, Ctrl+Shift+X maximizes split
     //TODO: Adjust bindings as desired by UX

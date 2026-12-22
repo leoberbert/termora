@@ -13,7 +13,8 @@ use cosmic::{
     Application, ApplicationExt, Element, action,
     app::{Core, Settings, Task},
     cosmic_config::{self, ConfigSet, CosmicConfigEntry},
-    cosmic_theme, executor,
+    cosmic_theme::{self, Density},
+    executor,
     iced::{
         self, Alignment, Color, Event, Length, Limits, Padding, Subscription,
         advanced::graphics::text::font_system,
@@ -64,7 +65,12 @@ mod key_bind;
 
 mod shortcuts;
 
+mod connections;
+mod design;
+mod host;
+mod identity;
 mod localize;
+mod sessions;
 
 use menu::menu_bar;
 mod menu;
@@ -96,6 +102,13 @@ pub fn icon_cache_get(name: &'static str, size: u16) -> widget::icon::Icon {
 /// Runs application with these settings
 #[rustfmt::skip]
 fn main() -> Result<(), Box<dyn Error>> {
+    // OpenSSH re-executes this binary as a LocalCommand/askpass helper.
+    if let Some(code) = connections::helper::dispatch() {
+        process::exit(code);
+    }
+    if let Some(code) = host::dispatch() {
+        process::exit(code);
+    }
     let raw_args = RawArgs::from_args();
     let mut cursor = raw_args.cursor();
 
@@ -112,7 +125,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             Some("--version") | Some("-V") => {
                 println!(
-                    "cosmic-term {}",
+                    "{} {}",
+                    env!("CARGO_PKG_NAME"),
                     env!("CARGO_PKG_VERSION"),
                 );
                 return Ok(());
@@ -182,7 +196,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let shortcuts_config = shortcuts::ShortcutsConfig::new(config.shortcuts_custom.clone());
 
-    let shell = shell_program_opt.map(|shell_program| tty::Shell::new(shell_program, shell_args));
+    let shell = shell_program_opt
+        .map(|shell_program| host::shell(shell_program, shell_args, &HashMap::new()));
     let startup_options = Some(tty::Options {
         shell,
         working_directory,
@@ -203,7 +218,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Set settings
     let mut settings = Settings::default();
-    settings = settings.theme(config.app_theme.theme());
+    settings = settings.theme(config.ui_theme());
     settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
 
     // Flags
@@ -223,14 +238,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn print_help() {
     println!(
-        r#"COSMIC Terminal
-Designed for the COSMIC™ desktop environment, cosmic-term is a libcosmic-based terminal emulator.
+        r#"{}
+Terminal emulator derived from COSMIC Terminal.
 
-Project home page: https://github.com/pop-os/cosmic-term
+Project home page: https://github.com/leoberbert/termora
 Options:
   --help                          Show this message
-  --version                       Show the version of cosmic-term
-  -w, --working-directory <dir>   Set the working directory for the terminal"#
+  --version                       Show the version of the application
+  -w, --working-directory <dir>   Set the working directory for the terminal
+  --no-daemon                     Run in the foreground
+  -e, --command <program> [args]  Run a program in the terminal"#,
+        identity::APP_NAME,
     );
 }
 
@@ -288,6 +306,8 @@ pub enum Action {
     TabMoveLeft,
     TabMoveRight,
     ToggleFullscreen,
+    ToggleSessions,
+    ToggleBroadcast,
     WindowClose,
     WindowNew,
     ZoomIn,
@@ -343,6 +363,8 @@ impl Action {
             Self::TabMoveLeft => Message::TabMoveLeft,
             Self::TabMoveRight => Message::TabMoveRight,
             Self::ToggleFullscreen => Message::ToggleFullscreen,
+            Self::ToggleSessions => Message::ToggleSessions,
+            Self::ToggleBroadcast => Message::BroadcastToggle,
             Self::WindowClose => Message::WindowClose,
             Self::WindowNew => Message::WindowNew,
             Self::ZoomIn => Message::ZoomIn,
@@ -421,6 +443,31 @@ pub enum Message {
     Paste(Option<segmented_button::Entity>),
     PastePrimary(Option<segmented_button::Entity>),
     PasteValue(Option<segmented_button::Entity>, String),
+    Sessions(sessions::panel::SessionsMessage),
+    ToggleSessions,
+    /// The keyring lookup for an SSH launch finished.
+    SshLaunch(
+        Box<sessions::LaunchSpec>,
+        Option<(pane_grid::Pane, segmented_button::Entity)>,
+        Result<Option<secstr::SecUtf8>, String>,
+    ),
+    SshReconnect(pane_grid::Pane, segmented_button::Entity),
+    BackgroundLaunch(
+        Box<BackgroundLaunch>,
+        Result<Option<secstr::SecUtf8>, String>,
+    ),
+    SessionsDialogResult(sessions::panel::Purpose, DialogResult),
+    BroadcastToggle,
+    BroadcastInput(String),
+    /// A panel or bar text field took focus: terminals release the keyboard.
+    FieldFocus,
+    BroadcastTarget(usize, bool),
+    BroadcastSelect(BroadcastSelection),
+    BroadcastConfirm(bool),
+    BroadcastSend,
+    SshCloseTab(pane_grid::Pane, segmented_button::Entity),
+    ConnectionEvent(connections::broker::Event),
+    ConnectionEventTx(iced::futures::channel::mpsc::UnboundedSender<connections::broker::Event>),
     ProfileCollapse(ProfileId),
     ProfileCommand(ProfileId, String),
     ProfileDirectory(ProfileId, String),
@@ -438,6 +485,7 @@ pub enum Message {
     ShowAdvancedFontSettings(bool),
     ShowHeaderBar(bool),
     ShowPaneBorders(bool),
+    UiDensity(Density),
     SyntaxTheme(ColorSchemeKind, usize),
     SystemThemeChange,
     TabNewInheritWorkingDirectory(bool),
@@ -495,6 +543,7 @@ pub struct App {
     shortcuts_config: shortcuts::ShortcutsConfig,
     key_binds: HashMap<KeyBind, Action>,
     app_themes: Vec<String>,
+    densities: Vec<String>,
     font_names: Vec<String>,
     font_size_names: Vec<String>,
     font_sizes: Vec<u16>,
@@ -536,6 +585,88 @@ pub struct App {
     modifiers: Modifiers,
     #[cfg(feature = "password_manager")]
     password_mgr: password_manager::PasswordManager,
+    sessions: sessions::panel::SessionsPanel,
+    /// Started with the first SSH connection.
+    ssh_broker: Option<connections::broker::Broker>,
+    connection_event_tx:
+        Option<iced::futures::channel::mpsc::UnboundedSender<connections::broker::Event>>,
+    next_connection_id: u64,
+    /// Tunnels and SFTP control connections, by attempt id.
+    background: HashMap<u64, BackgroundRun>,
+    broadcast: Option<Broadcast>,
+}
+
+#[derive(Default)]
+struct SshHooks {
+    token: Option<String>,
+    local_command: Option<String>,
+    env: HashMap<String, String>,
+}
+
+struct BackgroundRun {
+    session_id: String,
+    pid: u32,
+    token: Option<String>,
+    /// Control socket, for SFTP runs.
+    sftp: Option<PathBuf>,
+    stopping: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum BackgroundLaunch {
+    Tunnels {
+        session_id: String,
+        name: String,
+        target: connections::ssh::SshTarget,
+        tunnels: Vec<connections::tunnels::Tunnel>,
+    },
+    Sftp {
+        session_id: String,
+        name: String,
+        target: connections::ssh::SshTarget,
+    },
+}
+
+/// Sends typed commands to several terminals. Off unless enabled; targets are
+/// fixed when enabled (new tabs are not added).
+struct Broadcast {
+    targets: Vec<BroadcastTarget>,
+    input: String,
+    /// Required before sending when a selected target is production.
+    confirmed: bool,
+    sent: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum BroadcastSelection {
+    All,
+    None,
+    /// Tabs of the focused pane.
+    Pane,
+    /// Tabs opened from sessions in this folder.
+    Folder(String),
+}
+
+impl Broadcast {
+    /// Sending needs text and a target; production targets also need the
+    /// explicit confirmation, which is cleared after every send.
+    fn can_send(&self) -> bool {
+        let selected = self.targets.iter().any(|t| t.selected);
+        let production = self.targets.iter().any(|t| t.selected && t.production);
+        !self.input.is_empty() && selected && (!production || self.confirmed)
+    }
+}
+
+/// Icon currently shown for a tab's connection state.
+struct TabIcon(&'static str);
+
+struct BroadcastTarget {
+    pane: pane_grid::Pane,
+    entity: segmented_button::Entity,
+    label: String,
+    folder: String,
+    production: bool,
+    selected: bool,
 }
 
 impl App {
@@ -657,7 +788,7 @@ impl App {
     }
 
     fn update_config(&mut self) -> Task<Message> {
-        let theme = self.config.app_theme.theme();
+        let theme = self.config.ui_theme();
 
         // Update color schemes
         self.update_color_schemes();
@@ -779,9 +910,9 @@ impl App {
             let (header_title, window_title) = match tab_model.text(tab_model.active()) {
                 Some(tab_title) => (
                     tab_title.to_string(),
-                    format!("{tab_title} — {}", fl!("cosmic-terminal")),
+                    format!("{tab_title} — {}", identity::APP_NAME),
                 ),
-                None => (String::new(), fl!("cosmic-terminal")),
+                None => (String::new(), identity::APP_NAME.to_string()),
             };
             self.set_header_title(header_title);
             Task::batch([
@@ -796,7 +927,7 @@ impl App {
             log::error!("Failed to get the specific pane");
             Task::batch([
                 if let Some(window_id) = self.core.main_window_id() {
-                    self.set_window_title(fl!("cosmic-terminal"), window_id)
+                    self.set_window_title(identity::APP_NAME.to_string(), window_id)
                 } else {
                     Task::none()
                 },
@@ -1313,11 +1444,10 @@ impl App {
 
     fn settings(&self) -> Element<'_, Message> {
         let t = self.core().system_theme();
-        let app_theme_selected = match self.config.app_theme {
-            AppTheme::Dark => 1,
-            AppTheme::Light => 2,
-            AppTheme::System => 0,
-        };
+        let app_theme_selected = AppTheme::ALL
+            .iter()
+            .position(|t| *t == self.config.app_theme)
+            .unwrap_or(0);
         let dark_selected = self
             .theme_names_dark
             .iter()
@@ -1365,13 +1495,33 @@ impl App {
                     &self.app_themes,
                     Some(app_theme_selected),
                     move |index| {
-                        Message::AppTheme(match index {
-                            1 => AppTheme::Dark,
-                            2 => AppTheme::Light,
-                            _ => AppTheme::System,
-                        })
+                        Message::AppTheme(
+                            AppTheme::ALL
+                                .get(index)
+                                .copied()
+                                .unwrap_or(AppTheme::System),
+                        )
                     },
                 )),
+            )
+            .add(
+                widget::settings::item::builder(fl!("density"))
+                    .description(fl!("density-description"))
+                    .control(widget::dropdown(
+                        &self.densities,
+                        Some(match self.config.density {
+                            Density::Compact => 0,
+                            Density::Standard => 1,
+                            Density::Spacious => 2,
+                        }),
+                        |index| {
+                            Message::UiDensity(match index {
+                                0 => Density::Compact,
+                                2 => Density::Spacious,
+                                _ => Density::Standard,
+                            })
+                        },
+                    )),
             )
             .add(
                 //TODO: rename to color-scheme-dark?
@@ -1548,18 +1698,7 @@ impl App {
         match &self.term_event_tx_opt {
             Some(term_event_tx) => {
                 let color_scheme_kind = self.config.color_scheme_kind(self.core.system_theme());
-                let colors = self
-                    .themes
-                    .get(&self.config.syntax_theme(color_scheme_kind, profile_id_opt))
-                    .or_else(|| match color_scheme_kind {
-                        ColorSchemeKind::Dark => self
-                            .themes
-                            .get(&(config::COSMIC_THEME_DARK.to_string(), ColorSchemeKind::Dark)),
-                        ColorSchemeKind::Light => self.themes.get(&(
-                            config::COSMIC_THEME_LIGHT.to_string(),
-                            ColorSchemeKind::Light,
-                        )),
-                    });
+                let colors = self.terminal_colors(profile_id_opt).copied();
                 match colors {
                     Some(colors) => {
                         let current_pane = self.pane_model.focused();
@@ -1577,7 +1716,11 @@ impl App {
                                             && !args.is_empty()
                                         {
                                             let command = args.remove(0);
-                                            return Some(tty::Shell::new(command, args));
+                                            return Some(host::shell(
+                                                command,
+                                                args,
+                                                &HashMap::new(),
+                                            ));
                                         }
                                         None
                                     }),
@@ -1623,7 +1766,7 @@ impl App {
                                 self.term_config.clone(),
                                 options,
                                 &self.config,
-                                *colors,
+                                colors,
                                 profile_id_opt,
                                 tab_title_override,
                             ) {
@@ -1685,247 +1828,30 @@ impl App {
     }
 }
 
-/// Implement [`Application`] to integrate with COSMIC.
-impl Application for App {
-    /// Default async executor to use with the app.
-    type Executor = executor::Default;
-
-    /// Argument received
-    type Flags = Flags;
-
-    /// Message type specific to our [`App`].
-    type Message = Message;
-
-    /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "com.system76.CosmicTerm";
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    /// Creates the application, and optionally emits command on initialize.
-    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        core.window.content_container = false;
-        core.window.show_headerbar = flags.config.show_headerbar;
-
-        // Update font name from config
-        {
-            let mut font_system = font_system().write().unwrap();
-            font_system
-                .raw()
-                .db_mut()
-                .set_monospace_family(&flags.config.font_name);
-        }
-
-        let app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
-
-        let font_name_faces_map = {
-            let mut font_name_faces_map = BTreeMap::<_, Vec<_>>::new();
-            let mut font_system = font_system().write().unwrap();
-            //TODO: do not repeat, used in Tab::new
-            for face in font_system.raw().db().faces() {
-                // only monospace fonts and weights that match named constants.
-                let weight = face.weight.0;
-                if face.monospaced && { 1..9 }.contains(&{ weight / 100 }) && weight % 100 == 0 {
-                    //TODO: get localized name if possible
-                    let font_name = face
-                        .families
-                        .first()
-                        .map_or_else(|| face.post_script_name.to_string(), |x| x.0.to_string());
-                    font_name_faces_map
-                        .entry(font_name)
-                        .or_default()
-                        .push(face.clone());
-                }
+impl App {
+    /// Tab icons mirror each SSH tab's connection state, so the state is
+    /// visible in the tab bar by shape and not only in the connection bar.
+    fn sync_connection_icons(&mut self) {
+        for (_, tabs) in self.pane_model.panes.iter_mut() {
+            let updates: Vec<_> = tabs
+                .iter()
+                .filter_map(|entity| {
+                    let name = tabs
+                        .data::<connections::Connection>(entity)?
+                        .state
+                        .icon_name();
+                    let current = tabs.data::<TabIcon>(entity).map(|i| i.0);
+                    (current != Some(name)).then_some((entity, name))
+                })
+                .collect();
+            for (entity, name) in updates {
+                tabs.icon_set(entity, widget::icon::from_name(name).size(16).icon());
+                tabs.data_set(entity, TabIcon(name));
             }
-
-            font_name_faces_map
-        };
-
-        if font_name_faces_map.is_empty() {
-            log::error!(
-                "at least one monospace font with normal/bold weights and default stretch is required"
-            );
-            log::error!("no monospace fonts to select from, exiting");
-            process::exit(1);
-        }
-
-        let font_names = font_name_faces_map.keys().cloned().collect();
-
-        let mut font_size_names = Vec::new();
-        let mut font_sizes = Vec::new();
-        for font_size in 4..=32 {
-            font_size_names.push(format!("{font_size}px"));
-            font_sizes.push(font_size);
-        }
-
-        let mut all_font_weights_vals_names_map = BTreeMap::new();
-
-        macro_rules! populate_font_weights {
-            ($($weight:ident,)+) => {
-                // all weights
-                paste::paste!{
-                    $(
-                        all_font_weights_vals_names_map
-                            .insert(Weight::$weight.0, stringify!([<$weight:camel>]).into());
-                    )+
-                }
-            };
-        }
-
-        populate_font_weights! {
-            THIN, EXTRA_LIGHT, LIGHT, NORMAL, MEDIUM,
-            SEMIBOLD, BOLD, EXTRA_BOLD, BLACK,
-        };
-
-        let mut all_font_stretches_vals_names_map = BTreeMap::new();
-
-        macro_rules! populate_font_stretches {
-            ($($stretch:ident,)+) => {
-                // all stretches
-                $(
-                    all_font_stretches_vals_names_map
-                        .insert(Stretch::$stretch, stringify!($stretch).into());
-                )+
-            };
-        }
-
-        populate_font_stretches! {
-            UltraCondensed, ExtraCondensed, Condensed, SemiCondensed,
-            Normal, SemiExpanded, Expanded, ExtraExpanded, UltraExpanded,
-        };
-
-        let mut zoom_step_names = Vec::new();
-        let mut zoom_steps = Vec::new();
-        for zoom_step in [25, 50, 75, 100, 150, 200] {
-            zoom_step_names.push(format!("{}px", f32::from(zoom_step) / 100.0));
-            zoom_steps.push(zoom_step);
-        }
-
-        let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
-        let mut terminal_ids = HashMap::new();
-        terminal_ids.insert(pane_model.focused(), widget::Id::unique());
-
-        let about = About::default()
-            .name(fl!("cosmic-terminal"))
-            .icon(widget::icon::from_name(Self::APP_ID))
-            .version(env!("CARGO_PKG_VERSION"))
-            .author("System76")
-            .comments(fl!("comment"))
-            .license("GPL-3.0-only")
-            .license_url("https://spdx.org/licenses/GPL-3.0-only")
-            .developers([("System76", "info@system76.com")])
-            .links([
-                (fl!("repository"), "https://github.com/pop-os/cosmic-term"),
-                (
-                    fl!("support"),
-                    "https://github.com/pop-os/cosmic-term/issues",
-                ),
-            ]);
-
-        let key_binds = key_binds(&flags.shortcuts_config);
-        let mut app = Self {
-            core,
-            about,
-            pane_model,
-            config_handler: flags.config_handler,
-            config: flags.config,
-            shortcuts_config: flags.shortcuts_config,
-            key_binds,
-            app_themes,
-            font_names,
-            font_size_names,
-            font_sizes,
-            font_name_faces_map,
-            all_font_weights_vals_names_map,
-            all_font_stretches_vals_names_map,
-            curr_font_weight_names: Vec::new(),
-            curr_font_weights: Vec::new(),
-            curr_font_stretch_names: Vec::new(),
-            curr_font_stretches: Vec::new(),
-            zoom_step_names,
-            zoom_steps,
-            theme_names_dark: Vec::new(),
-            theme_names_light: Vec::new(),
-            themes: HashMap::new(),
-            context_page: ContextPage::Settings,
-            dialog_opt: None,
-            terminal_ids,
-            find: false,
-            find_search_id: widget::Id::unique(),
-            find_search_value: String::new(),
-            startup_options: flags.startup_options,
-            term_config: flags.term_config,
-            term_event_tx_opt: None,
-            color_scheme_errors: Vec::new(),
-            color_scheme_expanded: None,
-            color_scheme_renaming: None,
-            color_scheme_rename_id: widget::Id::unique(),
-            color_scheme_tab_model: widget::segmented_button::Model::default(),
-            profile_expanded: None,
-            show_advanced_font_settings: false,
-            shortcut_capture: None,
-            shortcut_conflict: None,
-            shortcut_search_focus: Cell::new(true),
-            shortcut_search_id: widget::Id::unique(),
-            shortcut_search_regex: None,
-            shortcut_search_value: String::new(),
-            modifiers: Modifiers::empty(),
-            #[cfg(feature = "password_manager")]
-            password_mgr: Default::default(),
-        };
-
-        app.set_curr_font_weights_and_stretches();
-        let command = Task::batch([app.update_config(), app.update_title(None)]);
-
-        (app, command)
-    }
-
-    //TODO: currently the first escape unfocuses, and the second calls this function
-    fn on_escape(&mut self) -> Task<Message> {
-        if self.core.show_context() {
-            // Handle keyboard shortcut page escape
-            if let ContextPage::KeyboardShortcuts = self.context_page {
-                // Cancel shortcut capture
-                if self.shortcut_capture.take().is_some() {
-                    return Task::none();
-                }
-
-                // Cancel shortcut conflict dialog
-                if self.shortcut_conflict.take().is_some() {
-                    return Task::none();
-                }
-            }
-
-            return self.update(Message::ToggleContextPage(self.context_page));
-        } else if self.find {
-            // Close find if open
-            self.find = false;
-            self.find_search_value.clear();
-        }
-
-        // Focus correct widget
-        self.update_focus()
-    }
-
-    fn on_context_drawer(&mut self) -> Task<Message> {
-        if self.core.show_context() {
-            Task::none()
-        } else {
-            #[cfg(feature = "password_manager")]
-            if self.context_page == ContextPage::PasswordManager {
-                self.password_mgr.clear();
-            }
-            self.update_focus()
         }
     }
 
-    /// Handle application events here.
-    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+    fn update_message(&mut self, message: Message) -> Task<Message> {
         // Helper for updating config values efficiently
         macro_rules! config_set {
             ($name: ident, $value: expr) => {
@@ -1947,7 +1873,22 @@ impl Application for App {
                 }
             };
         }
+        // The header-bar toggle is handled inside libcosmic without notifying the
+        // app; persist the panel visibility on the next message instead.
+        if self.core.nav_bar_active() != self.config.show_sessions {
+            let shown = self.core.nav_bar_active();
+            config_set!(show_sessions, shown);
+            if shown {
+                return Task::batch([self.sessions.ensure_loaded(), self.update(message)]);
+            }
+        }
         match message {
+            Message::UiDensity(density) => {
+                if density != self.config.density {
+                    config_set!(density, density);
+                    return self.update_config();
+                }
+            }
             Message::AppTheme(app_theme) => {
                 config_set!(app_theme, app_theme);
                 return self.update_config();
@@ -2163,7 +2104,17 @@ impl Application for App {
                     let shortcuts_changed = config.shortcuts_custom != self.config.shortcuts_custom;
                     log::info!("update config");
                     //TODO: update syntax theme by clearing tabs, only if needed
+                    let sessions_changed = config.show_sessions != self.config.show_sessions;
                     self.config = *config;
+                    if sessions_changed {
+                        self.core.nav_bar_set_toggled(self.config.show_sessions);
+                        if self.config.show_sessions {
+                            return Task::batch([
+                                self.sessions.ensure_loaded(),
+                                self.update_config(),
+                            ]);
+                        }
+                    }
                     if shortcuts_changed {
                         self.shortcuts_config =
                             shortcuts::ShortcutsConfig::new(self.config.shortcuts_custom.clone());
@@ -2605,6 +2556,198 @@ impl Application for App {
                 self.pane_model.panes.drop(pane, target);
             }
             Message::PaneDragged(_) => {}
+            Message::ToggleSessions => {
+                let show = !self.core.nav_bar_active();
+                self.core.nav_bar_set_toggled(show);
+                config_set!(show_sessions, show);
+                let load = if show {
+                    self.sessions.ensure_loaded()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([load, self.update_focus()]);
+            }
+            Message::SshLaunch(launch, existing, secret) => match secret {
+                Ok(secret) => return self.launch_ssh(*launch, secret, existing),
+                Err(error) => self.sessions.report_error(error),
+            },
+            Message::SshReconnect(pane, entity) => {
+                let Some(connection) = self
+                    .pane_model
+                    .panes
+                    .get(pane)
+                    .and_then(|tabs| tabs.data::<connections::Connection>(entity))
+                    .filter(|c| !c.state.is_live())
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                self.forget_connection(pane, entity);
+                let launch = sessions::LaunchSpec {
+                    session_id: connection.session_id,
+                    name: connection.name,
+                    kind: sessions::LaunchKind::Ssh {
+                        target: connection.target,
+                        credential: connection.credential,
+                    },
+                };
+                return self.prepare_ssh(launch, connection.credential, Some((pane, entity)));
+            }
+            Message::SshCloseTab(pane, entity) => {
+                self.pane_model.set_focus(pane);
+                return self.update(Message::TabClose(Some(entity)));
+            }
+            Message::ConnectionEventTx(tx) => {
+                self.connection_event_tx = Some(tx);
+            }
+            Message::BackgroundLaunch(launch, secret) => match secret {
+                Ok(secret) => return self.launch_background(*launch, secret),
+                Err(error) => self.background_failed(&launch, error),
+            },
+            Message::SessionsDialogResult(purpose, result) => {
+                self.dialog_opt = None;
+                let paths = match result {
+                    DialogResult::Open(paths) => paths,
+                    DialogResult::Cancel => Vec::new(),
+                };
+                return self.update(Message::Sessions(sessions::panel::SessionsMessage::Picked(
+                    purpose, paths,
+                )));
+            }
+            Message::BroadcastToggle => return self.toggle_broadcast(),
+            Message::FieldFocus => {
+                self.pane_model.unfocus_all_terminals();
+                return unfocus_widgets(self.terminal_ids.values().cloned().collect());
+            }
+            Message::BroadcastInput(text) => {
+                if let Some(b) = &mut self.broadcast {
+                    b.input = text;
+                }
+            }
+            Message::BroadcastTarget(index, selected) => {
+                if let Some(target) = self
+                    .broadcast
+                    .as_mut()
+                    .and_then(|b| b.targets.get_mut(index))
+                {
+                    target.selected = selected;
+                }
+            }
+            Message::BroadcastSelect(selection) => {
+                if let Some(b) = &mut self.broadcast {
+                    let focused = self.pane_model.focused();
+                    for target in &mut b.targets {
+                        target.selected = match &selection {
+                            BroadcastSelection::All => true,
+                            BroadcastSelection::None => false,
+                            BroadcastSelection::Pane => target.pane == focused,
+                            BroadcastSelection::Folder(folder) => &target.folder == folder,
+                        };
+                    }
+                    b.confirmed = false;
+                }
+            }
+            Message::BroadcastConfirm(confirmed) => {
+                if let Some(b) = &mut self.broadcast {
+                    b.confirmed = confirmed;
+                }
+            }
+            Message::BroadcastSend => self.broadcast_send(),
+            Message::ConnectionEvent(connections::broker::Event::Exited {
+                id,
+                success,
+                message,
+            }) => {
+                if let Some(run) = self.background.remove(&id) {
+                    if let (Some(broker), Some(token)) = (&self.ssh_broker, &run.token) {
+                        broker.forget(token);
+                    }
+                    if let Some(control) = &run.sftp {
+                        let _ = fs::remove_file(control);
+                        if self.sessions.sftp_session() == Some(run.session_id.as_str())
+                            && !run.stopping
+                        {
+                            self.sessions.sftp_failed(message);
+                        }
+                    } else {
+                        let status = (!run.stopping).then(|| {
+                            sessions::panel::TunnelStatus::Failed(if message.is_empty() {
+                                if success {
+                                    fl!("tunnels-ended")
+                                } else {
+                                    fl!("tunnels-exit-error")
+                                }
+                            } else {
+                                message
+                            })
+                        });
+                        self.sessions.set_tunnel_status(run.session_id, status);
+                    }
+                }
+            }
+            Message::ConnectionEvent(connections::broker::Event::Established(id))
+                if self.background.contains_key(&id) =>
+            {
+                let Some(run) = self.background.get(&id) else {
+                    return Task::none();
+                };
+                if let (Some(broker), Some(token)) = (&self.ssh_broker, &run.token) {
+                    broker.clear_secret(token);
+                }
+                if run.sftp.is_some() {
+                    if self.sessions.sftp_session() == Some(run.session_id.as_str()) {
+                        return self.sessions.sftp_connected();
+                    }
+                } else {
+                    self.sessions.set_tunnel_status(
+                        run.session_id.clone(),
+                        Some(sessions::panel::TunnelStatus::Running),
+                    );
+                }
+            }
+            Message::ConnectionEvent(connections::broker::Event::Established(id)) => {
+                for tabs in self.pane_model.panes.iter_mut().map(|(_, tabs)| tabs) {
+                    let entities: Vec<_> = tabs.iter().collect();
+                    for entity in entities {
+                        if let Some(connection) = tabs.data_mut::<connections::Connection>(entity)
+                            && connection.id == id
+                        {
+                            connection.established();
+                            // The secret is not needed after authentication.
+                            if let (Some(broker), Some(token)) =
+                                (&self.ssh_broker, &connection.token)
+                            {
+                                broker.clear_secret(token);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Sessions(msg) => {
+                if matches!(
+                    msg,
+                    sessions::panel::SessionsMessage::InputFocus
+                        | sessions::panel::SessionsMessage::Sftp(
+                            sessions::sftp_view::SftpMessage::InputFocus
+                        )
+                ) {
+                    return self.update(Message::FieldFocus);
+                }
+                let was_busy = self.sessions.is_busy();
+                let (task, requests) = self.sessions.update(msg);
+                let mut tasks = vec![task];
+                if !was_busy && self.sessions.is_busy() {
+                    self.pane_model.unfocus_all_terminals();
+                    tasks.push(widget::text_input::focus(self.sessions.first_field()));
+                } else if was_busy && !self.sessions.is_busy() && requests.is_empty() {
+                    self.pane_model.update_terminal_focus();
+                    tasks.push(self.update_focus());
+                }
+                for request in requests {
+                    tasks.push(self.handle_panel_request(request));
+                }
+                return Task::batch(tasks);
+            }
             #[cfg(feature = "password_manager")]
             Message::PasswordManager(msg) => {
                 return self.password_mgr.update(msg);
@@ -2825,8 +2968,30 @@ impl Application for App {
                 }
             }
             Message::TabClose(entity_opt) => {
+                // A connection closed by the user while still running.
+                let history = self.pane_model.active_mut().and_then(|tab_model| {
+                    let entity = entity_opt.unwrap_or_else(|| tab_model.active());
+                    tab_model
+                        .data_mut::<connections::Connection>(entity)
+                        .and_then(|c| {
+                            c.cancelled();
+                            c.history_entry()
+                        })
+                });
+                let history_task = match history {
+                    Some(entry) => self.sessions.record_history(entry),
+                    None => Task::none(),
+                };
                 if let Some(tab_model) = self.pane_model.active_mut() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
+                    if let (Some(broker), Some(token)) = (
+                        &self.ssh_broker,
+                        tab_model
+                            .data::<connections::Connection>(entity)
+                            .and_then(|c| c.token.as_deref()),
+                    ) {
+                        broker.forget(token);
+                    }
 
                     // Activate closest item if closing active tab
                     if entity == tab_model.active()
@@ -2852,13 +3017,13 @@ impl Application for App {
                         } else {
                             //Last pane, closing window
                             if let Some(window_id) = self.core.main_window_id() {
-                                return window::close(window_id);
+                                return Task::batch([history_task, window::close(window_id)]);
                             }
                         }
                     }
                 }
 
-                return self.update_title(None);
+                return Task::batch([history_task, self.update_title(None)]);
             }
             Message::TabContextAction(entity, action) => {
                 let mut tasks = Vec::new();
@@ -3018,7 +3183,27 @@ impl Application for App {
                         //TODO: should we blink the cursor?
                     }
                     TermEvent::Exit => {
-                        return self.update(Message::TabClose(Some(entity)));
+                        // An SSH tab that failed or lost its connection stays
+                        // open with its output, so the user can reconnect.
+                        let keep = self
+                            .pane_model
+                            .panes
+                            .get_mut(pane)
+                            .and_then(|tabs| tabs.data_mut::<connections::Connection>(entity))
+                            .map(|connection| connection.terminal_ended());
+                        let history = if keep.is_some() {
+                            self.forget_connection(pane, entity);
+                            self.record_connection(pane, entity)
+                        } else {
+                            Task::none()
+                        };
+                        if keep == Some(true) {
+                            return history;
+                        }
+                        return Task::batch([
+                            history,
+                            self.update(Message::TabClose(Some(entity))),
+                        ]);
                     }
                     TermEvent::PtyWrite(text) => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
@@ -3076,8 +3261,15 @@ impl Application for App {
                             terminal.needs_update = true;
                         }
                     }
-                    TermEvent::ChildExit(_error_code) => {
-                        //Ignore this for now
+                    TermEvent::ChildExit(status) => {
+                        if let Some(connection) = self
+                            .pane_model
+                            .panes
+                            .get_mut(pane)
+                            .and_then(|tabs| tabs.data_mut::<connections::Connection>(entity))
+                        {
+                            connection.exited(status);
+                        }
                     }
                 }
             }
@@ -3240,6 +3432,1045 @@ impl Application for App {
         Task::none()
     }
 
+    /// Color scheme for a profile, falling back to the built-in scheme.
+    fn terminal_colors(&self, profile_id_opt: Option<ProfileId>) -> Option<&TermColors> {
+        let color_scheme_kind = self.config.color_scheme_kind(self.core.system_theme());
+        self.themes
+            .get(&self.config.syntax_theme(color_scheme_kind, profile_id_opt))
+            .or_else(|| match color_scheme_kind {
+                ColorSchemeKind::Dark => self
+                    .themes
+                    .get(&(config::COSMIC_THEME_DARK.to_string(), ColorSchemeKind::Dark)),
+                ColorSchemeKind::Light => self.themes.get(&(
+                    config::COSMIC_THEME_LIGHT.to_string(),
+                    ColorSchemeKind::Light,
+                )),
+            })
+    }
+
+    /// Opens a saved session in a new tab of the focused pane.
+    ///
+    /// Local sessions reuse `create_and_focus_new_terminal` by handing it
+    /// one-shot startup options, so PTY creation stays exactly as upstream.
+    fn open_session(&mut self, launch: sessions::LaunchSpec) -> Task<Message> {
+        let (program, working_directory) = match launch.kind {
+            sessions::LaunchKind::Local {
+                program,
+                working_directory,
+            } => (program, working_directory),
+            sessions::LaunchKind::Ssh { credential, .. } => {
+                return self.prepare_ssh(launch, credential, None);
+            }
+        };
+        let options = tty::Options {
+            shell: program.map(|(program, args)| tty::Shell::new(program, args)),
+            working_directory,
+            ..tty::Options::default()
+        };
+        let pending_startup = self.startup_options.replace(options);
+        let pane = self.pane_model.focused();
+        let task = self.create_and_focus_new_terminal(pane, None, false);
+        // Restore a startup command that has not been consumed yet.
+        self.startup_options = pending_startup;
+
+        if let Some(tab_model) = self.pane_model.active() {
+            let entity = tab_model.active();
+            if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                terminal.lock().unwrap().tab_title_override = Some(launch.name.clone());
+            }
+        }
+        if let Some(tab_model) = self.pane_model.active_mut() {
+            let entity = tab_model.active();
+            tab_model.text_set(entity, launch.name);
+            tab_model.data_set(entity, sessions::OpenedSession(launch.session_id));
+        }
+        Task::batch([task, self.update_title(Some(pane))])
+    }
+
+    /// Reads the session secret from the keyring off the UI thread, if any,
+    /// then starts `ssh` (in a new tab, or in place of `existing`).
+    fn prepare_ssh(
+        &mut self,
+        launch: sessions::LaunchSpec,
+        credential: bool,
+        existing: Option<(pane_grid::Pane, segmented_button::Entity)>,
+    ) -> Task<Message> {
+        if !credential {
+            return self.launch_ssh(launch, None, existing);
+        }
+        let session_id = launch.session_id.clone();
+        cosmic::task::future(async move {
+            let secret = connections::credentials::load(session_id).await;
+            Message::SshLaunch(Box::new(launch), existing, secret)
+        })
+    }
+
+    /// Registers a connection attempt with the broker and returns what `ssh`
+    /// needs to report back: the `LocalCommand` and environment.
+    fn ssh_hooks(&mut self, id: u64, secret: Option<secstr::SecUtf8>) -> SshHooks {
+        let mut hooks = SshHooks::default();
+        // Helpers are this executable; its path goes into the environment and
+        // into a shell command, so it must be valid UTF-8.
+        let Some(exe) = host::helper_executable() else {
+            return hooks;
+        };
+        let Some(command) = connections::helper::established_command(exe.as_ref()) else {
+            return hooks;
+        };
+        let has_secret = secret.is_some();
+        let Some(broker) = self.ssh_broker() else {
+            return hooks;
+        };
+        let socket = broker.socket_path().to_str().map(str::to_string);
+        if let (Some(socket), Ok(token)) = (socket, broker.register(id, secret)) {
+            hooks
+                .env
+                .insert(connections::helper::TOKEN_ENV.to_string(), token.clone());
+            hooks
+                .env
+                .insert(connections::helper::BROKER_ENV.to_string(), socket);
+            if has_secret {
+                hooks.env.insert("SSH_ASKPASS".to_string(), exe);
+                hooks
+                    .env
+                    .insert("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string());
+            }
+            hooks.token = Some(token);
+            hooks.local_command = Some(command);
+        }
+        hooks
+    }
+
+    /// Starts a background `ssh` (tunnels or the SFTP control connection).
+    fn launch_background(
+        &mut self,
+        launch: BackgroundLaunch,
+        secret: Option<secstr::SecUtf8>,
+    ) -> Task<Message> {
+        let Some(events) = self.connection_event_tx.clone() else {
+            return Task::none();
+        };
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+        let hooks = self.ssh_hooks(id, secret);
+        let (target, session_id) = match &launch {
+            BackgroundLaunch::Tunnels {
+                target, session_id, ..
+            }
+            | BackgroundLaunch::Sftp {
+                target, session_id, ..
+            } => (target.clone(), session_id.clone()),
+        };
+        let target = match target.validated() {
+            Ok(target) => target,
+            Err(error) => {
+                self.background_failed(&launch, error);
+                return Task::none();
+            }
+        };
+        let (args, control) = match &launch {
+            BackgroundLaunch::Tunnels { tunnels, .. } => {
+                let mut args = target.args(hooks.local_command.as_deref());
+                let destination = args.split_off(args.len() - 2);
+                args.extend([
+                    "-N".to_string(),
+                    "-T".into(),
+                    "-o".into(),
+                    "ExitOnForwardFailure=yes".into(),
+                ]);
+                for tunnel in tunnels {
+                    args.extend(tunnel.args());
+                }
+                args.extend(destination);
+                (args, None)
+            }
+            BackgroundLaunch::Sftp { .. } => {
+                let control = self
+                    .ssh_broker
+                    .as_ref()
+                    .and_then(|b| b.socket_path().parent())
+                    .map(|dir| dir.join(format!("sftp-{}-{id}.sock", process::id())))
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir()
+                            .join(format!("termora-sftp-{}-{id}.sock", process::id()))
+                    });
+                (
+                    connections::sftp::master_args(
+                        &target,
+                        &control,
+                        hooks.local_command.as_deref(),
+                    ),
+                    Some(control),
+                )
+            }
+        };
+        // Without a terminal, OpenSSH would fall back to the desktop's askpass
+        // program for prompts we cannot answer; fail with its message instead.
+        let mut env = hooks.env.clone();
+        env.entry("SSH_ASKPASS_REQUIRE".to_string())
+            .or_insert_with(|| "never".to_string());
+        match connections::background::spawn(id, "ssh", &args, &env, events) {
+            Ok(pid) => {
+                if let (Some(broker), Some(token)) = (&self.ssh_broker, &hooks.token) {
+                    broker.set_pid(token, Some(pid));
+                }
+                if let BackgroundLaunch::Sftp { name, .. } = &launch {
+                    if let Some(control) = &control {
+                        self.sessions.open_sftp(sessions::sftp_view::SftpView::new(
+                            session_id.clone(),
+                            name.clone(),
+                            target.clone(),
+                            control.clone(),
+                        ));
+                    }
+                    // No hook means no way to observe readiness: try right away.
+                    let ready = hooks.token.is_none();
+                    self.background.insert(
+                        id,
+                        BackgroundRun {
+                            session_id,
+                            pid,
+                            token: hooks.token,
+                            sftp: control,
+                            stopping: false,
+                        },
+                    );
+                    if ready {
+                        return self.sessions.sftp_connected();
+                    }
+                } else {
+                    self.background.insert(
+                        id,
+                        BackgroundRun {
+                            session_id,
+                            pid,
+                            token: hooks.token,
+                            sftp: None,
+                            stopping: false,
+                        },
+                    );
+                }
+            }
+            Err(error) => {
+                if let (Some(broker), Some(token)) = (&self.ssh_broker, &hooks.token) {
+                    broker.forget(token);
+                }
+                self.background_failed(&launch, format!("Could not start ssh: {error}"));
+            }
+        }
+        Task::none()
+    }
+
+    fn background_failed(&mut self, launch: &BackgroundLaunch, error: String) {
+        match launch {
+            BackgroundLaunch::Tunnels { session_id, .. } => self.sessions.set_tunnel_status(
+                session_id.clone(),
+                Some(sessions::panel::TunnelStatus::Failed(error)),
+            ),
+            BackgroundLaunch::Sftp { .. } => self.sessions.sftp_failed(error),
+        }
+    }
+
+    /// Stops background runs of a session (tunnels or SFTP).
+    fn stop_background(&mut self, session_id: &str, sftp: bool) {
+        for run in self.background.values_mut() {
+            if run.session_id == session_id && run.sftp.is_some() == sftp && !run.stopping {
+                run.stopping = true;
+                connections::background::stop(run.pid);
+            }
+        }
+    }
+
+    fn toggle_broadcast(&mut self) -> Task<Message> {
+        if self.broadcast.take().is_some() {
+            return self.update_focus();
+        }
+        let mut targets = Vec::new();
+        for (pane, tabs) in self.pane_model.panes.iter() {
+            for entity in tabs.iter() {
+                if tabs.data::<Mutex<Terminal>>(entity).is_none() {
+                    continue;
+                }
+                let session = tabs
+                    .data::<sessions::OpenedSession>(entity)
+                    .map(|o| o.0.clone());
+                let folder = session
+                    .as_deref()
+                    .and_then(|id| self.sessions.catalog().session(id))
+                    .map(|s| self.sessions.catalog().folder_path(s.folder_id.as_deref()))
+                    .unwrap_or_default();
+                let production = session
+                    .as_deref()
+                    .is_some_and(|id| self.sessions.is_production(id));
+                targets.push(BroadcastTarget {
+                    pane: *pane,
+                    entity,
+                    label: tabs.text(entity).unwrap_or_default().to_string(),
+                    folder,
+                    production,
+                    selected: true,
+                });
+            }
+        }
+        self.broadcast = Some(Broadcast {
+            targets,
+            input: String::new(),
+            confirmed: false,
+            sent: 0,
+        });
+        // The catalog decides which targets are production.
+        self.sessions.ensure_loaded()
+    }
+
+    fn broadcast_send(&mut self) {
+        let Some(b) = &mut self.broadcast else {
+            return;
+        };
+        if !b.can_send() {
+            return;
+        }
+        let mut data = b.input.clone().into_bytes();
+        data.push(b'\r');
+        let mut sent = 0;
+        for target in b.targets.iter().filter(|t| t.selected) {
+            if let Some(terminal) = self
+                .pane_model
+                .panes
+                .get(target.pane)
+                .and_then(|tabs| tabs.data::<Mutex<Terminal>>(target.entity))
+            {
+                terminal.lock().unwrap().input_scroll(data.clone());
+                sent += 1;
+            }
+        }
+        b.sent = sent;
+        b.input.clear();
+        // Each command to production needs a new confirmation.
+        b.confirmed = false;
+    }
+
+    fn broadcast_bar(&self) -> Option<Element<'_, Message>> {
+        let b = self.broadcast.as_ref()?;
+        let spacing = self.core().system_theme().cosmic().spacing;
+        let selected = b.targets.iter().filter(|t| t.selected).count();
+        let production = b.targets.iter().any(|t| t.selected && t.production);
+        let mut targets: Vec<Element<'_, Message>> = vec![
+            widget::button::standard(fl!("broadcast-all"))
+                .on_press(Message::BroadcastSelect(BroadcastSelection::All))
+                .into(),
+            widget::button::standard(fl!("broadcast-none"))
+                .on_press(Message::BroadcastSelect(BroadcastSelection::None))
+                .into(),
+            widget::button::standard(fl!("broadcast-pane"))
+                .on_press(Message::BroadcastSelect(BroadcastSelection::Pane))
+                .into(),
+        ];
+        let mut folders: Vec<&str> = b
+            .targets
+            .iter()
+            .map(|t| t.folder.as_str())
+            .filter(|f| !f.is_empty())
+            .collect();
+        folders.sort_unstable();
+        folders.dedup();
+        for folder in folders {
+            targets.push(
+                widget::button::standard(folder.to_string())
+                    .on_press(Message::BroadcastSelect(BroadcastSelection::Folder(
+                        folder.to_string(),
+                    )))
+                    .into(),
+            );
+        }
+        for (index, target) in b.targets.iter().enumerate() {
+            let label = if target.production {
+                format!("{} · {}", target.label, fl!("sessions-production-marker"))
+            } else {
+                target.label.clone()
+            };
+            targets.push(
+                widget::checkbox(target.selected)
+                    .label(label)
+                    .on_toggle(move |on| Message::BroadcastTarget(index, on))
+                    .into(),
+            );
+        }
+        let mut send = widget::button::destructive(fl!("broadcast-send", count = selected));
+        if b.can_send() {
+            send = send.on_press(Message::BroadcastSend);
+        }
+        let mut input_row = widget::row::with_capacity(4)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .push(
+                widget::text_input(fl!("broadcast-placeholder"), &b.input)
+                    .on_focus(Message::FieldFocus)
+                    .on_input(Message::BroadcastInput)
+                    .on_submit(|_| Message::BroadcastSend)
+                    .width(Length::Fill),
+            );
+        if production {
+            input_row = input_row.push(
+                widget::checkbox(b.confirmed)
+                    .label(fl!("broadcast-confirm-production"))
+                    .on_toggle(Message::BroadcastConfirm),
+            );
+        }
+        input_row = input_row.push(send).push(
+            widget::button::standard(fl!("broadcast-off")).on_press(Message::BroadcastToggle),
+        );
+        let mut status = fl!("broadcast-active", count = selected);
+        if b.sent > 0 {
+            status.push_str(" · ");
+            status.push_str(&fl!("broadcast-sent", count = b.sent));
+        }
+        let heading = widget::row::with_capacity(2)
+            .spacing(spacing.space_xxs)
+            .align_y(Alignment::Center)
+            .push(widget::icon::from_name("dialog-warning-symbolic").size(16))
+            .push(widget::text::heading(status))
+            .apply(widget::container)
+            .class(cosmic::theme::Container::custom(|theme| {
+                cosmic::iced::widget::container::Style {
+                    text_color: Some(theme.cosmic().warning_text_color().into()),
+                    icon_color: Some(theme.cosmic().warning_text_color().into()),
+                    ..Default::default()
+                }
+            }));
+        let column = widget::column::with_capacity(3)
+            .spacing(spacing.space_xs)
+            .push(heading)
+            .push(
+                widget::flex_row(targets)
+                    .row_spacing(spacing.space_xxs)
+                    .column_spacing(spacing.space_xs)
+                    .align_items(Alignment::Center),
+            )
+            .push(input_row)
+            .padding(spacing.space_xs);
+        // A warning frame and heading on a normal surface: impossible to miss
+        // while enabled, with controls that keep their usual contrast.
+        Some(
+            widget::container(column)
+                .class(cosmic::theme::Container::custom(|theme| {
+                    let cosmic = theme.cosmic();
+                    cosmic::iced::widget::container::Style {
+                        background: Some(iced::Background::Color(
+                            cosmic.primary(theme.transparent).base.into(),
+                        )),
+                        border: iced::Border {
+                            color: cosmic.warning_color().into(),
+                            width: 2.0,
+                            radius: cosmic.corner_radii.radius_s.into(),
+                        },
+                        text_color: Some(cosmic.primary(theme.transparent).on.into()),
+                        ..Default::default()
+                    }
+                }))
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    fn handle_panel_request(&mut self, request: sessions::panel::Request) -> Task<Message> {
+        use sessions::panel::{Purpose, Request};
+        match request {
+            Request::Launch(launch) => self.open_session(launch),
+            Request::SaveWorkspace(name) => {
+                let mut ids = Vec::new();
+                for (_, tabs) in self.pane_model.panes.iter() {
+                    for entity in tabs.iter() {
+                        if let Some(opened) = tabs.data::<sessions::OpenedSession>(entity) {
+                            ids.push(opened.0.clone());
+                        }
+                    }
+                }
+                self.sessions.save_workspace(name, ids)
+            }
+            Request::Dialog(purpose) => {
+                if self.dialog_opt.is_some() {
+                    return Task::none();
+                }
+                let kind = match purpose {
+                    Purpose::ImportSecureCrt => DialogKind::OpenFolder,
+                    Purpose::SftpUpload => DialogKind::OpenMultipleFiles,
+                    Purpose::Export => DialogKind::SaveFile {
+                        filename: "termora-sessions.json".into(),
+                    },
+                    Purpose::ImportTermora | Purpose::ImportZash => DialogKind::OpenFile,
+                };
+                let (dialog, command) = Dialog::new(
+                    DialogSettings::new().kind(kind),
+                    |msg| Message::DialogMessage(Box::new(msg)),
+                    move |result| Message::SessionsDialogResult(purpose, result),
+                );
+                self.dialog_opt = Some(dialog);
+                command
+            }
+            Request::StartTunnels {
+                session_id,
+                name,
+                target,
+                credential,
+                tunnels,
+            } => {
+                let parsed = match connections::tunnels::Tunnel::parse_list(&tunnels) {
+                    Ok(list) => list,
+                    Err(error) => {
+                        self.sessions.set_tunnel_status(
+                            session_id,
+                            Some(sessions::panel::TunnelStatus::Failed(error)),
+                        );
+                        return Task::none();
+                    }
+                };
+                if let Err(error) = parsed.iter().try_for_each(|t| t.check_local_port()) {
+                    self.sessions.set_tunnel_status(
+                        session_id,
+                        Some(sessions::panel::TunnelStatus::Failed(error)),
+                    );
+                    return Task::none();
+                }
+                self.prepare_background(
+                    BackgroundLaunch::Tunnels {
+                        session_id,
+                        name,
+                        target,
+                        tunnels: parsed,
+                    },
+                    credential,
+                )
+            }
+            Request::StopTunnels(session_id) => {
+                self.stop_background(&session_id, false);
+                Task::none()
+            }
+            Request::OpenSftp {
+                session_id,
+                name,
+                target,
+                credential,
+            } => self.prepare_background(
+                BackgroundLaunch::Sftp {
+                    session_id,
+                    name,
+                    target,
+                },
+                credential,
+            ),
+            Request::CloseSftp(session_id) => {
+                self.stop_background(&session_id, true);
+                Task::none()
+            }
+        }
+    }
+
+    fn prepare_background(&mut self, launch: BackgroundLaunch, credential: bool) -> Task<Message> {
+        if !credential {
+            return self.launch_background(launch, None);
+        }
+        let session_id = match &launch {
+            BackgroundLaunch::Tunnels { session_id, .. }
+            | BackgroundLaunch::Sftp { session_id, .. } => session_id.clone(),
+        };
+        cosmic::task::future(async move {
+            let secret = connections::credentials::load(session_id).await;
+            Message::BackgroundLaunch(Box::new(launch), secret)
+        })
+    }
+
+    /// Writes the history entry of a connection that ended, once.
+    fn record_connection(
+        &mut self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+    ) -> Task<Message> {
+        let Some(connection) = self
+            .pane_model
+            .panes
+            .get_mut(pane)
+            .and_then(|tabs| tabs.data_mut::<connections::Connection>(entity))
+        else {
+            return Task::none();
+        };
+        let Some(entry) = connection.history_entry() else {
+            return Task::none();
+        };
+        self.sessions.record_history(entry)
+    }
+
+    fn ssh_broker(&mut self) -> Option<&connections::broker::Broker> {
+        if self.ssh_broker.is_none() {
+            let events = self.connection_event_tx.clone()?;
+            match connections::broker::Broker::start(events) {
+                Ok(broker) => self.ssh_broker = Some(broker),
+                Err(error) => {
+                    log::warn!("SSH connection tracking is unavailable: {error}");
+                    return None;
+                }
+            }
+        }
+        self.ssh_broker.as_ref()
+    }
+
+    fn launch_ssh(
+        &mut self,
+        launch: sessions::LaunchSpec,
+        secret: Option<secstr::SecUtf8>,
+        existing: Option<(pane_grid::Pane, segmented_button::Entity)>,
+    ) -> Task<Message> {
+        let sessions::LaunchKind::Ssh { target, credential } = launch.kind else {
+            return Task::none();
+        };
+        let target = match target.validated() {
+            Ok(target) => target,
+            Err(error) => {
+                self.sessions.report_error(error);
+                return Task::none();
+            }
+        };
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+
+        let hooks = self.ssh_hooks(id, secret);
+        let token = hooks.token.clone();
+        let args = target.args(hooks.local_command.as_deref());
+        let env = hooks.env;
+        let options = tty::Options {
+            shell: Some(host::shell("ssh".to_string(), args, &env)),
+            // Keep ssh's last messages (e.g. why it failed) on screen.
+            drain_on_exit: true,
+            env,
+            ..tty::Options::default()
+        };
+
+        let Some(term_event_tx) = self.term_event_tx_opt.clone() else {
+            log::warn!("tried to open an SSH session before having event channel");
+            return Task::none();
+        };
+        let Some(colors) = self.terminal_colors(None).copied() else {
+            log::error!("failed to find a terminal color scheme");
+            return Task::none();
+        };
+        let color_scheme_kind = self.config.color_scheme_kind(self.core.system_theme());
+        // Size of the terminal the new one replaces or sits next to. New terminals
+        // start at 80x24 until laid out; ssh often fails faster than that, and
+        // its message would be wrapped for the wrong width.
+        let size = {
+            let pane = existing.map_or(self.pane_model.focused(), |(pane, _)| pane);
+            self.pane_model.panes.get(pane).and_then(|tabs| {
+                let entity = existing.map_or(tabs.active(), |(_, entity)| entity);
+                tabs.data::<Mutex<Terminal>>(entity)
+                    .map(|terminal| terminal.lock().unwrap().size())
+            })
+        };
+        let (pane, entity, created) = match existing {
+            Some((pane, entity)) => (pane, entity, false),
+            None => {
+                let pane = self.pane_model.focused();
+                let Some(tab_model) = self.pane_model.active_mut() else {
+                    return Task::none();
+                };
+                let entity = tab_model
+                    .insert()
+                    .text(launch.name.clone())
+                    .closable()
+                    .activate()
+                    .id();
+                (pane, entity, true)
+            }
+        };
+        let terminal = Terminal::new(
+            pane,
+            entity,
+            term_event_tx,
+            self.term_config.clone(),
+            options,
+            &self.config,
+            colors,
+            None,
+            Some(launch.name.clone()),
+        );
+        let mut terminal = match terminal {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                if let (Some(broker), Some(token)) = (&self.ssh_broker, &token) {
+                    broker.forget(token);
+                }
+                self.sessions
+                    .report_error(format!("Could not start ssh: {error}"));
+                return if created {
+                    self.update(Message::TabClose(Some(entity)))
+                } else {
+                    Task::none()
+                };
+            }
+        };
+        terminal.set_config(&self.config, color_scheme_kind, &self.themes);
+        if let Some(size) = size {
+            terminal.resize(size.width, size.height);
+        }
+        if let (Some(broker), Some(token)) = (&self.ssh_broker, &token) {
+            broker.set_pid(token, terminal.shell_pid());
+        }
+        let opened = sessions::OpenedSession(launch.session_id.clone());
+        let connection = connections::Connection::new(
+            id,
+            launch.session_id,
+            launch.name.clone(),
+            target,
+            credential,
+            token,
+        );
+        if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
+            tab_model.data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
+            tab_model.data_set::<connections::Connection>(entity, connection);
+            tab_model.data_set(entity, opened);
+            tab_model.text_set(entity, launch.name);
+            tab_model.activate(entity);
+        }
+        self.pane_model.set_focus(pane);
+        Task::batch([self.update_focus(), self.update_title(Some(pane))])
+    }
+
+    /// Ends the broker registration of the connection shown in a tab.
+    fn forget_connection(&self, pane: pane_grid::Pane, entity: segmented_button::Entity) {
+        let token = self
+            .pane_model
+            .panes
+            .get(pane)
+            .and_then(|tabs| tabs.data::<connections::Connection>(entity))
+            .and_then(|connection| connection.token.as_deref());
+        if let (Some(broker), Some(token)) = (&self.ssh_broker, token) {
+            broker.forget(token);
+        }
+    }
+
+    fn connection_bar<'a>(
+        &self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+        connection: &'a connections::Connection,
+    ) -> Element<'a, Message> {
+        use connections::State;
+        let spacing = self.core().system_theme().cosmic().spacing;
+        let target = connection.target.display();
+        let text = match connection.state {
+            State::Connecting => fl!("ssh-connecting", target = target),
+            State::Connected => match connection.connected_after {
+                Some(after) => fl!(
+                    "ssh-connected-in",
+                    target = target,
+                    ms = after.as_millis().to_string()
+                ),
+                None => fl!("ssh-connected", target = target),
+            },
+            State::Unverified => fl!("ssh-unverified", target = target),
+            State::Closed => fl!("ssh-closed"),
+            State::Failed => fl!(
+                "ssh-failed",
+                target = target,
+                code = connection
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ),
+            State::Lost => fl!("ssh-lost", target = target),
+            State::Killed => fl!("ssh-killed"),
+            State::Cancelled => fl!("history-cancelled"),
+        };
+        let mut row = widget::row::with_capacity(3)
+            .push(widget::text::caption(text).width(Length::Fill))
+            .align_y(Alignment::Center)
+            .spacing(spacing.space_xs);
+        if !connection.state.is_live() {
+            row = row
+                .push(
+                    widget::button::suggested(fl!("ssh-reconnect"))
+                        .on_press(Message::SshReconnect(pane, entity)),
+                )
+                .push(
+                    widget::button::standard(fl!("ssh-close"))
+                        .on_press(Message::SshCloseTab(pane, entity)),
+                );
+        }
+        widget::layer_container(row.padding([spacing.space_xxxs, spacing.space_xs]))
+            .layer(cosmic_theme::Layer::Primary)
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+/// Implement [`Application`] to integrate with COSMIC.
+impl Application for App {
+    /// Default async executor to use with the app.
+    type Executor = executor::Default;
+
+    /// Argument received
+    type Flags = Flags;
+
+    /// Message type specific to our [`App`].
+    type Message = Message;
+
+    /// The unique application ID to supply to the window manager.
+    const APP_ID: &'static str = identity::APP_ID;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    /// Creates the application, and optionally emits command on initialize.
+    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        core.window.content_container = false;
+        core.window.show_headerbar = flags.config.show_headerbar;
+        // The sessions panel is opt-in; the choice is remembered.
+        core.nav_bar_set_toggled(flags.config.show_sessions);
+        let mut sessions = sessions::panel::SessionsPanel::new();
+        let sessions_load = if flags.config.show_sessions {
+            sessions.ensure_loaded()
+        } else {
+            Task::none()
+        };
+
+        // Update font name from config
+        {
+            let mut font_system = font_system().write().unwrap();
+            font_system
+                .raw()
+                .db_mut()
+                .set_monospace_family(&flags.config.font_name);
+        }
+
+        let mut app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
+        app_themes.extend(design::PALETTES.iter().map(|p| p.name.to_string()));
+
+        let font_name_faces_map = {
+            let mut font_name_faces_map = BTreeMap::<_, Vec<_>>::new();
+            let mut font_system = font_system().write().unwrap();
+            //TODO: do not repeat, used in Tab::new
+            for face in font_system.raw().db().faces() {
+                // only monospace fonts and weights that match named constants.
+                let weight = face.weight.0;
+                if face.monospaced && { 1..9 }.contains(&{ weight / 100 }) && weight % 100 == 0 {
+                    //TODO: get localized name if possible
+                    let font_name = face
+                        .families
+                        .first()
+                        .map_or_else(|| face.post_script_name.to_string(), |x| x.0.to_string());
+                    font_name_faces_map
+                        .entry(font_name)
+                        .or_default()
+                        .push(face.clone());
+                }
+            }
+
+            font_name_faces_map
+        };
+
+        if font_name_faces_map.is_empty() {
+            log::error!(
+                "at least one monospace font with normal/bold weights and default stretch is required"
+            );
+            log::error!("no monospace fonts to select from, exiting");
+            process::exit(1);
+        }
+
+        let font_names = font_name_faces_map.keys().cloned().collect();
+
+        let mut font_size_names = Vec::new();
+        let mut font_sizes = Vec::new();
+        for font_size in 4..=32 {
+            font_size_names.push(format!("{font_size}px"));
+            font_sizes.push(font_size);
+        }
+
+        let mut all_font_weights_vals_names_map = BTreeMap::new();
+
+        macro_rules! populate_font_weights {
+            ($($weight:ident,)+) => {
+                // all weights
+                paste::paste!{
+                    $(
+                        all_font_weights_vals_names_map
+                            .insert(Weight::$weight.0, stringify!([<$weight:camel>]).into());
+                    )+
+                }
+            };
+        }
+
+        populate_font_weights! {
+            THIN, EXTRA_LIGHT, LIGHT, NORMAL, MEDIUM,
+            SEMIBOLD, BOLD, EXTRA_BOLD, BLACK,
+        };
+
+        let mut all_font_stretches_vals_names_map = BTreeMap::new();
+
+        macro_rules! populate_font_stretches {
+            ($($stretch:ident,)+) => {
+                // all stretches
+                $(
+                    all_font_stretches_vals_names_map
+                        .insert(Stretch::$stretch, stringify!($stretch).into());
+                )+
+            };
+        }
+
+        populate_font_stretches! {
+            UltraCondensed, ExtraCondensed, Condensed, SemiCondensed,
+            Normal, SemiExpanded, Expanded, ExtraExpanded, UltraExpanded,
+        };
+
+        let mut zoom_step_names = Vec::new();
+        let mut zoom_steps = Vec::new();
+        for zoom_step in [25, 50, 75, 100, 150, 200] {
+            zoom_step_names.push(format!("{}px", f32::from(zoom_step) / 100.0));
+            zoom_steps.push(zoom_step);
+        }
+
+        let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
+        let mut terminal_ids = HashMap::new();
+        terminal_ids.insert(pane_model.focused(), widget::Id::unique());
+
+        let about = About::default()
+            .name(identity::APP_NAME)
+            .icon(widget::icon::from_name(Self::APP_ID))
+            .version(env!("CARGO_PKG_VERSION"))
+            .author("System76 (COSMIC Terminal upstream)")
+            .comments(fl!("app-description"))
+            .license("GPL-3.0-only")
+            .license_url("https://spdx.org/licenses/GPL-3.0-only")
+            .developers([("System76", "info@system76.com")])
+            .links([
+                (fl!("repository"), "https://github.com/leoberbert/termora"),
+                (
+                    fl!("support"),
+                    "https://github.com/leoberbert/termora/issues",
+                ),
+            ]);
+
+        let key_binds = key_binds(&flags.shortcuts_config);
+        let mut app = Self {
+            core,
+            about,
+            pane_model,
+            config_handler: flags.config_handler,
+            config: flags.config,
+            shortcuts_config: flags.shortcuts_config,
+            key_binds,
+            app_themes,
+            densities: vec![
+                fl!("density-compact"),
+                fl!("density-standard"),
+                fl!("density-spacious"),
+            ],
+            font_names,
+            font_size_names,
+            font_sizes,
+            font_name_faces_map,
+            all_font_weights_vals_names_map,
+            all_font_stretches_vals_names_map,
+            curr_font_weight_names: Vec::new(),
+            curr_font_weights: Vec::new(),
+            curr_font_stretch_names: Vec::new(),
+            curr_font_stretches: Vec::new(),
+            zoom_step_names,
+            zoom_steps,
+            theme_names_dark: Vec::new(),
+            theme_names_light: Vec::new(),
+            themes: HashMap::new(),
+            context_page: ContextPage::Settings,
+            dialog_opt: None,
+            terminal_ids,
+            find: false,
+            find_search_id: widget::Id::unique(),
+            find_search_value: String::new(),
+            startup_options: flags.startup_options,
+            term_config: flags.term_config,
+            term_event_tx_opt: None,
+            color_scheme_errors: Vec::new(),
+            color_scheme_expanded: None,
+            color_scheme_renaming: None,
+            color_scheme_rename_id: widget::Id::unique(),
+            color_scheme_tab_model: widget::segmented_button::Model::default(),
+            profile_expanded: None,
+            show_advanced_font_settings: false,
+            shortcut_capture: None,
+            shortcut_conflict: None,
+            shortcut_search_focus: Cell::new(true),
+            shortcut_search_id: widget::Id::unique(),
+            shortcut_search_regex: None,
+            shortcut_search_value: String::new(),
+            modifiers: Modifiers::empty(),
+            #[cfg(feature = "password_manager")]
+            password_mgr: Default::default(),
+            sessions,
+            ssh_broker: None,
+            connection_event_tx: None,
+            next_connection_id: 1,
+            background: HashMap::new(),
+            broadcast: None,
+        };
+
+        app.set_curr_font_weights_and_stretches();
+        let command = Task::batch([app.update_config(), app.update_title(None), sessions_load]);
+
+        (app, command)
+    }
+
+    //TODO: currently the first escape unfocuses, and the second calls this function
+    fn on_escape(&mut self) -> Task<Message> {
+        if self.sessions.cancel_pending() {
+            self.pane_model.update_terminal_focus();
+            return self.update_focus();
+        }
+        if self.core.show_context() {
+            // Handle keyboard shortcut page escape
+            if let ContextPage::KeyboardShortcuts = self.context_page {
+                // Cancel shortcut capture
+                if self.shortcut_capture.take().is_some() {
+                    return Task::none();
+                }
+
+                // Cancel shortcut conflict dialog
+                if self.shortcut_conflict.take().is_some() {
+                    return Task::none();
+                }
+            }
+
+            return self.update(Message::ToggleContextPage(self.context_page));
+        } else if self.find {
+            // Close find if open
+            self.find = false;
+            self.find_search_value.clear();
+        }
+
+        // Focus correct widget
+        self.update_focus()
+    }
+
+    fn on_context_drawer(&mut self) -> Task<Message> {
+        if self.core.show_context() {
+            Task::none()
+        } else {
+            #[cfg(feature = "password_manager")]
+            if self.context_page == ContextPage::PasswordManager {
+                self.password_mgr.clear();
+            }
+            self.update_focus()
+        }
+    }
+
+    /// Handle application events here.
+    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+        let task = self.update_message(message);
+        self.sync_connection_icons();
+        task
+    }
+
     fn context_drawer(&self) -> ContextDrawer<'_, Message> {
         match self.context_page {
             ContextPage::About => context_drawer(
@@ -3273,6 +4504,17 @@ impl Application for App {
             )
             .title(fl!("passwords-title")),
         }
+    }
+
+    fn nav_bar_enabled(&self) -> bool {
+        true
+    }
+
+    fn nav_bar(&self) -> Element<'_, cosmic::Action<Message>> {
+        self.sessions
+            .view(self.core.main_window_id())
+            .map(Message::Sessions)
+            .map(cosmic::Action::App)
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -3350,7 +4592,7 @@ impl Application for App {
                 tab_column = tab_column.push(
                     widget::container(
                         widget::tab_bar::horizontal(tab_model)
-                            .enable_tab_drag(String::from("x-cosmic-term/tab"))
+                            .enable_tab_drag(String::from("x-termora/tab"))
                             .on_reorder(move |event| Message::ReorderTab(pane, event))
                             .tab_drag_threshold(25.)
                             .button_height(32)
@@ -3430,6 +4672,9 @@ impl Application for App {
                     context_menu = context_menu.window_id(window_id);
                 }
                 tab_column = tab_column.push(context_menu);
+                if let Some(connection) = tab_model.data::<connections::Connection>(entity) {
+                    tab_column = tab_column.push(self.connection_bar(pane, entity, connection));
+                }
             }
 
             //Only draw find in the currently focused pane
@@ -3514,13 +4759,17 @@ impl Application for App {
         .on_drag(Message::PaneDragged);
 
         //TODO: apply window border radius xs at bottom of window
-        if show_pane_borders {
+        let grid: Element<'_, Message> = if show_pane_borders {
             // Each pane draws its own border stroke. Painting a filled
             // container behind the grid instead would stack its alpha with the
             // translucent panes and wash out the blurred backdrop.
             pane_grid.spacing(space_xxxs).into()
         } else {
             pane_grid.into()
+        };
+        match self.broadcast_bar() {
+            Some(bar) => widget::column::with_capacity(2).push(bar).push(grid).into(),
+            None => grid,
         }
     }
 
@@ -3535,6 +4784,7 @@ impl Application for App {
     fn subscription(&self) -> Subscription<Self::Message> {
         struct ConfigSubscription;
         struct TerminalEventSubscription;
+        struct ConnectionEventSubscription;
 
         Subscription::batch([
             event::listen_with(|event, _status, _window_id| match event {
@@ -3570,6 +4820,29 @@ impl Application for App {
                     },
                 )
             }),
+            if self.sessions.needs_tick() {
+                cosmic::iced::time::every(std::time::Duration::from_millis(250))
+                    .map(|_| Message::Sessions(sessions::panel::SessionsMessage::Tick))
+            } else {
+                Subscription::none()
+            },
+            Subscription::run_with(TypeId::of::<ConnectionEventSubscription>(), |_| {
+                stream::channel(
+                    16,
+                    |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                        use iced::futures::StreamExt;
+                        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
+                        if output.send(Message::ConnectionEventTx(tx)).await.is_err() {
+                            return;
+                        }
+                        while let Some(event) = rx.next().await {
+                            if output.send(Message::ConnectionEvent(event)).await.is_err() {
+                                break;
+                            }
+                        }
+                    },
+                )
+            }),
             cosmic_config::config_subscription(
                 TypeId::of::<ConfigSubscription>(),
                 Self::APP_ID.into(),
@@ -3591,6 +4864,38 @@ impl Application for App {
             },
         ])
     }
+}
+
+/// Unfocuses the widgets with the given ids, leaving every other focus alone.
+///
+/// Used when a sessions panel field is clicked: the field focused itself, and
+/// the terminal widget, which keeps its own focus flag, must stop taking
+/// keystrokes. Focusing the field by id instead is unreliable: libcosmic keeps a
+/// widget's id across frames by tree position, so a field that replaced another
+/// one (e.g. after switching the protocol) still answered to the old id.
+fn unfocus_widgets<T: Send + 'static>(ids: Vec<widget::Id>) -> Task<T> {
+    use cosmic::iced::core::widget::operation::{Focusable, Operation};
+
+    struct Unfocus(Vec<widget::Id>);
+
+    impl<T> Operation<T> for Unfocus {
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            if id.is_some_and(|id| self.0.contains(id)) {
+                state.unfocus();
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            operate(self);
+        }
+    }
+
+    cosmic::iced::runtime::task::effect(cosmic::iced::runtime::Action::widget(Unfocus(ids)))
 }
 
 /// Divider color painted behind the pane grid to form pane borders.
@@ -3667,5 +4972,48 @@ mod tests {
             "expected opaque divider, got alpha {}",
             color.alpha
         );
+    }
+}
+
+#[cfg(test)]
+mod broadcast_tests {
+    use super::*;
+
+    fn target(production: bool, selected: bool) -> BroadcastTarget {
+        BroadcastTarget {
+            pane: pane_grid::State::new(())
+                .0
+                .iter()
+                .next()
+                .map(|(p, _)| *p)
+                .unwrap(),
+            entity: segmented_button::Entity::default(),
+            label: String::new(),
+            folder: String::new(),
+            production,
+            selected,
+        }
+    }
+
+    #[test]
+    fn production_needs_confirmation_and_empty_selection_sends_nothing() {
+        let mut b = Broadcast {
+            targets: vec![target(false, true), target(true, false)],
+            input: "uptime".into(),
+            confirmed: false,
+            sent: 0,
+        };
+        assert!(b.can_send());
+        b.targets[1].selected = true;
+        assert!(!b.can_send(), "production selected without confirmation");
+        b.confirmed = true;
+        assert!(b.can_send());
+        b.input.clear();
+        assert!(!b.can_send());
+        b.input = "x".into();
+        for t in &mut b.targets {
+            t.selected = false;
+        }
+        assert!(!b.can_send());
     }
 }
