@@ -2,6 +2,7 @@
 
 //! Sidebar with the session tree: state, update logic and view.
 
+use super::import_view::{ImportMessage, Outcome, Review};
 use super::{
     Catalog, HistoryEntry, LaunchSpec, Protocol, Row, Session, SessionDraft, interchange,
     sftp_view::{SftpMessage, SftpRequest, SftpView},
@@ -318,7 +319,11 @@ pub enum SessionsMessage {
     PickFile(Purpose),
     /// The app's file dialog returned.
     Picked(Purpose, Vec<PathBuf>),
-    Imported(Result<store::ImportSummary, String>),
+    /// An import was read; the number tells it from one asked for later.
+    ImportRead(u64, Result<Box<Review>, String>),
+    Import(ImportMessage),
+    AskExport,
+    OpenExported,
     Exported(Result<PathBuf, String>),
     /// Periodic while SFTP transfers run.
     Tick,
@@ -350,6 +355,8 @@ pub enum Request {
         tunnels: String,
     },
     StopTunnels(String),
+    /// Show the folder a file is in.
+    OpenFolder(PathBuf),
     /// Show a session's files, in a tab connected to it.
     Browse(String),
     OpenSftp {
@@ -615,6 +622,10 @@ enum Mode {
         secret_error: Option<String>,
     },
     ClearingHistory,
+    /// Choosing what to import.
+    Importing(Box<Review>),
+    Imported(Box<Outcome>),
+    Exporting,
     /// Starting a group with listeners that may be exposed.
     ConfirmTunnels(String),
 }
@@ -661,7 +672,12 @@ pub struct SessionsPanel {
     focused_tab: Option<u64>,
     front: Option<u64>,
     workspace_name: String,
-    data_message: Option<String>,
+    /// Reading an import, and the latest one asked for.
+    importing: bool,
+    import_attempt: u64,
+    data_error: Option<String>,
+    /// Backup saved last.
+    exported: Option<PathBuf>,
     /// Session highlighted in the tree; independent of the active terminal.
     selected: Option<String>,
     last_click: Option<(String, std::time::Instant)>,
@@ -709,7 +725,10 @@ impl SessionsPanel {
             focused_tab: None,
             front: None,
             workspace_name: String::new(),
-            data_message: None,
+            importing: false,
+            import_attempt: 0,
+            data_error: None,
+            exported: None,
             selected: None,
             last_click: None,
             cursor: None,
@@ -892,14 +911,8 @@ impl SessionsPanel {
         let Some(session) = self.catalog.session(session_id) else {
             return self.deleted_production.contains(session_id);
         };
-        let marked = |text: &str| {
-            let text = text.to_lowercase();
-            ["prod", "produção", "producao"]
-                .iter()
-                .any(|m| text.contains(m))
-        };
-        session.tags.iter().any(|t| marked(t))
-            || marked(&self.catalog.folder_path(session.folder_id.as_deref()))
+        session.tags.iter().any(|t| marks_production(t))
+            || marks_production(&self.catalog.folder_path(session.folder_id.as_deref()))
     }
 
     /// How to connect to a session as it is configured now.
@@ -913,6 +926,7 @@ impl SessionsPanel {
             name: session.name.clone(),
             tab_name: None,
             files: false,
+            production: false,
             kind: super::LaunchKind::Ssh {
                 target: target.clone(),
                 credential: session.credential,
@@ -1028,15 +1042,32 @@ impl SessionsPanel {
         vec![request]
     }
 
+    /// The session of a tab's browser became production.
+    pub fn mark_production(&mut self, tab: u64) {
+        if let Some(files) = self.files.get_mut(&tab) {
+            files.view.set_production(true);
+        }
+    }
+
+    /// Shows a problem in a tab's browser, or in the panel without one.
+    pub fn report_files(&mut self, tab: u64, error: String) {
+        match self.files.get_mut(&tab) {
+            Some(files) => {
+                files.hidden = false;
+                files.view.report(error);
+            }
+            None => self.error = Some(error),
+        }
+    }
+
     /// Gives a tab the browser of a server whose control connection is starting.
-    pub fn open_sftp(&mut self, tab: u64, mut view: SftpView) {
+    pub fn open_sftp(&mut self, tab: u64, mut view: SftpView, production: bool) {
         if let Some(mut old) = self.files.remove(&tab) {
             old.view.stop_all();
             view.replace(old.view);
         }
-        view.set_production(self.is_production(&view.session_id));
-        // Not connected yet, so there is nothing to start.
-        let _ = view.set_settings(self.transfers.clone());
+        view.set_production(production);
+        view.set_settings(self.transfers.clone());
         self.files.insert(
             tab,
             Files {
@@ -1151,11 +1182,11 @@ impl SessionsPanel {
         settings: super::sftp_view::TransferSettings,
     ) -> Task<cosmic::Action<Message>> {
         self.transfers = settings.clone();
-        Task::batch(
-            self.files
-                .values_mut()
-                .map(|files| files.view.set_settings(settings.clone())),
-        )
+        for files in self.files.values_mut() {
+            files.view.set_settings(settings.clone());
+        }
+        // More may run now; what runs already is never stopped.
+        self.pump_all()
     }
 
     /// Shows the file manager on one of its tabs.
@@ -1249,6 +1280,27 @@ impl SessionsPanel {
             .map_or(0, |files| files.view.pending_transfers())
     }
 
+    fn transfers_running(&self) -> usize {
+        self.files
+            .values()
+            .map(|files| files.view.running_transfers())
+            .sum()
+    }
+
+    /// Starts what waits in any tab: the limit of transfers at once is for
+    /// all of them together.
+    fn pump_all(&mut self) -> Task<cosmic::Action<Message>> {
+        let mut running = self.transfers_running();
+        let mut tasks = Vec::new();
+        for files in self.files.values_mut() {
+            let own = files.view.running_transfers();
+            files.view.set_elsewhere(running - own);
+            tasks.push(files.view.pump());
+            running = running - own + files.view.running_transfers();
+        }
+        Task::batch(tasks)
+    }
+
     pub fn transfers_pending(&self) -> usize {
         self.files
             .values()
@@ -1332,23 +1384,91 @@ impl SessionsPanel {
         self.mutate(move |c| store::save_workspace(c, &name, &ids))
     }
 
+    /// Reads what could be imported; nothing is written before the user chose.
     fn import(
         &mut self,
         source: String,
-        read: impl FnOnce() -> Result<interchange::ImportPlan, String> + Send + 'static,
+        origin: PathBuf,
+        read: impl FnOnce(&std::path::Path) -> Result<interchange::ImportPlan, String> + Send + 'static,
     ) -> Task<cosmic::Action<Message>> {
-        let store = self.store().clone();
-        self.data_message = Some(fl!("sessions-loading"));
+        self.import_attempt += 1;
+        self.importing = true;
+        self.data_error = None;
+        self.exported = None;
+        let attempt = self.import_attempt;
+        let (done, review) = cosmic::iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let review = read(&origin)
+                .map(|plan| Box::new(Review::new(source, origin.display().to_string(), plan)));
+            let _ = done.send(review);
+        });
         cosmic::task::future(async move {
-            let result = match read() {
-                Ok(plan) => store
-                    .run(move |c| store::import_plan(c, &source, &plan))
-                    .await
-                    .map_err(|e| e.to_string()),
-                Err(error) => Err(error),
-            };
-            to_app(SessionsMessage::Imported(result))
+            let review = review
+                .await
+                .unwrap_or_else(|_| Err(fl!("import-unreadable")));
+            to_app(SessionsMessage::ImportRead(attempt, review))
         })
+    }
+
+    fn update_import(&mut self, message: ImportMessage) -> Task<cosmic::Action<Message>> {
+        match (&mut self.mode, message) {
+            (Mode::Importing(review), ImportMessage::Confirm) => {
+                // The sessions may have changed while this was open.
+                if review.compare(&self.catalog) {
+                    review.error = Some(fl!("import-changed"));
+                    return Task::none();
+                }
+                let Some(plan) = review.chosen().filter(|_| !review.writing) else {
+                    return Task::none();
+                };
+                review.writing = true;
+                review.error = None;
+                let source = review.source.clone();
+                let work = self
+                    .store()
+                    .run(move |c| store::import_plan(c, &source, &plan));
+                cosmic::task::future(async move {
+                    let result = work.await.map_err(|e| e.to_string());
+                    to_app(SessionsMessage::Import(ImportMessage::Written(result)))
+                })
+            }
+            (Mode::Importing(review), ImportMessage::Written(result)) => {
+                review.writing = false;
+                match result {
+                    Ok(summary) => {
+                        let outcome = review.outcome(summary);
+                        self.mode = Mode::Imported(Box::new(outcome));
+                    }
+                    // One transaction: it was undone as a whole.
+                    Err(error) => {
+                        review.error = Some(format!("{}\n{error}", fl!("import-failed")));
+                    }
+                }
+                self.reload()
+            }
+            // The dialog was closed; the sessions are there all the same.
+            (_, ImportMessage::Written(_)) => self.reload(),
+            (Mode::Importing(review), message) => {
+                review.update(&message);
+                Task::none()
+            }
+            (Mode::Imported(outcome), ImportMessage::ShowSkipped(on)) => {
+                outcome.show_skipped(on);
+                Task::none()
+            }
+            (Mode::Imported(outcome), ImportMessage::Reveal) => {
+                let folder = outcome.summary.folder_id.clone();
+                self.mode = Mode::Browse;
+                self.view = View::Sessions;
+                self.filter.clear();
+                self.collapsed.remove(SECTION_ALL);
+                self.expanded.insert(folder.clone());
+                self.selected = Some(folder);
+                self.refresh();
+                Task::none()
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Opens the database and loads the catalog the first time the panel is shown.
@@ -1447,6 +1567,8 @@ impl SessionsPanel {
             Mode::Editing(editor) if editor.confirm_discard => "session-discard",
             Mode::Editing(editor) if editor.tunnel_form.is_some() => "session-tunnel",
             Mode::Editing(_) => "session-editor",
+            Mode::Importing(_) => "session-import",
+            Mode::Imported(_) => "session-imported",
             _ => "session",
         }
     }
@@ -1748,10 +1870,13 @@ impl SessionsPanel {
                         .map(|(tab, _)| *tab),
                     _ => self.front,
                 };
+                let running = self.transfers_running();
                 let Some((tab, files)) = tab.and_then(|tab| Some((tab, self.files.get_mut(&tab)?)))
                 else {
                     return (Task::none(), Vec::new());
                 };
+                let elsewhere = running - files.view.running_transfers();
+                files.view.set_elsewhere(elsewhere);
                 let (task, request) = files.view.update(message);
                 let requests = match request {
                     Some(SftpRequest::PickUpload) => vec![Request::Dialog(Purpose::SftpUpload)],
@@ -1778,7 +1903,7 @@ impl SessionsPanel {
                     }
                     None => Vec::new(),
                 };
-                return (task, requests);
+                return (Task::batch([task, self.pump_all()]), requests);
             }
             SessionsMessage::Tick => {
                 for files in self.files.values_mut() {
@@ -1843,15 +1968,46 @@ impl SessionsPanel {
                 self.mutate(move |c| store::delete_workspace(c, &id))
             }
             SessionsMessage::ImportOpenSsh => {
-                let path = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ssh/config"));
-                self.import("OpenSSH".into(), move || {
-                    let path = path.ok_or("HOME is not set")?;
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    Ok(interchange::parse_openssh(&text))
+                let Some(home) = std::env::home_dir() else {
+                    return (Task::none(), Vec::new());
+                };
+                self.import("OpenSSH".into(), home.join(".ssh/config"), |path| {
+                    read_text(path).map(|text| interchange::parse_openssh(&text))
                 })
             }
+            SessionsMessage::ImportRead(attempt, result) => {
+                if attempt != self.import_attempt || !self.importing {
+                    return (Task::none(), Vec::new());
+                }
+                self.importing = false;
+                match result {
+                    // Another dialog was opened meanwhile.
+                    Ok(_) if self.is_busy() => {}
+                    Ok(mut review) => {
+                        review.compare(&self.catalog);
+                        self.mode = Mode::Importing(review);
+                    }
+                    Err(error) => self.data_error = Some(error),
+                }
+                Task::none()
+            }
+            SessionsMessage::Import(message) => self.update_import(message),
+            SessionsMessage::AskExport => {
+                self.data_error = None;
+                self.exported = None;
+                self.mode = Mode::Exporting;
+                Task::none()
+            }
+            SessionsMessage::OpenExported => {
+                let request = self.exported.clone().map(Request::OpenFolder);
+                return (Task::none(), request.into_iter().collect());
+            }
             SessionsMessage::PickFile(purpose) => {
+                if matches!(self.mode, Mode::Exporting) {
+                    self.mode = Mode::Browse;
+                }
+                // A reading that goes on would open its dialog over this.
+                self.importing = false;
                 return (Task::none(), vec![Request::Dialog(purpose)]);
             }
             SessionsMessage::Picked(purpose, paths) => match (purpose, paths.first().cloned()) {
@@ -1899,49 +2055,27 @@ impl SessionsPanel {
                         ))
                     })
                 }
-                (Purpose::ImportTermora, Some(path)) => self.import("Termora".into(), move || {
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    interchange::parse_termora(&text)
-                }),
-                (Purpose::ImportZash, Some(path)) => {
-                    self.import("Zash Terminal".into(), move || {
-                        let text = std::fs::read_to_string(&path)
-                            .map_err(|e| format!("{}: {e}", path.display()))?;
-                        interchange::parse_zash(&text)
+                (Purpose::ImportTermora, Some(path)) => {
+                    self.import(fl!("data-termora-source"), path, |path| {
+                        interchange::parse_termora(&read_text(path)?)
                     })
                 }
-                (Purpose::ImportSecureCrt, Some(path)) => self
-                    .import("SecureCRT".into(), move || {
-                        interchange::parse_securecrt(&path)
-                    }),
+                (Purpose::ImportZash, Some(path)) => {
+                    self.import("Zashterminal".into(), path, |path| {
+                        interchange::parse_zash(&read_text(path)?)
+                    })
+                }
+                (Purpose::ImportSecureCrt, Some(path)) => {
+                    self.import("SecureCRT".into(), path, interchange::parse_securecrt)
+                }
             },
-            SessionsMessage::Imported(result) => {
-                self.data_message = Some(match result {
-                    Ok(summary) => {
-                        let mut text = fl!(
-                            "data-imported",
-                            count = summary.imported,
-                            folder = summary.folder.as_str()
-                        );
-                        for reason in summary.skipped.iter().take(10) {
-                            text.push_str("\n• ");
-                            text.push_str(reason);
-                        }
-                        if summary.skipped.len() > 10 {
-                            text.push_str(&format!("\n… +{}", summary.skipped.len() - 10));
-                        }
-                        text
-                    }
-                    Err(error) => error,
-                });
-                self.reload()
-            }
             SessionsMessage::Exported(result) => {
-                self.data_message = Some(match result {
-                    Ok(path) => fl!("data-exported", path = path.display().to_string()),
-                    Err(error) => error,
-                });
+                match result {
+                    Ok(path) => self.exported = Some(path),
+                    Err(error) => {
+                        self.data_error = Some(format!("{}\n{error}", fl!("data-export-failed")));
+                    }
+                }
                 Task::none()
             }
             SessionsMessage::Loaded(result) => {
@@ -3161,40 +3295,105 @@ impl SessionsPanel {
         list.into()
     }
 
+    /// Where sessions come from and go to. Choosing one never writes anything
+    /// by itself: a dialog shows what would happen first.
     fn data_view(&self) -> Element<'_, SessionsMessage> {
-        let spacing = cosmic::theme::active().cosmic().spacing;
-        let button = |label: String, message: SessionsMessage| {
-            widget::button::standard(label)
-                .on_press(message)
-                .width(Length::Fill)
+        let muted = muted_color();
+        let caption =
+            |text: String| widget::text::caption(text).class(cosmic::theme::Text::Color(muted));
+        let row = |icon: &'static str, title: String, about: String, message: SessionsMessage| {
+            widget::button::custom(
+                widget::row::with_capacity(3)
+                    .push(muted_icon(icon))
+                    .push(
+                        widget::column::with_capacity(2)
+                            .push(widget::text::body(title))
+                            .push(caption(about))
+                            .width(Length::Fill),
+                    )
+                    .push(muted_icon("go-next-symbolic"))
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            )
+            .on_press(message)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .class(crate::design::list_row(false))
         };
-        let mut column = widget::column::with_capacity(8)
-            .spacing(spacing.space_xs)
-            .push(widget::text::caption(fl!("data-help")))
-            .push(widget::text::heading(fl!("data-import-from")))
-            .push(button(
-                fl!("data-import-openssh"),
-                SessionsMessage::ImportOpenSsh,
+        let group = |rows: Vec<Element<'static, SessionsMessage>>| {
+            widget::container(widget::column::with_children(rows).spacing(2))
+                .padding(4)
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::Card)
+        };
+        let mut column = widget::column::with_capacity(9)
+            .spacing(8)
+            .push(caption(fl!("data-help")))
+            .push(widget::text::caption_heading(
+                fl!("data-import-from").to_uppercase(),
             ))
-            .push(button(
-                fl!("data-import-zash"),
-                SessionsMessage::PickFile(Purpose::ImportZash),
+            .push(group(vec![
+                row(
+                    "utilities-terminal-symbolic",
+                    "OpenSSH".into(),
+                    fl!("data-openssh-about"),
+                    SessionsMessage::ImportOpenSsh,
+                )
+                .into(),
+                row(
+                    "network-server-symbolic",
+                    "Zashterminal".into(),
+                    fl!("data-zash-about"),
+                    SessionsMessage::PickFile(Purpose::ImportZash),
+                )
+                .into(),
+                row(
+                    "folder-symbolic",
+                    "SecureCRT".into(),
+                    fl!("data-securecrt-about"),
+                    SessionsMessage::PickFile(Purpose::ImportSecureCrt),
+                )
+                .into(),
+                row(
+                    "document-revert-symbolic",
+                    fl!("data-termora-source"),
+                    fl!("data-termora-about"),
+                    SessionsMessage::PickFile(Purpose::ImportTermora),
+                )
+                .into(),
+            ]))
+            .push(widget::text::caption_heading(
+                fl!("data-export-title").to_uppercase(),
             ))
-            .push(button(
-                fl!("data-import-securecrt"),
-                SessionsMessage::PickFile(Purpose::ImportSecureCrt),
-            ))
-            .push(button(
-                fl!("data-import-termora"),
-                SessionsMessage::PickFile(Purpose::ImportTermora),
-            ))
-            .push(widget::divider::horizontal::default())
-            .push(button(
-                fl!("data-export"),
-                SessionsMessage::PickFile(Purpose::Export),
-            ));
-        if let Some(message) = &self.data_message {
-            column = column.push(widget::text::caption(message.clone()));
+            .push(group(vec![
+                row(
+                    "document-save-symbolic",
+                    fl!("data-export"),
+                    fl!("data-export-about"),
+                    SessionsMessage::AskExport,
+                )
+                .into(),
+            ]))
+            .push(caption(fl!("data-no-passwords")));
+        if self.importing {
+            column = column.push(widget::text::body(fl!("import-reading")));
+        }
+        if let Some(error) = &self.data_error {
+            column = column.push(
+                widget::text::body(error.clone())
+                    .class(cosmic::theme::Text::Color(crate::design::error_text())),
+            );
+        }
+        if let Some(path) = &self.exported {
+            column = column
+                .push(widget::text::body(fl!(
+                    "data-exported",
+                    path = path.display().to_string()
+                )))
+                .push(
+                    widget::button::text(fl!("data-open-folder"))
+                        .on_press(SessionsMessage::OpenExported),
+                );
         }
         column.into()
     }
@@ -3684,6 +3883,71 @@ impl SessionsPanel {
                 contents,
                 secret_error,
             } => Some(self.delete_dialog(target, label, *contents, secret_error.as_deref())),
+            Mode::Importing(review) => {
+                let production = |item: &interchange::ImportedSession| {
+                    item.draft.tags.iter().any(|tag| marks_production(tag))
+                        || marks_production(&item.folder.join("/"))
+                };
+                Some(
+                    widget::dialog()
+                        .title(fl!("import-title"))
+                        .control(
+                            review
+                                .view(max_height, production)
+                                .map(SessionsMessage::Import),
+                        )
+                        .width(Length::Fixed(620.0))
+                        .primary_action(review.confirm().map(SessionsMessage::Import))
+                        .secondary_action(
+                            widget::button::standard(fl!("cancel"))
+                                .on_press(SessionsMessage::Cancel),
+                        )
+                        .into(),
+                )
+            }
+            Mode::Imported(outcome) => Some(
+                widget::dialog()
+                    .title(fl!("import-done"))
+                    .control(outcome.view().map(SessionsMessage::Import))
+                    .secondary_action(
+                        widget::button::standard(fl!("settings-close"))
+                            .on_press(SessionsMessage::Cancel),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("import-reveal"))
+                            .on_press(SessionsMessage::Import(ImportMessage::Reveal)),
+                    )
+                    .into(),
+            ),
+            Mode::Exporting => {
+                let count = self.catalog.sessions.len();
+                let body = if count == 0 {
+                    fl!("data-export-empty")
+                } else {
+                    [
+                        fl!("data-export-contents", count = count),
+                        fl!("data-export-folders", count = self.catalog.folders.len()),
+                        fl!("data-export-without"),
+                        fl!("data-export-warning"),
+                    ]
+                    .join("\n\n")
+                };
+                Some(
+                    widget::dialog()
+                        .title(fl!("data-export"))
+                        .body(body)
+                        .secondary_action(
+                            widget::button::standard(fl!("cancel"))
+                                .on_press(SessionsMessage::Cancel),
+                        )
+                        .primary_action(
+                            widget::button::suggested(fl!("data-export-go")).on_press_maybe(
+                                (count > 0).then_some(SessionsMessage::PickFile(Purpose::Export)),
+                            ),
+                        )
+                        .into(),
+                )
+            }
             Mode::ClearingHistory => Some(
                 widget::dialog()
                     .title(fl!("history-clear-connections-title"))
@@ -4307,17 +4571,44 @@ async fn save_session(
 }
 
 /// Writes a file readable only by the user (exports describe infrastructure).
+/// Writes next to the destination, then takes its place: a failure leaves the
+/// file there was.
 fn write_private(path: &std::path::Path, contents: &str) -> Result<(), String> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let part = path.with_file_name(crate::connections::sftp::part_name());
+    let write = || {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&part, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        fail(e)
+    })
+}
+
+fn read_text(path: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            fl!("import-missing", path = path.display().to_string())
+        }
+        std::io::ErrorKind::PermissionDenied => fl!("import-denied"),
+        _ => fl!("import-unreadable"),
+    })
+}
+
+/// A tag or folder name that stands for production.
+fn marks_production(text: &str) -> bool {
+    let text = text.to_lowercase();
+    ["prod", "produção", "producao"]
+        .iter()
+        .any(|m| text.contains(m))
 }
 
 fn production_badge<'a>() -> Element<'a, SessionsMessage> {
@@ -4969,7 +5260,7 @@ mod tests {
         p.catalog.sessions.push(ssh);
         let mut view = files_of("s1");
         view.queue_for_test();
-        p.open_sftp(1, view);
+        p.open_sftp(1, view, false);
         assert!(p.files_request(1, "remote").is_none());
         assert!(p.error.is_some());
         let other = p.files_request(2, "remote");
@@ -4980,12 +5271,12 @@ mod tests {
     fn each_tab_has_its_own_files() {
         let mut p = panel();
         let _ = p.set_front(Some(1), &[1]);
-        p.open_sftp(1, files_of("s1"));
+        p.open_sftp(1, files_of("s1"), false);
         assert!(p.sftp_visible());
         // Another tab of the same pane has none, then its own.
         let _ = p.set_front(Some(2), &[2]);
         assert!(!p.has_sftp());
-        p.open_sftp(2, files_of("s2"));
+        p.open_sftp(2, files_of("s2"), false);
         assert_eq!(p.sftp().unwrap().session_id, "s2");
         p.toggle_sftp();
         assert!(!p.sftp_visible());
@@ -5009,11 +5300,11 @@ mod tests {
     #[test]
     fn files_stay_while_their_tab_is_on_screen_in_another_pane() {
         let mut p = panel();
-        p.open_sftp(1, files_of("s1"));
+        p.open_sftp(1, files_of("s1"), false);
         let _ = p.set_front(Some(1), &[1, 2]);
         let _ = p.set_front(Some(2), &[1, 2]);
         assert!(p.is_front(1) && p.sftp_visible());
-        p.open_sftp(2, files_of("s2"));
+        p.open_sftp(2, files_of("s2"), false);
         p.toggle_sftp();
         let _ = p.set_front(Some(2), &[1, 2]);
         let _ = p.set_front(Some(1), &[1, 2]);

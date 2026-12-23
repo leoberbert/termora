@@ -68,6 +68,8 @@ pub struct Connection {
     pub name: String,
     pub target: ssh::SshTarget,
     pub client: ssh::Client,
+    /// Opened on production: it stays so, whatever becomes of the session.
+    pub production: bool,
     /// Broker token of this attempt, if the broker is available.
     pub token: Option<String>,
     pub state: State,
@@ -94,6 +96,7 @@ impl Connection {
             name,
             target,
             client,
+            production: false,
             // `sftp` is recognized by its prompt, without the broker.
             state: if token.is_some() || client == ssh::Client::Sftp {
                 State::Connecting

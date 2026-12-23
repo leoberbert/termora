@@ -12,6 +12,7 @@ use std::{
     path::PathBuf,
 };
 
+mod import_view;
 pub mod interchange;
 pub mod panel;
 pub mod sftp_view;
@@ -25,7 +26,7 @@ pub struct Folder {
 }
 
 /// How a session connects. Local sessions use `command` and `working_directory`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum Protocol {
     #[default]
     Local,
@@ -115,6 +116,9 @@ pub struct LaunchSpec {
     pub tab_name: Option<String>,
     /// Open the file manager too, once connected.
     pub files: bool,
+    /// Comes from a connection to production, even if the session is no
+    /// longer marked so.
+    pub production: bool,
     pub kind: LaunchKind,
 }
 
@@ -167,6 +171,7 @@ impl Session {
             name: self.name.clone(),
             tab_name: None,
             files: false,
+            production: false,
             kind,
         }
     }

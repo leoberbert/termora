@@ -37,7 +37,8 @@ impl IconCache {
         bundle!("list-add-symbolic", 16);
         bundle!("go-down-symbolic", 16);
         bundle!("go-up-symbolic", 16);
-        bundle!("sidebar-symbolic", 16);
+        bundle!("sidebar-hidden-symbolic", 16);
+        bundle!("sidebar-shown-symbolic", 16);
         bundle!("view-more-symbolic", 16);
         bundle!("window-close-symbolic", 16);
 

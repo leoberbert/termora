@@ -266,6 +266,9 @@ pub struct Config {
     pub focus_follow_mouse: bool,
     #[serde(default)]
     pub tab_new_inherit_working_directory: bool,
+    /// Ask before pasting several lines; production always asks.
+    #[serde(default = "default_paste_confirm")]
+    pub paste_confirm: bool,
     pub default_profile: Option<ProfileId>,
     #[serde(default)]
     pub shortcuts_custom: Shortcuts,
@@ -333,6 +336,10 @@ pub const SCROLLBACK: [u32; 5] = [1_000, 5_000, 10_000, 50_000, 100_000];
 pub const SFTP_PARALLEL: [u16; 4] = [1, 2, 3, 4];
 pub const TUNNEL_TIMEOUT: [u16; 4] = [15, 30, 60, 120];
 
+fn default_paste_confirm() -> bool {
+    true
+}
+
 fn default_show_sidebar() -> bool {
     true
 }
@@ -397,6 +404,7 @@ impl Default for Config {
             dim_font_weight: Weight::NORMAL.0,
             focus_follow_mouse: false,
             tab_new_inherit_working_directory: false,
+            paste_confirm: default_paste_confirm(),
             font_name: "Noto Sans Mono".to_string(),
             font_size: 14,
             font_size_zoom_step_mul_100: 100,
@@ -459,6 +467,7 @@ impl Config {
             show_pane_borders,
             focus_follow_mouse,
             tab_new_inherit_working_directory,
+            paste_confirm,
             files_right,
             scrollback,
             download_dir,
@@ -484,6 +493,7 @@ impl Config {
             show_pane_borders,
             focus_follow_mouse,
             tab_new_inherit_working_directory,
+            paste_confirm,
             files_right,
             scrollback,
             download_dir,

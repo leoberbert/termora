@@ -22,3 +22,5 @@ Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMA
 
 - Leitor de tela: bloqueado pela libcosmic, que não envia a árvore de acessibilidade ao sistema (ver [validação](docs/validation/05-release-validation.md)). Wayland nativo e teclado estão validados.
 - Pacote nativo no CachyOS/Arch e Flatpak para as demais distribuições, nesta prioridade. Regressão em outras distribuições antes de cada versão, não a cada etapa.
+
+Etapa 05E (segurança, consolidação e migração) implementada e aguardando homologação do usuário. Próxima: 05D, pacote Arch/CachyOS e Flatpak. Depois da 1.0: restaurar, mover e destacar abas, log automático, paleta de comandos, busca em todos os terminais e exportação seletiva.

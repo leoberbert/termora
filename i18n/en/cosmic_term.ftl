@@ -290,17 +290,6 @@ workspaces-save = Save open tabs
 workspaces-open = Open
 workspaces-item = { $name } ({ $count })
 data-title = Import / export
-data-help = Imports go into a new folder and never include passwords. Exports and backups contain settings only; secrets stay in the keyring.
-data-import-openssh = ~/.ssh/config
-data-import-zash = Zash Terminal (sessions.json)…
-data-import-securecrt = SecureCRT (Sessions folder)…
-data-import-termora = Termora backup…
-data-export = Export / back up…
-data-import-from = Import from:
-data-imported = Imported { $count ->
-    [one] 1 session
-   *[other] { $count } sessions
-} into “{ $folder }”.
 data-exported = Saved to { $path }
 sftp-terminal = SFTP terminal
 sftp-open = Files (SFTP)
@@ -836,3 +825,98 @@ exit-programs-body = { $count ->
     [one] A program is running in a local terminal and will be ended.
    *[other] Programs are running in { $count } local terminals and will be ended.
 }
+session-log-toggle = Start or stop session log…
+session-log-not-plain = Not a plain file.
+sftp-session-moved = The session now leads to another server than this tab is connected to. Reconnect the tab, or open the session in a new one.
+paste-title = { $count ->
+    [one] Paste a line with a line break?
+   *[other] Paste { $count } lines?
+}
+paste-production = This is a production server. Check the commands before pasting.
+paste-stop-asking = Do not ask again, except on production
+paste-confirm = Confirm pasting several lines
+paste-confirm-description = Shows the text first. Production sessions always ask.
+data-help = Bring your sessions from another program, or keep a backup.
+data-import-from = Import sessions
+data-export-title = Export
+data-openssh-about = The ~/.ssh/config file
+data-zash-about = The sessions.json file
+data-securecrt-about = The Sessions folder
+data-termora-source = Termora backup
+data-termora-about = A JSON file
+data-export = Export backup
+data-export-about = Saves the sessions to a JSON file
+data-no-passwords = Passwords are never imported or exported.
+data-open-folder = Open folder
+data-export-failed = The backup could not be saved.
+data-export-empty = There are no sessions to export.
+data-export-contents = { $count ->
+    [one] 1 session, with its connection settings, tags and tunnels.
+   *[other] { $count } sessions, with their connection settings, tags and tunnels.
+}
+data-export-folders = { $count ->
+    [one] The folder it is organized in.
+   *[other] The { $count } folders they are organized in.
+}
+data-export-without = Not included: passwords, saved commands, workspaces, history and preferences.
+data-export-warning = The file describes your servers. Keep it in a safe place.
+data-export-go = Save backup…
+import-title = Import sessions
+import-reading = Reading sessions…
+import-new = { $count ->
+    [one] { $count } new
+   *[other] { $count } new
+}
+import-duplicates = { $count ->
+    [one] { $count } already exists
+   *[other] { $count } already exist
+}
+import-skipped = { $count ->
+    [one] { $count } skipped
+   *[other] { $count } skipped
+}
+import-select-shown = Select all
+import-more = … and { $count } more; use the search to find them.
+import-selected = { $count ->
+    [one] { $count } selected
+   *[other] { $count } selected
+}
+import-exists = Already exists
+import-skipped-title = { $count ->
+    [one] { $count } item cannot be imported
+   *[other] { $count } items cannot be imported
+}
+import-safe = They go to a new folder. Existing sessions are not changed, and passwords are not imported.
+import-go = { $count ->
+    [one] Import { $count } session
+   *[other] Import { $count } sessions
+}
+import-writing = Importing…
+import-nothing = No sessions were found there.
+import-nothing-valid = No valid session was found there.
+import-all-known = All of these sessions already exist in Termora.
+import-changed = Your sessions changed while this was open. Check the selection again.
+import-failed = The import failed. No session was added.
+import-done = Import finished
+import-done-count = { $count ->
+    [one] { $count } session imported.
+   *[other] { $count } sessions imported.
+}
+import-done-folder = Folder: { $folder }
+import-done-duplicates = { $count ->
+    [one] { $count } that already existed was left out.
+   *[other] { $count } that already existed were left out.
+}
+import-done-safe = No existing session was changed. Passwords were not imported.
+import-reveal = Show imported sessions
+import-missing = File not found: { $path }
+import-denied = No permission to read this file.
+import-unreadable = This file could not be read.
+import-not-termora = This is not a Termora backup.
+import-not-zash = This is not a Zashterminal sessions file.
+import-newer = This backup was made by a newer Termora (format { $version }).
+import-unsupported = sessions of type { $kind } are not supported
+import-pattern = a pattern, not a server
+import-match = these blocks are not imported
+import-include = included files are not read
+import-no-host = no server address

@@ -341,3 +341,5 @@ Histórico de rolagem cheio: 244,6 MiB com 1.000 linhas, 271,1 com 10.000 e 579,
 | Com log | 1505 ms |
 
 O arquivo ficou completo nas cinco repetições. Sem log, o custo por leitura do PTY é a consulta de um indicador atômico.
+
+Importação de 1.000 sessões do Zashterminal (Xvfb): 0,41 s do clique em importar até a gravação completa.

@@ -9,6 +9,7 @@
 
 use super::{Catalog, Protocol, SessionDraft};
 use crate::connections::ssh::{AuthMethod, SshTarget};
+use crate::fl;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -116,16 +117,12 @@ pub fn export(catalog: &Catalog) -> String {
 
 /// Reads a Termora export or backup.
 pub fn parse_termora(text: &str) -> Result<ImportPlan, String> {
-    let file: File =
-        serde_json::from_str(text).map_err(|e| format!("Not a Termora export: {e}"))?;
+    let file: File = serde_json::from_str(text).map_err(|_| fl!("import-not-termora"))?;
     if file.format != FORMAT {
-        return Err("Not a Termora export".into());
+        return Err(fl!("import-not-termora"));
     }
     if file.version > VERSION {
-        return Err(format!(
-            "This export is version {}, newer than this application supports ({VERSION})",
-            file.version
-        ));
+        return Err(fl!("import-newer", version = file.version));
     }
     let mut plan = ImportPlan {
         folders: file.folders,
@@ -145,8 +142,11 @@ pub fn parse_termora(text: &str) -> Result<ImportPlan, String> {
             }),
             "local" => Protocol::Local,
             other => {
-                plan.skipped
-                    .push(format!("{}: unknown type \"{other}\"", s.name));
+                plan.skipped.push(format!(
+                    "{}: {}",
+                    s.name,
+                    fl!("import-unsupported", kind = other)
+                ));
                 continue;
             }
         };
@@ -232,7 +232,7 @@ pub fn parse_openssh(text: &str) -> ImportPlan {
                 for pattern in value.split_whitespace() {
                     if pattern.contains(['*', '?', '!']) {
                         plan.skipped
-                            .push(format!("Host {pattern}: pattern, not a host"));
+                            .push(format!("Host {pattern}: {}", fl!("import-pattern")));
                     } else {
                         aliases.push(pattern.to_string());
                     }
@@ -240,9 +240,11 @@ pub fn parse_openssh(text: &str) -> ImportPlan {
             }
             "match" => {
                 flush(&mut aliases, &mut host_name, &mut plan);
-                plan.skipped.push("Match blocks are not imported".into());
+                plan.skipped.push(format!("Match: {}", fl!("import-match")));
             }
-            "include" => plan.skipped.push(format!("Include {value}: not followed")),
+            "include" => plan
+                .skipped
+                .push(format!("Include {value}: {}", fl!("import-include"))),
             "hostname" => host_name = Some(value.to_string()),
             _ => {}
         }
@@ -254,7 +256,7 @@ pub fn parse_openssh(text: &str) -> ImportPlan {
 /// Reads a Zash Terminal `sessions.json`. Stored passwords are ignored.
 pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
     let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| format!("Not a Zash sessions file: {e}"))?;
+        serde_json::from_str(text).map_err(|_| fl!("import-not-zash"))?;
     let split = |path: &str| -> Vec<String> {
         path.split('/')
             .filter(|p| !p.is_empty())
@@ -277,7 +279,7 @@ pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
         plan.folders.push(split(&string(folder, "path")));
     }
     let Some(sessions) = value.get("sessions").and_then(|s| s.as_array()) else {
-        return Err("Not a Zash sessions file: no \"sessions\" list".into());
+        return Err(fl!("import-not-zash"));
     };
     for s in sessions {
         let name = string(s, "name");
@@ -306,8 +308,10 @@ pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
                 })
             }
             other => {
-                plan.skipped
-                    .push(format!("{name}: {other} sessions are not supported"));
+                plan.skipped.push(format!(
+                    "{name}: {}",
+                    fl!("import-unsupported", kind = other)
+                ));
                 continue;
             }
         };
@@ -384,10 +388,10 @@ fn parse_securecrt_file(text: &str) -> Result<SshTarget, String> {
         }
     }
     if !protocol.is_empty() && !protocol.eq_ignore_ascii_case("SSH2") {
-        return Err(format!("{protocol} sessions are not supported"));
+        return Err(fl!("import-unsupported", kind = protocol));
     }
     if target.host.is_empty() {
-        return Err("no host name".into());
+        return Err(fl!("import-no-host"));
     }
     Ok(target)
 }
@@ -569,7 +573,8 @@ mod tests {
             ("10.1.1.1", "dba", Some(2222))
         );
         assert!(!format!("{plan:?}").contains("abcdef"));
-        assert_eq!(plan.skipped, ["old: Telnet sessions are not supported"]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert!(plan.skipped[0].starts_with("old: ") && plan.skipped[0].contains("Telnet"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

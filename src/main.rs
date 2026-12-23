@@ -102,6 +102,7 @@ mod dnd;
 use clap_lex::RawArgs;
 
 static TAB_NAME_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
+static PASTE_CANCEL_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
 static ICON_CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(|| Mutex::new(IconCache::new()));
 
 /// Width range of a terminal tab, so a few tabs do not stretch across wide
@@ -328,6 +329,7 @@ pub enum Action {
     TabSftp,
     TabLogStart,
     TabLogStop,
+    TabLogToggle,
     TabLogFolder,
     TabNext,
     TabPrev,
@@ -395,6 +397,7 @@ impl Action {
             Self::TabSftp => Message::TabSftp(entity_opt),
             Self::TabLogStart => Message::TabLogStart(entity_opt),
             Self::TabLogStop => Message::TabLogStop(entity_opt),
+            Self::TabLogToggle => Message::TabLogToggle(entity_opt),
             Self::TabLogFolder => Message::TabLogFolder(entity_opt),
             Self::TabNext => Message::TabNext,
             Self::TabPrev => Message::TabPrev,
@@ -487,6 +490,11 @@ pub enum Message {
     Paste(Option<segmented_button::Entity>),
     PastePrimary(Option<segmented_button::Entity>),
     PasteValue(Option<segmented_button::Entity>, String),
+    PasteGo,
+    PasteCancel,
+    PasteFocus,
+    PasteAsk(bool),
+    PasteConfirm(bool),
     Sessions(sessions::panel::SessionsMessage),
     KeyboardNav(cosmic::keyboard_nav::Action),
     /// Moves the keyboard between the terminal and the rest of the window.
@@ -601,11 +609,13 @@ pub enum Message {
     TabLogStart(Option<segmented_button::Entity>),
     TabLogPicked(pane_grid::Pane, segmented_button::Entity, DialogResult),
     TabLogStop(Option<segmented_button::Entity>),
+    TabLogToggle(Option<segmented_button::Entity>),
     TabLogFolder(Option<segmented_button::Entity>),
     /// A log was closed, or could not be written.
     TabLogEnded(
         pane_grid::Pane,
         segmented_button::Entity,
+        u64,
         PathBuf,
         Result<(), String>,
     ),
@@ -723,6 +733,7 @@ pub struct App {
     /// from closing the last tab (a new tab replaces it if the user stays).
     exit_prompt: Option<bool>,
     close_prompt: Option<ClosePrompt>,
+    paste_prompt: Option<PastePrompt>,
     /// Width of the docked SFTP panel while its handle is dragged.
     sftp_drag: Option<f32>,
     /// Bottom file manager drag: pointer y when it started (set by the first
@@ -784,6 +795,42 @@ struct TabId(u64);
 
 /// The file manager was asked for with the connection: it opens once that is up.
 struct FilesWanted;
+
+/// Several lines are about to be pasted.
+struct PastePrompt {
+    pane: pane_grid::Pane,
+    entity: segmented_button::Entity,
+    /// The terminal, or connection attempt, it was asked for.
+    terminal: u64,
+    name: String,
+    address: Option<String>,
+    production: bool,
+    text: String,
+    keep_asking: bool,
+}
+
+/// What a paste shows before it is sent: its first lines, with control
+/// characters made visible.
+fn paste_preview(text: &str) -> (usize, String) {
+    const SHOWN: usize = 200;
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let count = text.lines().count();
+    let mut preview = String::new();
+    for line in text.lines().take(SHOWN) {
+        for c in line.chars().take(500) {
+            match c {
+                '\t' => preview.push_str("    "),
+                c if c.is_control() => preview.extend(c.escape_default()),
+                c => preview.push(c),
+            }
+        }
+        preview.push('\n');
+    }
+    if count > SHOWN {
+        preview.push('…');
+    }
+    (count, preview)
+}
 
 /// Closing this tab would interrupt something.
 struct ClosePrompt {
@@ -1284,6 +1331,11 @@ impl App {
                 .find(|entity| tabs.data::<TabId>(*entity).is_some_and(|tab| tab.0 == id))
                 .map(|entity| (*pane, entity))
         })
+    }
+
+    fn tab_connection(&self, tab: u64) -> Option<&connections::Connection> {
+        let (pane, entity) = self.find_tab(tab)?;
+        self.pane_model.panes.get(pane)?.data(entity)
     }
 
     /// Goes to a tab, in whichever pane it is.
@@ -3287,6 +3339,7 @@ impl App {
                     self.sessions.blur_tree();
                 }
                 let reload = matches!(msg, sessions::panel::SessionsMessage::Reload);
+                let loaded = matches!(msg, sessions::panel::SessionsMessage::Loaded(_));
                 let was_busy = self.sessions.is_busy();
                 let had_tree = self.sessions.tree_focused();
                 let (task, requests) = self.sessions.update(msg);
@@ -3308,6 +3361,9 @@ impl App {
                     tasks.push(widget::text_input::focus(self.sessions.first_field()));
                 } else if was_busy && !self.sessions.is_busy() && requests.is_empty() {
                     tasks.push(self.leave_dialog());
+                }
+                if loaded {
+                    tasks.push(self.refresh_production());
                 }
                 if reload && self.commands.started() {
                     let store = self.sessions.store().clone();
@@ -3349,12 +3405,78 @@ impl App {
                 }
                 if let Some(tab_model) = self.pane_model.active() {
                     let entity = entity_opt.unwrap_or_else(|| tab_model.active());
+                    let connection = tab_model.data::<connections::Connection>(entity);
+                    let production = connection.is_some_and(|c| self.on_production(c))
+                        || tab_model
+                            .data::<sessions::OpenedSession>(entity)
+                            .is_some_and(|opened| self.sessions.is_production(&opened.0));
+                    let pane = self.pane_model.focused();
+                    if value.contains(['\n', '\r'])
+                        && (production || self.config.paste_confirm)
+                        && let Some(terminal) = self.terminal_id(pane, entity)
+                    {
+                        self.paste_prompt = Some(PastePrompt {
+                            pane,
+                            entity,
+                            terminal,
+                            name: tab_model
+                                .data::<TabTitle>(entity)
+                                .map(TabTitle::full)
+                                .unwrap_or_default(),
+                            address: connection.map(|c| c.target.display()),
+                            production,
+                            text: value,
+                            keep_asking: true,
+                        });
+                        self.pane_model.unfocus_all_terminals();
+                        // Enter must be harmless: once the dialog gave the focus
+                        // to its first control, it goes to the cancel button.
+                        return cosmic::task::future(async {
+                            connections::background::after(Duration::from_millis(80)).await;
+                            Message::PasteFocus
+                        });
+                    }
                     if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
                         let terminal = terminal.lock().unwrap();
                         terminal.paste(value);
                     }
                 }
                 return self.update_focus();
+            }
+            Message::PasteGo => {
+                if let Some(prompt) = self.paste_prompt.take() {
+                    if !prompt.keep_asking && !prompt.production {
+                        config_set!(paste_confirm, false);
+                    }
+                    // Only to the very terminal that was asked about.
+                    if self.terminal_id(prompt.pane, prompt.entity) == Some(prompt.terminal)
+                        && let Some(terminal) = self
+                            .pane_model
+                            .panes
+                            .get(prompt.pane)
+                            .and_then(|tabs| tabs.data::<Mutex<Terminal>>(prompt.entity))
+                    {
+                        terminal.lock().unwrap().paste(prompt.text);
+                    }
+                }
+                return self.leave_dialog();
+            }
+            Message::PasteFocus => {
+                if self.paste_prompt.is_some() {
+                    return widget::button::focus(PASTE_CANCEL_ID.clone());
+                }
+            }
+            Message::PasteCancel => {
+                self.paste_prompt = None;
+                return self.leave_dialog();
+            }
+            Message::PasteAsk(keep) => {
+                if let Some(prompt) = &mut self.paste_prompt {
+                    prompt.keep_asking = keep;
+                }
+            }
+            Message::PasteConfirm(ask) => {
+                config_set!(paste_confirm, ask);
             }
             Message::ProfileCollapse(_profile_id) => {
                 self.profile_expanded = None;
@@ -3601,6 +3723,14 @@ impl App {
                 .map_or_else(Task::none, |path| self.start_log(pane, entity, path));
                 return Task::batch([log, self.leave_dialog()]);
             }
+            Message::TabLogToggle(entity) => {
+                let on = self.tab_log(entity).is_some_and(|log| log.is_on());
+                return self.update(if on {
+                    Message::TabLogStop(entity)
+                } else {
+                    Message::TabLogStart(entity)
+                });
+            }
             Message::TabLogStop(entity) => {
                 if let Some(log) = self.tab_log(entity) {
                     log.stop();
@@ -3611,16 +3741,15 @@ impl App {
                     return self.open_folder_of(&path);
                 }
             }
-            Message::TabLogEnded(pane, entity, path, result) => {
+            Message::TabLogEnded(pane, entity, id, path, result) => {
                 if let Some(terminal) = self
                     .pane_model
                     .panes
                     .get(pane)
                     .and_then(|tabs| tabs.data::<Mutex<Terminal>>(entity))
                 {
-                    terminal.lock().unwrap().log.stop_if(&path);
+                    terminal.lock().unwrap().log.stop_if(id);
                 }
-                let id = self.log_notice.as_ref().map_or(0, |notice| notice.id + 1);
                 let failed = result.is_err();
                 self.log_notice = Some(LogNotice {
                     id,
@@ -3889,7 +4018,9 @@ impl App {
                             && let Some(connection) =
                                 tab_model.data_mut::<connections::Connection>(entity)
                         {
-                            established(connection, self.ssh_broker.as_ref());
+                            // Only for show: any server text could look like it,
+                            // so the password is not touched.
+                            connection.established();
                         }
                         // Not at once: the prompt may still be on its way.
                         if local && !self.directories_due {
@@ -4369,6 +4500,9 @@ impl App {
                         if let Some(old) = self.sessions.sftp_control(*tab) {
                             self.stop_files(&old);
                         }
+                        let production = self
+                            .tab_connection(*tab)
+                            .is_some_and(|connection| self.on_production(connection));
                         self.sessions.open_sftp(
                             *tab,
                             sessions::sftp_view::SftpView::new(
@@ -4377,6 +4511,7 @@ impl App {
                                 target.clone(),
                                 control.clone(),
                             ),
+                            production,
                         );
                         let front = self.sessions.is_front(*tab);
                         if front && !self.config.files_right {
@@ -4560,7 +4695,7 @@ impl App {
                         host: connection.target.host.clone(),
                         port: connection.target.port,
                         user: connection.target.user.clone(),
-                        production: self.sessions.is_production(&connection.session_id),
+                        production: self.on_production(connection),
                         state: connection.state,
                     });
                 } else if local && let Some(terminal) = tabs.data::<LocalTerminal>(entity) {
@@ -5178,6 +5313,59 @@ impl App {
                     .into(),
             ));
         }
+        if let Some(prompt) = &self.paste_prompt {
+            let (count, preview) = paste_preview(&prompt.text);
+            let mut place = widget::row::with_capacity(2)
+                .push(widget::text::heading(prompt.name.clone()))
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if let Some(address) = &prompt.address {
+                place = place.push(
+                    widget::text::caption(address.clone())
+                        .class(cosmic::theme::Text::Color(design::secondary_text())),
+                );
+            }
+            let mut control = widget::column::with_capacity(4)
+                .push(place)
+                .push(
+                    widget::container(widget::scrollable(
+                        widget::text::monotext(preview).width(Length::Fill),
+                    ))
+                    .max_height(260.0)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::Card),
+                )
+                .spacing(10);
+            if prompt.production {
+                control = control.push(
+                    widget::text::body(fl!("paste-production"))
+                        .class(cosmic::theme::Text::Color(design::warning_text())),
+                );
+            } else {
+                control = control.push(access(
+                    widget::checkbox(!prompt.keep_asking)
+                        .label(fl!("paste-stop-asking"))
+                        .on_toggle(|stop| Message::PasteAsk(!stop)),
+                    Kind::Click,
+                ));
+            }
+            return Some((
+                "paste",
+                widget::dialog()
+                    .title(fl!("paste-title", count = count))
+                    .control(control)
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel"))
+                            .on_press(Message::PasteCancel)
+                            .id(PASTE_CANCEL_ID.clone()),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("paste")).on_press(Message::PasteGo),
+                    )
+                    .into(),
+            ));
+        }
         if let Some(prompt) = &self.close_prompt {
             let mut body = vec![if prompt.connected {
                 fl!("close-tab-connected", name = prompt.name.as_str())
@@ -5356,6 +5544,7 @@ impl App {
     fn prompt_open(&self) -> bool {
         self.exit_prompt.is_some()
             || self.close_prompt.is_some()
+            || self.paste_prompt.is_some()
             || self.reconnect_prompt.is_some()
             || self.broadcast.reviewing()
             || self.history.asking()
@@ -5370,6 +5559,7 @@ impl App {
         use sessions::panel::{Purpose, Request};
         match request {
             Request::Launch(launch) => self.open_session(launch),
+            Request::OpenFolder(path) => self.open_folder_of(&path),
             Request::Browse(session_id) => self.browse_session(session_id),
             Request::SaveWorkspace(name) => {
                 let mut ids = Vec::new();
@@ -5399,7 +5589,15 @@ impl App {
                     Purpose::ImportSecureCrt | Purpose::SftpDownloadDir => DialogKind::OpenFolder,
                     Purpose::SftpUpload => DialogKind::OpenMultipleFiles,
                     Purpose::Export => DialogKind::SaveFile {
-                        filename: "termora-sessions.json".into(),
+                        filename: {
+                            let t = session_log::local_now();
+                            format!(
+                                "termora-backup-{}-{:02}-{:02}.json",
+                                t.tm_year + 1900,
+                                t.tm_mon + 1,
+                                t.tm_mday
+                            )
+                        },
                     },
                     Purpose::ImportTermora | Purpose::ImportZash | Purpose::IdentityFile => {
                         DialogKind::OpenFile
@@ -5474,6 +5672,15 @@ impl App {
                 target,
                 credential,
             } => {
+                // The files belong to the tab: they stay on the server it is
+                // connected to, even if the session leads elsewhere now.
+                let same = self.tab_connection(tab).is_some_and(|connection| {
+                    target.validated().is_ok_and(|t| t == connection.target)
+                });
+                if !same {
+                    self.sessions.report_files(tab, fl!("sftp-session-moved"));
+                    return self.sync_files();
+                }
                 let attempt = self.next_attempt();
                 self.sftp_attempts.insert(tab, attempt);
                 self.prepare_background(
@@ -5668,7 +5875,8 @@ impl App {
             broker.set_pid(token, terminal.shell_pid(), client);
         }
         let opened = sessions::OpenedSession(launch.session_id.clone());
-        let connection = connections::Connection::new(
+        let production = launch.production || self.sessions.is_production(&launch.session_id);
+        let mut connection = connections::Connection::new(
             id,
             launch.session_id,
             launch.name.clone(),
@@ -5677,6 +5885,10 @@ impl App {
             token,
         );
         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
+            connection.production = production
+                || tab_model
+                    .data::<connections::Connection>(entity)
+                    .is_some_and(|old| old.production);
             if let Some(old) = tab_model.data::<Mutex<Terminal>>(entity) {
                 terminal.log.take_over(&old.lock().unwrap().log);
             }
@@ -5732,6 +5944,7 @@ impl App {
                 name: connection.name,
                 tab_name: None,
                 files: false,
+                production: false,
                 kind: sessions::LaunchKind::Ssh {
                     target: connection.target,
                     credential: false,
@@ -5792,6 +6005,7 @@ impl App {
                 name: connection.name.clone(),
                 tab_name: None,
                 files: false,
+                production: false,
                 kind: sessions::LaunchKind::Ssh {
                     target: connection.target.clone(),
                     credential: false,
@@ -5807,9 +6021,10 @@ impl App {
         }) else {
             return Task::none();
         };
-        let launch = self
+        let mut launch = self
             .connect_like(&connection)
             .with_client(connections::ssh::Client::Sftp);
+        launch.production = connection.production;
         self.open_session(launch)
     }
 
@@ -5828,6 +6043,7 @@ impl App {
                 .connect_like(&connection)
                 .with_client(connection.client);
             launch.tab_name = tab_name;
+            launch.production = connection.production;
             return self.open_session(launch);
         }
         let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity) else {
@@ -5872,6 +6088,33 @@ impl App {
         Task::batch([task, self.update_title(Some(pane))])
     }
 
+    /// A connection opened on production stays so; one whose session became
+    /// production is from then on.
+    fn on_production(&self, connection: &connections::Connection) -> bool {
+        connection.production || self.sessions.is_production(&connection.session_id)
+    }
+
+    /// The sessions changed: a tab may be on production now.
+    fn refresh_production(&mut self) -> Task<Message> {
+        let tabs: Vec<_> = self
+            .pane_model
+            .panes
+            .iter()
+            .flat_map(|(pane, tabs)| tabs.iter().map(move |entity| (*pane, entity, tabs)))
+            .filter_map(|(pane, entity, tabs)| {
+                let connection = tabs.data::<connections::Connection>(entity)?;
+                Some((pane, entity, self.on_production(connection)))
+            })
+            .collect();
+        for (pane, entity, production) in tabs {
+            self.name_tab(pane, entity);
+            if production && let Some(tab) = self.tab_id(pane, entity) {
+                self.sessions.mark_production(tab);
+            }
+        }
+        self.show_title(self.pane_model.focused())
+    }
+
     /// Names a tab after what the user, its session or its shell calls it.
     /// Tabs with the same name, in any pane, get a number that stays theirs.
     fn name_tab(&mut self, pane: pane_grid::Pane, entity: segmented_button::Entity) {
@@ -5889,6 +6132,9 @@ impl App {
         if tabs
             .data::<sessions::OpenedSession>(entity)
             .is_some_and(|opened| self.sessions.is_production(&opened.0))
+            || tabs
+                .data::<connections::Connection>(entity)
+                .is_some_and(|connection| connection.production)
         {
             prefix = format!("{} · ", fl!("sessions-production-badge"));
         }
@@ -6021,6 +6267,7 @@ impl App {
         entity: segmented_button::Entity,
         path: PathBuf,
     ) -> Task<Message> {
+        let id = self.next_attempt();
         // The tab may be gone since the dialog opened.
         let Some(terminal) = self
             .pane_model
@@ -6033,14 +6280,14 @@ impl App {
         let outcome = {
             let terminal = terminal.lock().unwrap();
             let line = terminal.line_before_cursor();
-            terminal.log.start(path.clone(), &line)
+            terminal.log.start(id, path.clone(), &line)
         };
         self.log_notice = None;
         cosmic::task::future(async move {
             let result = outcome
                 .await
                 .unwrap_or_else(|_| Err(fl!("session-log-failed")));
-            Message::TabLogEnded(pane, entity, path, result)
+            Message::TabLogEnded(pane, entity, id, path, result)
         })
     }
 
@@ -6302,7 +6549,7 @@ impl App {
                     .push(state)
                     .push(muted("·".into()))
                     .push(widget::text::caption_heading(connection.name.clone()));
-                if self.sessions.is_production(&connection.session_id) {
+                if self.on_production(connection) {
                     row = row.push(
                         widget::container(
                             widget::text::caption_heading(fl!("sessions-production-badge"))
@@ -6467,10 +6714,7 @@ impl App {
             let production = self.pane_model.panes.iter().any(|(_, tabs)| {
                 tabs.iter().any(|entity| {
                     tabs.data::<connections::Connection>(entity)
-                        .is_some_and(|c| {
-                            self.broadcast.is_selected(c.id)
-                                && self.sessions.is_production(&c.session_id)
-                        })
+                        .is_some_and(|c| self.broadcast.is_selected(c.id) && self.on_production(c))
                 })
             });
             let color: Color = if production {
@@ -6580,6 +6824,7 @@ fn tab_state(
     entity: segmented_button::Entity,
 ) -> menu::TabState {
     menu::TabState {
+        shared: false,
         ssh: tabs.data::<connections::Connection>(entity).is_some(),
         logging: tabs
             .data::<Mutex<Terminal>>(entity)
@@ -6901,6 +7146,7 @@ impl Application for App {
             panel_drag: None,
             exit_prompt: None,
             close_prompt: None,
+            paste_prompt: None,
             sftp_drag: None,
             files_drag: None,
             panel_focus: false,
@@ -6960,6 +7206,9 @@ impl Application for App {
         }
         if self.close_prompt.is_some() {
             return self.update(Message::TabCloseCancel);
+        }
+        if self.paste_prompt.is_some() {
+            return self.update(Message::PasteCancel);
         }
         if self.row_actions.take().is_some() {
             return Task::none();
@@ -7074,10 +7323,17 @@ impl Application for App {
         let shown = self.config.show_sidebar;
         vec![
             named(
-                widget::button::custom(icon_cache_get("sidebar-symbolic", 16))
-                    .on_press(Message::ToggleSidebar)
-                    .padding(8)
-                    .class(design::activity_button(shown)),
+                widget::button::custom(icon_cache_get(
+                    if shown {
+                        "sidebar-shown-symbolic"
+                    } else {
+                        "sidebar-hidden-symbolic"
+                    },
+                    16,
+                ))
+                .on_press(Message::ToggleSidebar)
+                .padding(8)
+                .class(design::activity_button(shown)),
                 if shown {
                     fl!("hide-sidebar")
                 } else {
@@ -7130,6 +7386,24 @@ impl Application for App {
                 .map(|r| if r > 0.0 { r + pad } else { 0.0 })
                 .into()
         };
+        let left = if self.config.panel_shown() {
+            f32::from(self.config.panel_width) + design::RESIZE_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let right = if self.sftp_docked() {
+            self.sftp_width() + design::RESIZE_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let pane_widths = self.pane_model.panes.layout().pane_regions(
+            0.0,
+            0.0,
+            iced::Size::new(
+                (self.window_width - self.activity_bar_width() - left - right).max(0.0),
+                self.central_height(),
+            ),
+        );
         let pane_grid = PaneGrid::new(&self.pane_model.panes, |pane, tab_model, _is_maximized| {
             let mut tab_column = widget::column::with_capacity(1);
 
@@ -7139,6 +7413,8 @@ impl Application for App {
                 // tabs at a readable size, left-aligned, instead of
                 // stretching across wide windows. Many tabs overflow into
                 // the bar's scroll arrows.
+                let overflows = tabs as f32 * f32::from(TAB_MIN_WIDTH + TAB_GAP)
+                    > pane_widths.get(&pane).map_or(0.0, |r| r.width - 12.0);
                 let bar_width = tabs as f32 * f32::from(TAB_MAX_WIDTH + TAB_GAP);
                 tab_column = tab_column.push(
                     widget::container(
@@ -7161,7 +7437,10 @@ impl Application for App {
                                 .on_activate(Message::TabActivate)
                                 .context_menu(Some(menu::tab_menus(
                                     &self.key_binds,
-                                    tab_model.iter().map(|entity| tab_state(tab_model, entity)),
+                                    tab_model.iter().map(|entity| menu::TabState {
+                                        shared: overflows,
+                                        ..tab_state(tab_model, entity)
+                                    }),
                                 )))
                                 .on_context(move |entity| Message::TabPressed(pane, entity))
                                 .window_id_maybe(self.core.main_window_id())
@@ -7234,6 +7513,7 @@ impl Application for App {
                 // The terminal records what was under the right press; the widget opens the
                 // menu on release, so build it from that state
                 let tab = menu::TabState {
+                    shared: false,
                     ssh: tab_model.data::<connections::Connection>(entity).is_some(),
                     logging: terminal.lock().unwrap().log.is_on(),
                 };
@@ -7790,6 +8070,17 @@ fn expand_label(expanded: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{pane_border, pane_divider_color};
+
+    #[test]
+    fn pasted_text_is_shown_as_it_is() {
+        use super::paste_preview;
+        assert_eq!(paste_preview("a\r\nb\rc\n"), (3, "a\nb\nc\n".into()));
+        assert_eq!(paste_preview("ls\n").0, 1);
+        assert_eq!(paste_preview("a\x1b[2Jb\t|\n").1, "a\\u{1b}[2Jb    |\n");
+        let (count, preview) = paste_preview(&"x\n".repeat(1000));
+        assert_eq!(count, 1000);
+        assert!(preview.ends_with('…') && preview.len() < 1000);
+    }
 
     #[test]
     fn tab_numbers_survive_long_names() {

@@ -37,6 +37,7 @@ enum Chunk {
 }
 
 struct Active {
+    id: u64,
     path: PathBuf,
     queue: SyncSender<Chunk>,
     overrun: Arc<AtomicBool>,
@@ -54,7 +55,12 @@ pub struct LogSlot {
 impl LogSlot {
     /// Logs from now on to `path`, after `line`, which is on screen already.
     /// The receiver gets the outcome when the log ends.
-    pub fn start(&self, path: PathBuf, line: &str) -> oneshot::Receiver<Result<(), String>> {
+    pub fn start(
+        &self,
+        id: u64,
+        path: PathBuf,
+        line: &str,
+    ) -> oneshot::Receiver<Result<(), String>> {
         let (queue, chunks) = sync_channel(QUEUE);
         let (done, outcome) = oneshot::channel();
         let overrun = Arc::new(AtomicBool::new(false));
@@ -71,6 +77,7 @@ impl LogSlot {
             let _ = done.send(result);
         });
         self.replace(Some(Active {
+            id,
             path,
             queue,
             overrun,
@@ -82,9 +89,10 @@ impl LogSlot {
         self.replace(None);
     }
 
-    /// Ends the log at `path`, unless another one took its place.
-    pub fn stop_if(&self, path: &Path) {
-        if self.path().as_deref() == Some(path) {
+    /// Ends this log, unless another one took its place.
+    pub fn stop_if(&self, id: u64) {
+        let current = self.active.lock().unwrap().as_ref().map(|log| log.id);
+        if current == Some(id) {
             self.stop();
         }
     }
@@ -219,19 +227,36 @@ impl Drop for Writing {
 /// Waits for stopped logs to reach the disk, for a moment at most.
 pub fn wait_for_writers() {
     let writers = WRITERS.lock().unwrap();
-    let _ = WRITER_ENDED.wait_timeout_while(writers, Duration::from_secs(2), |n| *n > 0);
+    let left = WRITER_ENDED.wait_timeout_while(writers, Duration::from_secs(5), |n| *n > 0);
+    if left.is_ok_and(|(_, timeout)| timeout.timed_out()) {
+        log::error!("a session log could not be finished in time");
+    }
+}
+
+/// Opens a file only its owner can read, emptied only once it is known to be
+/// a plain one: never what a link leads to, nor a device or pipe.
+#[cfg(unix)]
+fn open_private(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        // Opening a pipe nobody reads would wait forever.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let found = file.metadata()?;
+    if !found.is_file() || found.nlink() != 1 {
+        return Err(io::Error::other(fl!("session-log-not-plain")));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 fn write_log(path: &Path, chunks: &Receiver<Chunk>, mut transcript: Transcript) -> io::Result<()> {
-    let mut options = File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Output may hold anything a server shows.
-        options.mode(0o600);
-    }
-    let mut file = BufWriter::new(options.open(path)?);
+    let mut file = BufWriter::new(open_private(path)?);
     writeln!(file, "# {} {}", fl!("session-log-started"), date_and_time())?;
     let mut parser = vte::Parser::new();
     loop {
@@ -561,7 +586,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("termora-log-{}", std::process::id()));
         let slot = LogSlot::default();
         slot.columns.store(80, Ordering::Relaxed);
-        let mut outcome = slot.start(path.clone(), "$ ");
+        // Replaced, as the user agreed to; readable by others until now.
+        std::fs::write(&path, "x".repeat(4096)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut outcome = slot.start(1, path.clone(), "$ ");
         slot.send(Chunk::Output(b"ls\r\nfile\r\n$ ex".to_vec()));
         // Reconnecting: another terminal goes on with it.
         let next = LogSlot::default();
@@ -582,6 +610,24 @@ mod tests {
         let lines: Vec<&str> = written.lines().collect();
         assert_eq!(&lines[1..lines.len() - 1], ["$ ls", "file", "$ exit"]);
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_log_never_follows_links_nor_opens_pipes() {
+        let dir = std::env::temp_dir().join(format!("termora-log-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        std::fs::write(&real, "kept").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        assert!(open_private(&dir.join("link")).is_err());
+        std::fs::hard_link(&real, dir.join("hard")).unwrap();
+        assert!(open_private(&dir.join("hard")).is_err());
+        let pipe = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: a valid, terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(open_private(&dir.join("pipe")).is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "kept");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

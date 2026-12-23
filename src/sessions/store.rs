@@ -312,6 +312,16 @@ fn clean_name(name: &str) -> Result<String, StoreError> {
     Ok(name.to_string())
 }
 
+/// The session as an import would write it, or why it cannot be.
+pub fn check_import(
+    item: &super::interchange::ImportedSession,
+) -> Result<SessionDraft, StoreError> {
+    for name in &item.folder {
+        clean_name(name)?;
+    }
+    validate_draft(&item.draft)
+}
+
 /// Splits a comma-separated tag list; trims, drops empties and duplicates.
 pub fn parse_tags(text: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
@@ -601,6 +611,8 @@ pub fn delete_workspace(connection: &mut Connection, id: &str) -> Result<(), Sto
 /// Result of an import.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImportSummary {
+    /// Id of the folder that was created.
+    pub folder_id: String,
     pub folder: String,
     pub imported: usize,
     pub skipped: Vec<String>,
@@ -638,6 +650,7 @@ pub fn import_plan(
     let mut folders: std::collections::HashMap<Vec<String>, String> =
         std::collections::HashMap::from([(Vec::new(), root.clone())]);
     let mut summary = ImportSummary {
+        folder_id: root.clone(),
         folder: root_name,
         imported: 0,
         skipped: plan.skipped.clone(),

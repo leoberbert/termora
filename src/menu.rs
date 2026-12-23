@@ -77,7 +77,7 @@ pub fn context_menu(
     items.push(item(fl!("menu-password-manager"), Action::PasswordManager));
     items.push(item(fl!("menu-settings"), Action::Settings));
     // Next to the other actions on the tab.
-    items.splice(4..4, log_items(tab.logging, |a| TabAction(entity, a)));
+    items.splice(4..4, log_items(tab, |a| TabAction(entity, a)));
     // If we have a link, prepend the link items
     if link.is_some() {
         items.insert(0, item(fl!("open-link"), Action::LaunchUrlByMenu));
@@ -97,14 +97,21 @@ pub fn context_menu(
 pub struct TabState {
     pub ssh: bool,
     pub logging: bool,
+    /// The bar may show this menu for another tab: it says nothing of a state.
+    pub shared: bool,
 }
 
 fn log_items<A: MenuAction>(
-    logging: bool,
+    tab: TabState,
     action: impl Fn(Action) -> A,
 ) -> Vec<MenuItem<A, String>> {
     let item = |label, a| MenuItem::Button(label, None, action(a));
-    if logging {
+    if tab.shared {
+        vec![
+            item(fl!("session-log-toggle"), Action::TabLogToggle),
+            item(fl!("session-log-folder"), Action::TabLogFolder),
+        ]
+    } else if tab.logging {
         vec![
             item(fl!("session-log-stop"), Action::TabLogStop),
             item(fl!("session-log-folder"), Action::TabLogFolder),
@@ -137,9 +144,9 @@ pub fn tab_menus(
             let mut items = vec![
                 item(fl!("rename-tab"), Action::TabRename),
                 item(fl!("duplicate-tab"), Action::TabDuplicate),
-                sftp_item(tab.ssh, Action::TabSftp),
+                sftp_item(tab.ssh || tab.shared, Action::TabSftp),
             ];
-            items.extend(log_items(tab.logging, |action| action));
+            items.extend(log_items(tab, |action| action));
             items.push(MenuItem::Divider);
             items.push(item(fl!("close-tab"), Action::TabClose));
             widget::menu::Tree::with_children(

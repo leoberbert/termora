@@ -368,6 +368,13 @@ impl App {
                         Message::TabNewInheritWorkingDirectory,
                     )),
             )
+            .add(
+                widget::settings::item::builder(fl!("paste-confirm"))
+                    .description(fl!("paste-confirm-description"))
+                    .control(
+                        widget::toggler(self.config.paste_confirm).on_toggle(Message::PasteConfirm),
+                    ),
+            )
             .add_maybe((!self.core.system_theme().transparent).then(|| {
                 widget::settings::item::builder(fl!("opacity"))
                     .description(format!("{}%", self.config.opacity))

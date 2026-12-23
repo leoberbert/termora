@@ -266,6 +266,7 @@ pub struct SftpView {
     /// File waiting for the user to choose where to download it.
     pending_download: Option<PendingDownload>,
     settings: TransferSettings,
+    elsewhere: usize,
     /// Remote folder an open file picker is uploading to.
     pending_upload: Option<String>,
     /// Disconnecting: waits for partial files to be removed.
@@ -364,6 +365,7 @@ impl SftpView {
             editing_path: false,
             pending_download: None,
             settings: TransferSettings::default(),
+            elsewhere: 0,
             pending_upload: None,
             closing: false,
             resume: None,
@@ -613,18 +615,14 @@ impl SftpView {
     }
 
     /// Starts queued transfers up to the concurrency limit.
-    fn pump(&mut self) -> Task<cosmic::Action<Message>> {
+    pub fn pump(&mut self) -> Task<cosmic::Action<Message>> {
         if !self.ready {
             return Task::none();
         }
         let mut tasks = Vec::new();
         let args = self.args();
         let epoch = self.epoch;
-        let mut running = self
-            .transfers
-            .iter()
-            .filter(|t| matches!(t.state, TransferState::Running(_)))
-            .count();
+        let mut running = self.elsewhere + self.running_transfers();
         for row in &mut self.transfers {
             if running >= self.settings.parallel {
                 break;
@@ -802,10 +800,20 @@ impl SftpView {
         !self.closing && (self.ready || self.error.is_none())
     }
 
-    pub fn set_settings(&mut self, settings: TransferSettings) -> Task<cosmic::Action<Message>> {
+    pub fn set_settings(&mut self, settings: TransferSettings) {
         self.settings = settings;
-        // More may run now; what runs already is never stopped.
-        self.pump()
+    }
+
+    pub fn running_transfers(&self) -> usize {
+        self.transfers
+            .iter()
+            .filter(|t| matches!(t.state, TransferState::Running(_)))
+            .count()
+    }
+
+    /// Transfers running in the other tabs: the limit is for all together.
+    pub fn set_elsewhere(&mut self, running: usize) {
+        self.elsewhere = running;
     }
 
     /// Downloads to the configured folder. A chosen folder that is gone is an
@@ -2692,7 +2700,7 @@ mod tests {
     fn a_missing_download_folder_is_reported_not_replaced() {
         let mut v = view();
         v.entries = vec![file("a.log")];
-        let _ = v.set_settings(TransferSettings {
+        v.set_settings(TransferSettings {
             dir: Some("/nonexistent/termora".into()),
             parallel: 1,
         });

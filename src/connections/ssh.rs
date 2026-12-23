@@ -10,7 +10,7 @@
 /// Upper bound for keepalive and connect timeout values, in seconds.
 pub const MAX_SECONDS: u32 = 3600;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum AuthMethod {
     /// Whatever OpenSSH and the user's configuration choose (agent, keys, password...).
     #[default]
@@ -50,7 +50,7 @@ pub enum Client {
     Sftp,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct SshTarget {
     pub host: String,
     pub port: Option<u16>,
