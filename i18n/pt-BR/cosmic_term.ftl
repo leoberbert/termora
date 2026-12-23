@@ -800,3 +800,20 @@ shortcut-fixed-send = Enviar o comando
 shortcut-refused-fixed = { $binding } é um atalho fixo ({ $action }). Pressione outra combinação.
 shortcut-refused-typing = { $binding } é usado para digitar. Use Ctrl, Alt ou Super.
 settings-profiles-empty = Nenhum perfil criado. Novas abas usam o seu shell padrão.
+
+# Keyring
+keyring-waiting = Consultando o chaveiro…
+keyring-unavailable = Não foi possível acessar o chaveiro do sistema.
+keyring-refused = O acesso ao chaveiro foi recusado.
+keyring-cancelled = Operação cancelada.
+keyring-no-collection = O chaveiro do sistema ainda não tem uma coleção padrão.
+keyring-not-found = A senha não está mais no chaveiro.
+keyring-exists = Já existe uma senha com esse nome.
+keyring-destination-gone = O terminal original não está mais disponível. Nenhuma senha foi inserida.
+keyring-session-changed = A sessão foi alterada durante a consulta ao chaveiro.
+keyring-retry = Tentar novamente
+keyring-skip = Digitar a senha no terminal
+keyring-not-connected = A nova conexão não foi iniciada: { $names }. Nenhuma senha foi usada. As conexões já abertas não são afetadas.
+keyring-not-saved = A última alteração de senha não foi salva.
+passwords-empty = Nenhuma senha salva.
+passwords-empty-description = As senhas são armazenadas no chaveiro do sistema.

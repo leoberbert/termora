@@ -52,3 +52,9 @@
   - Restaurar preferências padrão, com confirmação: volta aparência, terminal, conexões e arquivos ao original, sem alterar sessões, senhas, comandos, perfis, esquemas de cores, históricos, privacidade nem atalhos.
   - Histórico de conexões com a mesma apresentação do de comandos: agrupado por dia, com busca, filtro por resultado, endereço na dica e confirmação antes de limpar. Mostra os 1.000 registros guardados (eram 200).
   - Corrigido: fora do ambiente COSMIC, o tema "Estilo claro" aparecia escuro.
+- Homologação, parte 1: chaveiro e isolamento de credenciais.
+  - A página de senhas distingue "nenhuma senha salva", chaveiro indisponível, acesso recusado e operação cancelada, com Tentar novamente. Enquanto o chaveiro não responde, a página e a barra de status mostram a espera e permitem cancelar.
+  - Corrigido, com risco para credenciais: uma senha pedida para um terminal só é inserida se ele ainda estiver na mesma conexão e à vista; respostas que chegam depois de cancelar, fechar a página, a aba ou reconectar são descartadas. Se o endereço da sessão mudar durante a consulta, a senha não é usada.
+  - Se o chaveiro falhar ao conectar, um diálogo permite tentar de novo ou digitar a senha no terminal.
+  - Corrigido: renomear uma senha para um nome já usado apagava a outra; editar depois de renomear falhava; um chaveiro trancado não era desbloqueado pelo gerenciador de senhas. Senha nova começa oculta.
+  - Corrigido: fechar a janela pelo gerenciador de janelas encerrava túneis e transferências sem pedir confirmação.

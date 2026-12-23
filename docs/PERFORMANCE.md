@@ -279,6 +279,17 @@ Leitura: tempos dentro da dispersão, sem regressão visível. RSS e CPU em repo
 
 O histórico de rolagem agora é configurável; o padrão continua em 100.000 linhas por terminal.
 
+## Homologação 05A — chaveiro e credenciais
+
+Display virtual, ordem alternada, n=6, carga média ~2–3. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term | 579 [541–648] | 233,2 [233–261] | 0 [0–10] | 279 [243–305] |
+| termora | 323 [309–515] | 240,3 [240–241] | 0 | 283 [250–303] |
+
+O termora rodou no barramento D-Bus isolado da homologação, sem os portais do desktop: a abertura mais rápida vem disso, não de uma melhoria. RSS +2,3 MiB em relação ao patamar anterior, com a mesma ressalva. Lote PTY dentro da dispersão. Rebuild release incremental 45–57 s; 124 testes unitários em 0,3 s; 9 de ponta a ponta em 1,8 s. Binário: 70,3 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

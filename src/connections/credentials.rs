@@ -6,16 +6,67 @@
 //! stored under this application's id and the session id. Errors never
 //! contain secret material.
 
+use crate::fl;
 use secstr::SecUtf8;
+
+/// Why the keyring did not answer. The details go to the log, which never
+/// gets secret material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// No service, or it broke while answering.
+    Unavailable,
+    /// The service answered that access is not allowed.
+    Refused,
+    /// The user dismissed the keyring's own prompt.
+    Cancelled,
+    /// The service has no default collection to keep secrets in.
+    NoCollection,
+    NotFound,
+    /// Storing would replace another entry.
+    Exists,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&match self {
+            Self::Unavailable => fl!("keyring-unavailable"),
+            Self::Refused => fl!("keyring-refused"),
+            Self::Cancelled => fl!("keyring-cancelled"),
+            Self::NoCollection => fl!("keyring-no-collection"),
+            Self::NotFound => fl!("keyring-not-found"),
+            Self::Exists => fl!("keyring-exists"),
+        })
+    }
+}
 
 #[cfg(feature = "password_manager")]
 mod imp {
-    use super::SecUtf8;
+    use super::{Error, SecUtf8};
     use crate::identity::{APP_ID, APP_NAME};
-    use secret_service::{EncryptionType, SecretService};
+    use secret_service::{Collection, EncryptionType, SecretService};
     use std::collections::HashMap;
 
     const KIND: &str = "ssh-session";
+
+    impl From<secret_service::Error> for Error {
+        fn from(error: secret_service::Error) -> Self {
+            use secret_service::Error as E;
+            log::warn!("keyring: {error}");
+            match error {
+                E::Prompt => Self::Cancelled,
+                E::Locked => Self::Refused,
+                // D-Bus errors only tell their name in the message.
+                error if refused(&error.to_string()) => Self::Refused,
+                _ => Self::Unavailable,
+            }
+        }
+    }
+
+    pub(super) fn refused(message: &str) -> bool {
+        ["AccessDenied", "NotAuthorized", "IsLocked"]
+            .iter()
+            .any(|name| message.contains(name))
+    }
 
     fn attributes(session: &str) -> HashMap<&str, &str> {
         HashMap::from([
@@ -25,17 +76,24 @@ mod imp {
         ])
     }
 
-    fn describe(error: secret_service::Error) -> String {
-        format!("Secure storage error: {error}")
+    pub async fn connect<'a>() -> Result<SecretService<'a>, Error> {
+        Ok(SecretService::connect(EncryptionType::Dh).await?)
     }
 
-    pub async fn store(session: String, label: String, secret: SecUtf8) -> Result<(), String> {
-        let ss = SecretService::connect(EncryptionType::Dh)
-            .await
-            .map_err(describe)?;
-        let collection = ss.get_default_collection().await.map_err(describe)?;
-        collection.unlock().await.map_err(describe)?;
-        collection
+    /// The default collection; the service may ask the user to unlock it.
+    pub async fn unlocked<'a>(ss: &'a SecretService<'_>) -> Result<Collection<'a>, Error> {
+        let collection = match ss.get_default_collection().await {
+            Err(secret_service::Error::NoResult) => return Err(Error::NoCollection),
+            other => other?,
+        };
+        collection.unlock().await?;
+        Ok(collection)
+    }
+
+    pub async fn store(session: String, label: String, secret: SecUtf8) -> Result<(), Error> {
+        let ss = connect().await?;
+        unlocked(&ss)
+            .await?
             .create_item(
                 &format!("{APP_NAME} SSH - {label}"),
                 attributes(&session),
@@ -43,47 +101,33 @@ mod imp {
                 true,
                 "text/plain",
             )
-            .await
-            .map_err(describe)?;
+            .await?;
         Ok(())
     }
 
-    pub async fn load(session: String) -> Result<Option<SecUtf8>, String> {
-        let ss = SecretService::connect(EncryptionType::Dh)
-            .await
-            .map_err(describe)?;
-        let collection = ss.get_default_collection().await.map_err(describe)?;
-        collection.unlock().await.map_err(describe)?;
-        let items = collection
-            .search_items(attributes(&session))
-            .await
-            .map_err(describe)?;
+    pub async fn load(session: String) -> Result<Option<SecUtf8>, Error> {
+        let ss = connect().await?;
+        let collection = unlocked(&ss).await?;
+        let items = collection.search_items(attributes(&session)).await?;
         let Some(item) = items.first() else {
             return Ok(None);
         };
-        let bytes = item.get_secret().await.map_err(describe)?;
+        let mut bytes = item.get_secret().await?;
         let secret = SecUtf8::from(String::from_utf8_lossy(&bytes).into_owned());
-        let mut bytes = bytes;
         bytes.iter_mut().for_each(|b| *b = 0);
         std::hint::black_box(&bytes);
         Ok(Some(secret))
     }
 
-    pub async fn delete(sessions: Vec<String>) -> Result<(), String> {
+    pub async fn delete(sessions: Vec<String>) -> Result<(), Error> {
         if sessions.is_empty() {
             return Ok(());
         }
-        let ss = SecretService::connect(EncryptionType::Dh)
-            .await
-            .map_err(describe)?;
-        let collection = ss.get_default_collection().await.map_err(describe)?;
+        let ss = connect().await?;
+        let collection = unlocked(&ss).await?;
         for session in &sessions {
-            for item in collection
-                .search_items(attributes(session))
-                .await
-                .map_err(describe)?
-            {
-                item.delete().await.map_err(describe)?;
+            for item in collection.search_items(attributes(session)).await? {
+                item.delete().await?;
             }
         }
         Ok(())
@@ -92,19 +136,17 @@ mod imp {
 
 #[cfg(not(feature = "password_manager"))]
 mod imp {
-    use super::SecUtf8;
+    use super::{Error, SecUtf8};
 
-    const UNAVAILABLE: &str = "This build has no secure storage support";
-
-    pub async fn store(_session: String, _label: String, _secret: SecUtf8) -> Result<(), String> {
-        Err(UNAVAILABLE.into())
+    pub async fn store(_session: String, _label: String, _secret: SecUtf8) -> Result<(), Error> {
+        Err(Error::Unavailable)
     }
 
-    pub async fn load(_session: String) -> Result<Option<SecUtf8>, String> {
-        Err(UNAVAILABLE.into())
+    pub async fn load(_session: String) -> Result<Option<SecUtf8>, Error> {
+        Err(Error::Unavailable)
     }
 
-    pub async fn delete(_sessions: Vec<String>) -> Result<(), String> {
+    pub async fn delete(_sessions: Vec<String>) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -112,4 +154,26 @@ mod imp {
 /// Whether secrets can be stored at all in this build.
 pub const AVAILABLE: bool = cfg!(feature = "password_manager");
 
+#[cfg(feature = "password_manager")]
+pub use imp::{connect, unlocked};
 pub use imp::{delete, load, store};
+
+#[cfg(all(test, feature = "password_manager"))]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn dismissed_locked_and_missing_services_are_told_apart() {
+        use secret_service::Error as E;
+        assert_eq!(Error::from(E::Prompt), Error::Cancelled);
+        assert_eq!(Error::from(E::Locked), Error::Refused);
+        assert_eq!(Error::from(E::Unavailable), Error::Unavailable);
+        assert_eq!(Error::from(E::PromptDisconnected), Error::Unavailable);
+        assert!(super::imp::refused(
+            "org.freedesktop.DBus.Error.AccessDenied: rejected"
+        ));
+        assert!(!super::imp::refused(
+            "org.freedesktop.DBus.Error.ServiceUnknown: not provided"
+        ));
+    }
+}

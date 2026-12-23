@@ -62,6 +62,7 @@ mod icon_cache;
 
 use key_bind::key_binds;
 mod key_bind;
+mod keyring;
 
 mod shortcuts;
 
@@ -229,6 +230,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Set settings
     let mut settings = Settings::default();
     settings = settings.theme(config.ui_theme());
+    // Closing from the window manager asks the same as the close button.
+    settings = settings.exit_on_close(false);
     settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
 
     // Flags
@@ -456,8 +459,6 @@ pub enum Message {
     PaneToggleMaximized,
     #[cfg(feature = "password_manager")]
     PasswordManager(password_manager::PasswordManagerMessage),
-    #[cfg(feature = "password_manager")]
-    PasswordPaste(secstr::SecUtf8, pane_grid::Pane, segmented_button::Entity),
     Paste(Option<segmented_button::Entity>),
     PastePrimary(Option<segmented_button::Entity>),
     PasteValue(Option<segmented_button::Entity>, String),
@@ -488,19 +489,29 @@ pub enum Message {
     FilesRight(bool),
     PanelDragEnd,
     PanelWidthReset,
-    WindowSize(f32, f32),
+    WindowSize(window::Id, f32, f32),
+    /// The window manager asks to close a window.
+    CloseRequested(window::Id),
+    /// The main window is gone.
+    Exit,
     /// The keyring lookup for an SSH launch finished.
     SshLaunch(
+        u64,
         Box<sessions::LaunchSpec>,
-        Option<(pane_grid::Pane, segmented_button::Entity, u64)>,
-        Result<Option<secstr::SecUtf8>, String>,
+        keyring::Existing,
+        Result<Option<secstr::SecUtf8>, connections::credentials::Error>,
     ),
+    /// Stops waiting for the keyring.
+    KeyringCancel,
+    KeyringRetry,
+    KeyringSkip,
+    KeyringDismiss,
     SshReconnect(pane_grid::Pane, segmented_button::Entity),
     ReconnectConfirm,
     ReconnectCancel,
     BackgroundLaunch(
         Box<BackgroundLaunch>,
-        Result<Option<secstr::SecUtf8>, String>,
+        Result<Option<secstr::SecUtf8>, connections::credentials::Error>,
     ),
     SessionsDialogResult(sessions::panel::Purpose, DialogResult),
     BroadcastToggle,
@@ -681,6 +692,9 @@ pub struct App {
     /// the same place.
     settings_scroll: f32,
     restore_prompt: Option<settings::Restore>,
+    /// Connections waiting for the keyring.
+    keyring_waits: Vec<keyring::Wait>,
+    keyring_notice: Option<keyring::Notice>,
     /// Why the captured combination was refused.
     shortcut_error: Option<String>,
 }
@@ -911,8 +925,8 @@ impl App {
             }
             #[cfg(feature = "password_manager")]
             ContextPage::PasswordManager => {
-                self.password_mgr.pane = Some(self.pane_model.focused());
-                tasks.push(self.password_mgr.refresh_password_list());
+                self.password_mgr.destination = self.password_destination();
+                tasks.push(self.password_mgr.ask(password_manager::Query::List));
             }
             ContextPage::Profiles | ContextPage::About => {}
         }
@@ -2790,10 +2804,19 @@ impl App {
                     }
                 }
             }
-            Message::WindowSize(width, height) => {
-                self.window_height = height;
-                self.window_width = width;
+            // The file picker is a window of its own.
+            Message::WindowSize(id, width, height) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.window_height = height;
+                    self.window_width = width;
+                }
             }
+            Message::CloseRequested(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return self.update(Message::AskExit(false));
+                }
+            }
+            Message::Exit => return iced::exit(),
             Message::PanelWidthReset => {
                 self.panel_drag = None;
                 self.sessions
@@ -2814,10 +2837,13 @@ impl App {
                 }
                 return Task::batch([load, self.update_focus()]);
             }
-            Message::SshLaunch(launch, existing, secret) => match secret {
-                Ok(secret) => return self.launch_ssh(*launch, secret, existing),
-                Err(error) => self.sessions.report_error(error),
-            },
+            Message::SshLaunch(attempt, launch, existing, secret) => {
+                return self.ssh_secret(attempt, launch, existing, secret);
+            }
+            Message::KeyringCancel => self.cancel_waits(),
+            Message::KeyringRetry => return self.keyring_retry(),
+            Message::KeyringSkip => return self.keyring_skip(),
+            Message::KeyringDismiss => return self.keyring_dismiss(),
             Message::SshReconnect(pane, entity) => return self.reconnect(pane, entity, false),
             Message::ReconnectConfirm => {
                 if let Some(prompt) = self.reconnect_prompt.take() {
@@ -2833,13 +2859,43 @@ impl App {
                 self.connection_event_tx = Some(tx);
             }
             Message::BackgroundLaunch(launch, secret) => {
+                if let BackgroundLaunch::Sftp { attempt, .. } = &*launch {
+                    self.end_wait(*attempt);
+                }
                 if !self.still_wanted(&launch) {
                     return Task::none();
                 }
-                return match secret {
-                    Ok(secret) => self.launch_background(*launch, secret),
-                    Err(error) => self.background_failed(&launch, error),
+                let (session_id, target) = match &*launch {
+                    BackgroundLaunch::Tunnels {
+                        session_id, target, ..
+                    }
+                    | BackgroundLaunch::Sftp {
+                        session_id, target, ..
+                    } => (session_id, target),
                 };
+                let text = match secret {
+                    Ok(secret) if self.target_unchanged(session_id, target) => {
+                        return self.launch_background(*launch, secret);
+                    }
+                    Ok(_) => fl!("keyring-session-changed"),
+                    Err(error) => error.to_string(),
+                };
+                match *launch {
+                    BackgroundLaunch::Sftp {
+                        session_id, name, ..
+                    } => self.keyring_failed(text, keyring::Failed::Sftp { session_id, name }),
+                    BackgroundLaunch::Tunnels { session_id, .. } => {
+                        return self.sessions.set_tunnel_status(
+                            session_id,
+                            Some(sessions::panel::TunnelStatus::Failed(
+                                sessions::panel::TunnelError {
+                                    summary: text,
+                                    details: String::new(),
+                                },
+                            )),
+                        );
+                    }
+                }
             }
             Message::SessionsDialogResult(purpose, result) => {
                 self.dialog_opt = None;
@@ -3052,36 +3108,7 @@ impl App {
                 return Task::batch(tasks);
             }
             #[cfg(feature = "password_manager")]
-            Message::PasswordManager(msg) => {
-                if matches!(
-                    msg,
-                    password_manager::PasswordManagerMessage::FetchAndPastePassword(_)
-                ) {
-                    self.password_mgr.tab = self
-                        .password_mgr
-                        .pane
-                        .and_then(|pane| self.pane_model.panes.get(pane))
-                        .map(|tabs| tabs.active());
-                }
-                return self.password_mgr.update(msg);
-            }
-            #[cfg(feature = "password_manager")]
-            Message::PasswordPaste(password, pane, entity) => {
-                // The keyring may answer late: only the tab it was asked for,
-                // still shown, with the password list still open.
-                if let Some(tab_model) = self.pane_model.panes.get(pane)
-                    && tab_model.active() == entity
-                    && self.settings_open
-                    && self.context_page == ContextPage::PasswordManager
-                    && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
-                {
-                    let terminal = terminal.lock().unwrap();
-                    terminal.paste(password.into_unsecure());
-                    terminal.input_scroll(b"\n".as_slice());
-                    drop(terminal);
-                    return self.close_context();
-                }
-            }
+            Message::PasswordManager(msg) => return self.update_passwords(msg),
             Message::Paste(entity_opt) => {
                 return clipboard::read().map(move |value_opt| match value_opt {
                     Some(value) => action::app(Message::PasteValue(entity_opt, value)),
@@ -3841,24 +3868,6 @@ impl App {
         Task::batch([task, self.update_title(Some(pane))])
     }
 
-    /// Reads the session secret from the keyring off the UI thread, if any,
-    /// then starts `ssh` (in a new tab, or in place of `existing`).
-    fn prepare_ssh(
-        &mut self,
-        launch: sessions::LaunchSpec,
-        credential: bool,
-        existing: Option<(pane_grid::Pane, segmented_button::Entity, u64)>,
-    ) -> Task<Message> {
-        if !credential {
-            return self.launch_ssh(launch, None, existing);
-        }
-        let session_id = launch.session_id.clone();
-        cosmic::task::future(async move {
-            let secret = connections::credentials::load(session_id).await;
-            Message::SshLaunch(Box::new(launch), existing, secret)
-        })
-    }
-
     /// Registers a connection attempt with the broker and returns what `ssh`
     /// needs to report back: the `LocalCommand` and environment.
     fn ssh_hooks(&mut self, id: u64, secret: Option<secstr::SecUtf8>) -> SshHooks {
@@ -4396,10 +4405,7 @@ impl App {
     fn active_target(&self) -> Option<broadcast::Target> {
         let tabs = self.pane_model.active()?;
         let entity = tabs.active();
-        let id = match tabs.data::<connections::Connection>(entity) {
-            Some(connection) => connection.id,
-            None => tabs.data::<LocalTerminal>(entity)?.0,
-        };
+        let id = self.terminal_id(self.pane_model.focused(), entity)?;
         self.terminal_targets().into_iter().find(|t| t.id == id)
     }
 
@@ -4587,15 +4593,21 @@ impl App {
     /// A dialog owns the keyboard: neither the terminals nor the application
     /// shortcuts may react to it.
     fn modal_open(&self) -> bool {
+        self.prompt_open()
+            || self.commands.is_busy()
+            || self.sessions.is_busy()
+            || self.settings_open
+    }
+
+    /// A question is shown, over the settings if they are open.
+    fn prompt_open(&self) -> bool {
         self.exit_prompt.is_some()
             || self.reconnect_prompt.is_some()
             || self.broadcast.reviewing()
-            || self.commands.is_busy()
             || self.history.asking()
-            || self.sessions.is_busy()
+            || self.keyring_notice.is_some()
             || self.shortcut_conflict.is_some()
             || self.restore_prompt.is_some()
-            || self.settings_open
     }
 
     fn handle_panel_request(&mut self, request: sessions::panel::Request) -> Task<Message> {
@@ -4725,6 +4737,9 @@ impl App {
             BackgroundLaunch::Tunnels { session_id, .. }
             | BackgroundLaunch::Sftp { session_id, .. } => session_id.clone(),
         };
+        if let BackgroundLaunch::Sftp { attempt, name, .. } = &launch {
+            self.wait_for_sftp(*attempt, name.clone());
+        }
         cosmic::task::future(async move {
             let secret = connections::credentials::load(session_id).await;
             Message::BackgroundLaunch(Box::new(launch), secret)
@@ -4973,6 +4988,7 @@ impl App {
             None => Task::none(),
         };
         self.forget_connection(pane, entity);
+        self.forget_waits(entity);
         let Some(tabs) = self.pane_model.panes.get_mut(pane) else {
             return history;
         };
@@ -5131,6 +5147,25 @@ impl App {
             }
         }
         row = row.push(widget::Space::new().width(Length::Fill).height(1));
+        if !self.keyring_waits.is_empty() {
+            row = row
+                .push(muted_status_icon("dialog-password-symbolic"))
+                .push(widget::text::caption_heading(format!(
+                    "{} {}",
+                    fl!("keyring-waiting"),
+                    self.keyring_waits
+                        .iter()
+                        .map(|w| w.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )))
+                .push(
+                    widget::button::custom(widget::text::caption(fl!("cancel")))
+                        .on_press(Message::KeyringCancel)
+                        .class(cosmic::theme::Button::Text)
+                        .padding([0, 4]),
+                );
+        }
         if let Some((server, pending)) = self.sessions.sftp_activity()
             && pending > 0
         {
@@ -5584,6 +5619,8 @@ impl Application for App {
             settings_scroll_id: widget::Id::unique(),
             settings_scroll: 0.0,
             restore_prompt: None,
+            keyring_waits: Vec::new(),
+            keyring_notice: None,
             shortcut_error: None,
         };
         // No file manager is open yet, so there is nothing to start.
@@ -5602,6 +5639,10 @@ impl Application for App {
             .then_some(Message::AskExit(false))
     }
 
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        (self.core.main_window_id() == Some(id)).then_some(Message::Exit)
+    }
+
     //TODO: currently the first escape unfocuses, and the second calls this function
     fn on_escape(&mut self) -> Task<Message> {
         if self.exit_prompt.is_some() {
@@ -5609,6 +5650,9 @@ impl Application for App {
         }
         if self.reconnect_prompt.is_some() {
             return self.update(Message::ReconnectCancel);
+        }
+        if self.keyring_notice.is_some() {
+            return self.keyring_dismiss();
         }
         if self.broadcast.reviewing() {
             return self.update_broadcast(broadcast::Message::CancelReview);
@@ -5747,6 +5791,9 @@ impl Application for App {
                     )
                     .into(),
             );
+        }
+        if let Some(notice) = &self.keyring_notice {
+            return Some(self.keyring_dialog(notice));
         }
         if let Some(dialog) = self.broadcast.dialog() {
             return Some(dialog.map(Message::Broadcast));
@@ -6241,7 +6288,7 @@ impl Application for App {
         struct ConnectionEventSubscription;
 
         Subscription::batch([
-            event::listen_with(|event, status, _window_id| match event {
+            event::listen_with(|event, status, window_id| match event {
                 Event::Keyboard(KeyEvent::KeyPressed {
                     key,
                     physical_key,
@@ -6278,7 +6325,10 @@ impl Application for App {
                     Some(Message::CopyPrimary(None))
                 }
                 Event::Window(iced::window::Event::Resized(size)) => {
-                    Some(Message::WindowSize(size.width, size.height))
+                    Some(Message::WindowSize(window_id, size.width, size.height))
+                }
+                Event::Window(iced::window::Event::CloseRequested) => {
+                    Some(Message::CloseRequested(window_id))
                 }
                 _ => None,
             }),

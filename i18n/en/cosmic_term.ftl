@@ -764,3 +764,20 @@ shortcut-fixed-send = Send the command
 shortcut-refused-fixed = { $binding } is a fixed shortcut ({ $action }). Press another combination.
 shortcut-refused-typing = { $binding } is needed for typing. Use Ctrl, Alt or Super.
 settings-profiles-empty = No profile created. New tabs use your default shell.
+
+# Keyring
+keyring-waiting = Asking the keyring…
+keyring-unavailable = The system keyring could not be accessed.
+keyring-refused = Access to the keyring was refused.
+keyring-cancelled = Operation cancelled.
+keyring-no-collection = The system keyring has no default collection yet.
+keyring-not-found = The password is no longer in the keyring.
+keyring-exists = There is already a password with this name.
+keyring-destination-gone = The original terminal is no longer available. No password was inserted.
+keyring-session-changed = The session changed while the keyring was being asked.
+keyring-retry = Try again
+keyring-skip = Type the password in the terminal
+keyring-not-connected = The new connection was not started: { $names }. No password was used. Open connections are not affected.
+keyring-not-saved = The last password change was not saved.
+passwords-empty = No saved password.
+passwords-empty-description = Passwords are stored in the system keyring.

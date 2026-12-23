@@ -1201,7 +1201,7 @@ impl SessionsPanel {
                 match ids {
                     Ok(ids) => {
                         if let Err(error) = credentials::delete(ids).await {
-                            return to_app(SessionsMessage::SecretKept(error));
+                            return to_app(SessionsMessage::SecretKept(error.to_string()));
                         }
                     }
                     Err(error) => return to_app(SessionsMessage::Saved(Err(error))),
@@ -4050,7 +4050,7 @@ async fn save_session(
                 let id = id.clone();
                 let _ = store.run(move |c| store::delete_session(c, &id)).await;
             }
-            return Err(StoreError::Unavailable(error));
+            return Err(StoreError::Unavailable(error.to_string()));
         }
         return store
             .run(move |c| store::set_credential(c, &id, true))
@@ -4059,7 +4059,7 @@ async fn save_session(
     if drop_secret {
         credentials::delete(vec![id.clone()])
             .await
-            .map_err(StoreError::Unavailable)?;
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
         return store
             .run(move |c| store::set_credential(c, &id, false))
             .await;
