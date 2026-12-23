@@ -1,0 +1,94 @@
+name: Packaging
+
+# CI dos pacotes: constrói o pacote Arch e o Flatpak quando algo que os afeta
+# muda, para que uma tag nunca seja a primeira vez que eles são construídos.
+on:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'justfile'
+      - 'build.rs'
+      - 'res/**'
+      - 'i18n/**'
+      - '.github/workflows/packaging.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'justfile'
+      - 'build.rs'
+      - 'res/**'
+      - '.github/workflows/packaging.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dist:
+    name: Source tarball (vendored)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - run: just dist
+      - uses: actions/upload-artifact@v4
+        with: {name: dist, path: dist/*.tar.gz, retention-days: 3}
+
+  arch:
+    name: Arch Linux (makepkg + namcap)
+    needs: dist
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - name: Build
+        run: packaging/ci/build-arch.sh dist/*.tar.gz out
+      - name: namcap
+        run: |
+          pacman -S --noconfirm --needed namcap >/dev/null
+          namcap packaging/arch/PKGBUILD
+          namcap out/*.pkg.tar.zst
+      - name: .SRCINFO
+        run: |
+          useradd -m checker 2>/dev/null || true
+          cp packaging/arch/PKGBUILD /home/checker/ && chown checker /home/checker/PKGBUILD
+          su checker -c 'cd ~ && makepkg --printsrcinfo' > SRCINFO
+          cat SRCINFO
+      - uses: actions/upload-artifact@v4
+        with: {name: arch, path: out/*.pkg.tar.zst, retention-days: 3}
+
+  flatpak:
+    name: Flatpak (build + lint)
+    needs: dist
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - name: Point the manifest at this tarball
+        run: |
+          tarball=$(basename dist/*-vendored.tar.gz)
+          sed -i "s|path: ../../dist/.*-vendored.tar.gz|path: ../../dist/$tarball|" packaging/flatpak/io.github.leoberbert.Termora.yml
+          grep -n 'path: ../../dist/' packaging/flatpak/io.github.leoberbert.Termora.yml
+      - name: Lint manifest
+        run: flatpak-builder-lint manifest packaging/flatpak/io.github.leoberbert.Termora.yml || echo "::warning::flatpak-builder-lint reported issues (see above)"
+      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
+        with:
+          bundle: termora.flatpak
+          manifest-path: packaging/flatpak/io.github.leoberbert.Termora.yml
+          cache: false

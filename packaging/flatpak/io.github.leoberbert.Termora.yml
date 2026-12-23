@@ -30,7 +30,7 @@ modules:
         CARGO_HOME: /run/build/termora/cargo
     build-commands:
       # dist tarball: sources plus vendor.tar (.cargo/config.toml and vendor/).
-      - tar xf vendor.tar
+      - tar --no-same-owner -xf vendor.tar
       - cargo build --release --frozen --offline
       - install -Dm0755 target/release/termora /app/bin/termora
       - install -Dm0644 target/xdgen/io.github.leoberbert.Termora.desktop /app/share/applications/io.github.leoberbert.Termora.desktop

@@ -20,7 +20,7 @@
       <li>Passwords only in the system keyring</li>
       <li>Imports sessions from OpenSSH, Zashterminal and SecureCRT</li>
     </ul>
-    <p>It is derived from System76's COSMIC Terminal and keeps its terminal engine, tabs and split panes.</p>
+    <p>It is based on COSMIC Terminal and keeps its terminal engine, tabs and split panes.</p>
   </description>
   <keywords>
     <keyword>Command</keyword>
