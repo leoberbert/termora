@@ -13,6 +13,8 @@ pub enum PasswordManagerMessage {
     FetchAndPastePassword(String),
     FetchAndExpand(String),
     Collapse,
+    /// Asks before deleting; `None` takes the question back.
+    AskDelete(Option<String>),
     Delete(String),
     Expand(String, secstr::SecUtf8),
     New,
@@ -46,7 +48,11 @@ pub struct PasswordManager {
     //password manager was opened. Just to be sure it doesn't change under
     //our feet.
     pub pane: Option<widget::pane_grid::Pane>,
+    /// Tab the password was asked for.
+    pub tab: Option<widget::segmented_button::Entity>,
     pub expanded_entry: Option<String>,
+    /// Entry whose deletion waits for a confirmation.
+    deleting: Option<String>,
 }
 
 impl PasswordManager {
@@ -55,7 +61,9 @@ impl PasswordManager {
             input_state: None,
             password_list: Default::default(),
             pane: None,
+            tab: None,
             expanded_entry: None,
+            deleting: None,
         }
     }
 
@@ -70,7 +78,9 @@ impl PasswordManager {
             PasswordManagerMessage::FetchAndExpand(identifier) => {
                 return self.fetch_and_expand(identifier);
             }
+            PasswordManagerMessage::AskDelete(identifier) => self.deleting = identifier,
             PasswordManagerMessage::Delete(identifier) => {
+                self.deleting = None;
                 return self.delete_password(identifier);
             }
             PasswordManagerMessage::RefreshList => {
@@ -140,14 +150,16 @@ impl PasswordManager {
         self.input_state = None;
         self.password_list.clear();
         self.pane = None;
+        self.tab = None;
         self.expanded_entry = None;
+        self.deleting = None;
     }
 
     pub fn fetch_and_paste(&self, identifier: String) -> Task<cosmic::Action<Message>> {
-        if let Some(pane) = self.pane {
+        if let (Some(pane), Some(tab)) = (self.pane, self.tab) {
             cosmic::task::future(async move {
                 match store::get_password(identifier.clone()).await {
-                    Ok(password) => Message::PasswordPaste(password, pane),
+                    Ok(password) => Message::PasswordPaste(password, pane, tab),
                     Err(err) => Message::PasswordManager(PasswordManagerMessage::Error(format!(
                         "Failed to fetch password {identifier}: {err}"
                     ))),
@@ -279,6 +291,29 @@ impl PasswordManager {
         for password_id in &self.password_list {
             let expanded = self.expanded_entry.as_ref() == Some(password_id);
 
+            if self.deleting.as_ref() == Some(password_id) {
+                passwords_section = passwords_section.add(
+                    widget::row::with_children(vec![
+                        widget::text::body(fl!("password-delete-ask", name = password_id.as_str()))
+                            .width(Length::Fill)
+                            .into(),
+                        widget::button::standard(fl!("cancel"))
+                            .on_press(Message::PasswordManager(PasswordManagerMessage::AskDelete(
+                                None,
+                            )))
+                            .into(),
+                        widget::button::destructive(fl!("sessions-delete"))
+                            .on_press(Message::PasswordManager(PasswordManagerMessage::Delete(
+                                password_id.clone(),
+                            )))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space_xxs),
+                );
+                continue;
+            }
+
             passwords_section = passwords_section.add(
                 widget::settings::item::item_row(vec![
                     widget::button::text(password_id.clone())
@@ -287,24 +322,29 @@ impl PasswordManager {
                             PasswordManagerMessage::FetchAndPastePassword(password_id.clone()),
                         ))
                         .into(),
-                    widget::button::custom(icon_cache_get("edit-delete-symbolic", 16))
-                        .on_press(Message::PasswordManager(PasswordManagerMessage::Delete(
-                            password_id.clone(),
-                        )))
-                        .class(style::Button::Icon)
-                        .into(),
-                    if expanded {
-                        widget::button::custom(icon_cache_get("go-up-symbolic", 16))
-                            .on_press(Message::PasswordManager(PasswordManagerMessage::Collapse))
-                    } else {
-                        widget::button::custom(icon_cache_get("go-down-symbolic", 16)).on_press(
-                            Message::PasswordManager(PasswordManagerMessage::FetchAndExpand(
-                                password_id.clone(),
-                            )),
-                        )
-                    }
-                    .class(style::Button::Icon)
-                    .into(),
+                    crate::named(
+                        widget::button::custom(icon_cache_get("edit-delete-symbolic", 16))
+                            .on_press(Message::PasswordManager(PasswordManagerMessage::AskDelete(
+                                Some(password_id.clone()),
+                            )))
+                            .class(style::Button::Icon),
+                        fl!("password-delete"),
+                    ),
+                    crate::named(
+                        if expanded {
+                            widget::button::custom(icon_cache_get("go-up-symbolic", 16)).on_press(
+                                Message::PasswordManager(PasswordManagerMessage::Collapse),
+                            )
+                        } else {
+                            widget::button::custom(icon_cache_get("go-down-symbolic", 16)).on_press(
+                                Message::PasswordManager(PasswordManagerMessage::FetchAndExpand(
+                                    password_id.clone(),
+                                )),
+                            )
+                        }
+                        .class(style::Button::Icon),
+                        crate::expand_label(expanded),
+                    ),
                 ])
                 .align_y(Alignment::Center)
                 .spacing(space_xxs),

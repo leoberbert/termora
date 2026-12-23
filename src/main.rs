@@ -454,7 +454,7 @@ pub enum Message {
     #[cfg(feature = "password_manager")]
     PasswordManager(password_manager::PasswordManagerMessage),
     #[cfg(feature = "password_manager")]
-    PasswordPaste(secstr::SecUtf8, pane_grid::Pane),
+    PasswordPaste(secstr::SecUtf8, pane_grid::Pane, segmented_button::Entity),
     Paste(Option<segmented_button::Entity>),
     PastePrimary(Option<segmented_button::Entity>),
     PasteValue(Option<segmented_button::Entity>, String),
@@ -489,10 +489,12 @@ pub enum Message {
     /// The keyring lookup for an SSH launch finished.
     SshLaunch(
         Box<sessions::LaunchSpec>,
-        Option<(pane_grid::Pane, segmented_button::Entity)>,
+        Option<(pane_grid::Pane, segmented_button::Entity, u64)>,
         Result<Option<secstr::SecUtf8>, String>,
     ),
     SshReconnect(pane_grid::Pane, segmented_button::Entity),
+    ReconnectConfirm,
+    ReconnectCancel,
     BackgroundLaunch(
         Box<BackgroundLaunch>,
         Result<Option<secstr::SecUtf8>, String>,
@@ -507,7 +509,6 @@ pub enum Message {
     CommandHistoryEntries(usize),
     /// A panel or bar text field took focus: terminals release the keyboard.
     FieldFocus,
-    SshCloseTab(pane_grid::Pane, segmented_button::Entity),
     ConnectionEvent(connections::broker::Event),
     ConnectionEventTx(iced::futures::channel::mpsc::UnboundedSender<connections::broker::Event>),
     ProfileCollapse(ProfileId),
@@ -534,6 +535,8 @@ pub enum Message {
     TabActivate(segmented_button::Entity),
     TabActivateJump(usize),
     TabClose(Option<segmented_button::Entity>),
+    /// Tab ids are only unique inside their pane.
+    TabCloseIn(pane_grid::Pane, segmented_button::Entity),
     TabContextAction(segmented_button::Entity, Action),
     TabContextMenu(pane_grid::Pane, Option<MenuState>),
     TabNew,
@@ -653,11 +656,23 @@ pub struct App {
     broadcast: broadcast::Broadcast,
     commands: commands::panel::CommandsPanel,
     history: history::panel::HistoryPanel,
+    /// Latest start of each tunnel group and of the file manager.
+    tunnel_attempts: HashMap<String, u64>,
+    sftp_attempt: u64,
+    reconnect_prompt: Option<ReconnectPrompt>,
 }
 
 /// Identifies a local terminal (stored as tab data), from the same counter as
 /// connection ids. SSH terminals are identified by their connection.
 struct LocalTerminal(u64);
+
+/// Reconnecting would lead to another destination than the tab had.
+struct ReconnectPrompt {
+    pane: pane_grid::Pane,
+    entity: segmented_button::Entity,
+    from: String,
+    to: String,
+}
 
 #[derive(Default)]
 struct SshHooks {
@@ -684,12 +699,15 @@ const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug)]
 pub enum BackgroundLaunch {
     Tunnels {
+        /// Tells this start from a later one of the same group.
+        attempt: u64,
         session_id: String,
         name: String,
         target: connections::ssh::SshTarget,
         tunnels: Vec<connections::tunnels::Tunnel>,
     },
     Sftp {
+        attempt: u64,
         session_id: String,
         name: String,
         target: connections::ssh::SshTarget,
@@ -1091,7 +1109,7 @@ impl App {
             }
             .class(style::Button::Icon);
 
-            let mut popover = widget::popover(button);
+            let mut popover = widget::popover(named(button, fl!("color-scheme-options")));
             if expanded {
                 let menu = menu::color_scheme_menu(
                     color_scheme_kind,
@@ -1242,14 +1260,15 @@ impl App {
                             widget::settings::item::builder(shortcuts::binding_display(
                                 &resolved.binding,
                             ))
-                            .control(
+                            .control(named(
                                 widget::button::custom(icon_cache_get("edit-delete-symbolic", 16))
                                     .class(style::Button::Icon)
                                     .on_press(Message::ShortcutRemove(
                                         resolved.binding.clone(),
                                         resolved.source,
                                     )),
-                            ),
+                                fl!("shortcut-remove"),
+                            )),
                         );
                         list = list.divider_padding(div_binding);
                     }
@@ -1307,19 +1326,23 @@ impl App {
                 profiles_section = profiles_section.add(
                     widget::settings::item::builder(profile_name).control(
                         widget::row::with_children(vec![
-                            widget::button::custom(icon_cache_get("edit-delete-symbolic", 16))
-                                .on_press(Message::ProfileRemove(profile_id))
-                                .class(style::Button::Icon)
-                                .into(),
-                            if expanded {
-                                widget::button::custom(icon_cache_get("go-up-symbolic", 16))
-                                    .on_press(Message::ProfileCollapse(profile_id))
-                            } else {
-                                widget::button::custom(icon_cache_get("go-down-symbolic", 16))
-                                    .on_press(Message::ProfileExpand(profile_id))
-                            }
-                            .class(style::Button::Icon)
-                            .into(),
+                            named(
+                                widget::button::custom(icon_cache_get("edit-delete-symbolic", 16))
+                                    .on_press(Message::ProfileRemove(profile_id))
+                                    .class(style::Button::Icon),
+                                fl!("profile-remove"),
+                            ),
+                            named(
+                                if expanded {
+                                    widget::button::custom(icon_cache_get("go-up-symbolic", 16))
+                                        .on_press(Message::ProfileCollapse(profile_id))
+                                } else {
+                                    widget::button::custom(icon_cache_get("go-down-symbolic", 16))
+                                        .on_press(Message::ProfileExpand(profile_id))
+                                }
+                                .class(style::Button::Icon),
+                                expand_label(expanded),
+                            ),
                         ])
                         .align_y(Alignment::Center)
                         .spacing(space_xxs),
@@ -1614,7 +1637,7 @@ impl App {
                 ),
             )
             .add(
-                widget::settings::item::builder(fl!("advanced-font-settings")).control(
+                widget::settings::item::builder(fl!("advanced-font-settings")).control(named(
                     if self.show_advanced_font_settings {
                         widget::button::custom(icon_cache_get("go-up-symbolic", 16))
                             .on_press(Message::ShowAdvancedFontSettings(false))
@@ -1623,7 +1646,8 @@ impl App {
                             .on_press(Message::ShowAdvancedFontSettings(true))
                     }
                     .class(style::Button::Icon),
-                ),
+                    expand_label(self.show_advanced_font_settings),
+                )),
             );
 
         let advanced_font_settings = || {
@@ -1778,8 +1802,8 @@ impl App {
         let inherited_working_directory = inherit_working_directory
             .then(|| self.active_terminal_working_directory())
             .flatten();
-        self.panel_focus = false;
         self.pane_model.set_focus(pane);
+        self.keyboard_to_terminal();
         match &self.term_event_tx_opt {
             Some(term_event_tx) => {
                 let color_scheme_kind = self.config.color_scheme_kind(self.core.system_theme());
@@ -1892,7 +1916,7 @@ impl App {
                                 Err(err) => {
                                     log::error!("failed to open terminal: {}", err);
                                     // Clean up partially created tab
-                                    return self.update(Message::TabClose(Some(entity)));
+                                    return self.close_tab(current_pane, entity);
                                 }
                             }
                         } else {
@@ -2648,7 +2672,10 @@ impl App {
                 config_set!(focus_follow_mouse, focus_follow_mouse);
             }
             Message::TreeKey(nav, modifiers, physical, key) => {
-                if self.sessions.tree_focused() {
+                if self.modal_open() {
+                    return Task::none();
+                }
+                if self.sessions_tree_focused() {
                     return self.update(Message::Sessions(sessions::panel::SessionsMessage::Nav(
                         nav,
                     )));
@@ -2665,7 +2692,6 @@ impl App {
                 if self.modal_open() {
                     return self.on_escape();
                 }
-                self.sessions.cancel_sftp_form();
             }
             Message::Key(modifiers, physical, key) => {
                 if self.modal_open() {
@@ -2674,7 +2700,7 @@ impl App {
                 // Hard-coded keys
                 match key {
                     // A panel field has the keyboard and handles these itself.
-                    Key::Named(Named::Copy | Named::Paste) if self.panel_focus => {
+                    Key::Named(Named::Copy | Named::Paste) if self.field_has_keyboard() => {
                         return Task::none();
                     }
                     Key::Named(Named::Copy) => {
@@ -2727,15 +2753,28 @@ impl App {
                     if key_bind.matches(modifiers, &key, Some(&physical)) {
                         // Ctrl+C or Ctrl+Shift+V in a panel field must not
                         // interrupt or paste into the terminal behind it.
-                        if self.panel_focus
+                        // Copy stays available with the find bar, for what
+                        // was selected with the pointer.
+                        if (self.field_has_keyboard()
                             && matches!(
                                 action,
-                                Action::Copy
-                                    | Action::CopyOrSigint
+                                Action::CopyOrSigint
                                     | Action::Paste
                                     | Action::PastePrimary
                                     | Action::SelectAll
-                            )
+                            ))
+                            || ((self.panel_focus || self.core.show_context())
+                                && matches!(action, Action::Copy))
+                            // Selecting a word in a field is not a change of pane.
+                            || (self.field_has_keyboard()
+                                && !self.list_has_keyboard()
+                                && matches!(
+                                    action,
+                                    Action::PaneFocusDown
+                                        | Action::PaneFocusLeft
+                                        | Action::PaneFocusRight
+                                        | Action::PaneFocusUp
+                                ))
                         {
                             return Task::none();
                         }
@@ -2787,8 +2826,8 @@ impl App {
                 self.modifiers = modifiers;
             }
             Message::MouseEnter(pane) => {
-                self.panel_focus = false;
                 self.pane_model.set_focus(pane);
+                self.keyboard_to_terminal();
                 return self.update_focus();
             }
             Message::ShortcutCaptureCancel => {
@@ -2848,11 +2887,8 @@ impl App {
                 config_set!(opacity, cmp::min(100, opacity));
             }
             Message::PaneClicked(pane) => {
-                self.panel_focus = false;
-                self.sessions.blur_tree();
-                self.commands.blur_tree();
-                self.history.blur();
                 self.pane_model.set_focus(pane);
+                self.keyboard_to_terminal();
                 let title_task = self.update_title(Some(pane));
                 return Task::batch([self.update_focus(), title_task]);
             }
@@ -2885,6 +2921,7 @@ impl App {
                     .adjacent(self.pane_model.focused(), direction)
                 {
                     self.pane_model.set_focus(adjacent);
+                    self.keyboard_to_terminal();
                     return self.update_title(Some(adjacent));
                 }
             }
@@ -2908,6 +2945,8 @@ impl App {
                     if self.files_bottom() || self.sftp_docked() {
                         if was_visible {
                             self.sessions.toggle_sftp();
+                            self.keyboard_to_terminal();
+                            return self.update_focus();
                         }
                         return Task::none();
                     }
@@ -2932,17 +2971,7 @@ impl App {
                 self.panel_drag = Some(f32::from(self.config.panel_width));
             }
             Message::ShowFiles => {
-                if !self.config.files_right {
-                    self.broadcast.open = false;
-                }
-                self.sessions
-                    .show_files(sessions::sftp_view::FilesTab::Transfers);
-                if self.config.files_right && !self.sftp_docked() {
-                    self.sessions.set_view(sessions::panel::View::Files);
-                    if !self.config.show_sessions {
-                        return self.update(Message::ToggleSessions);
-                    }
-                }
+                return self.show_files(sessions::sftp_view::FilesTab::Transfers);
             }
             Message::SftpDragStart => {
                 self.sftp_drag = Some(self.sftp_width());
@@ -2969,6 +2998,10 @@ impl App {
                     self.sessions.show_sftp();
                 } else if self.sessions.has_sftp() {
                     self.sessions.toggle_sftp();
+                    if !self.sessions.sftp_visible() {
+                        self.keyboard_to_terminal();
+                        return self.update_focus();
+                    }
                 }
             }
             Message::FilesRight(right) => {
@@ -3041,47 +3074,32 @@ impl App {
                 } else {
                     Task::none()
                 };
+                // The composer below keeps the keyboard.
+                if !show && !self.broadcast.open {
+                    self.keyboard_to_terminal();
+                }
                 return Task::batch([load, self.update_focus()]);
             }
             Message::SshLaunch(launch, existing, secret) => match secret {
                 Ok(secret) => return self.launch_ssh(*launch, secret, existing),
                 Err(error) => self.sessions.report_error(error),
             },
-            Message::SshReconnect(pane, entity) => {
-                let Some(connection) = self
-                    .pane_model
-                    .panes
-                    .get(pane)
-                    .and_then(|tabs| tabs.data::<connections::Connection>(entity))
-                    .filter(|c| !c.state.is_live())
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                self.forget_connection(pane, entity);
-                let launch = sessions::LaunchSpec {
-                    session_id: connection.session_id,
-                    name: connection.name,
-                    kind: sessions::LaunchKind::Ssh {
-                        target: connection.target,
-                        credential: connection.credential,
-                    },
-                };
-                return self.prepare_ssh(launch, connection.credential, Some((pane, entity)));
+            Message::SshReconnect(pane, entity) => return self.reconnect(pane, entity, false),
+            Message::ReconnectConfirm => {
+                if let Some(prompt) = self.reconnect_prompt.take() {
+                    return self.reconnect(prompt.pane, prompt.entity, true);
+                }
             }
-            Message::SshCloseTab(pane, entity) => {
-                self.pane_model.set_focus(pane);
-                return self.update(Message::TabClose(Some(entity)));
+            Message::ReconnectCancel => {
+                self.reconnect_prompt = None;
+                self.keyboard_to_terminal();
+                return self.update_focus();
             }
             Message::ConnectionEventTx(tx) => {
                 self.connection_event_tx = Some(tx);
             }
             Message::BackgroundLaunch(launch, secret) => {
-                // A group stopped while its secret was loading stays stopped.
-                if let BackgroundLaunch::Tunnels { session_id, .. } = launch.as_ref()
-                    && self.sessions.tunnel_status(session_id)
-                        != Some(&sessions::panel::TunnelStatus::Starting)
-                {
+                if !self.still_wanted(&launch) {
                     return Task::none();
                 }
                 return match secret {
@@ -3187,6 +3205,7 @@ impl App {
                 // Tunnel groups wait for `Ready`: authentication alone does
                 // not mean the forwardings are set up.
                 if run.sftp.is_some()
+                    && !run.stopping
                     && self.sessions.sftp_session() == Some(run.session_id.as_str())
                 {
                     return self.sessions.sftp_connected();
@@ -3247,6 +3266,14 @@ impl App {
                 if take_focus {
                     self.sessions.blur_tree();
                 }
+                let hides_files = matches!(
+                    &msg,
+                    sessions::panel::SessionsMessage::Sftp(
+                        sessions::sftp_view::SftpMessage::Hide
+                            | sessions::sftp_view::SftpMessage::Close
+                    )
+                );
+                let reload = matches!(msg, sessions::panel::SessionsMessage::Reload);
                 let was_busy = self.sessions.is_busy();
                 let had_tree = self.sessions.tree_focused();
                 let (task, requests) = self.sessions.update(msg);
@@ -3264,10 +3291,18 @@ impl App {
                 }
                 if !was_busy && self.sessions.is_busy() {
                     self.pane_model.unfocus_all_terminals();
+                    tasks.push(self.update(Message::FieldFocus));
                     tasks.push(widget::text_input::focus(self.sessions.first_field()));
                 } else if was_busy && !self.sessions.is_busy() && requests.is_empty() {
-                    self.panel_focus = false;
-                    self.pane_model.update_terminal_focus();
+                    self.keyboard_to_terminal();
+                    tasks.push(self.update_focus());
+                }
+                if reload && self.commands.started() {
+                    let store = self.sessions.store().clone();
+                    tasks.push(self.commands.start(store));
+                }
+                if hides_files && !self.sessions.sftp_visible() {
+                    self.keyboard_to_terminal();
                     tasks.push(self.update_focus());
                 }
                 if take_focus {
@@ -3284,19 +3319,33 @@ impl App {
             }
             #[cfg(feature = "password_manager")]
             Message::PasswordManager(msg) => {
+                if matches!(
+                    msg,
+                    password_manager::PasswordManagerMessage::FetchAndPastePassword(_)
+                ) {
+                    self.password_mgr.tab = self
+                        .password_mgr
+                        .pane
+                        .and_then(|pane| self.pane_model.panes.get(pane))
+                        .map(|tabs| tabs.active());
+                }
                 return self.password_mgr.update(msg);
             }
             #[cfg(feature = "password_manager")]
-            Message::PasswordPaste(password, pane) => {
-                if let Some(tab_model) = self.pane_model.panes.get(pane) {
-                    let entity = tab_model.active();
-                    if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
-                        let terminal = terminal.lock().unwrap();
-                        terminal.paste(password.into_unsecure());
-                        terminal.input_scroll(b"\n".as_slice());
-                        self.core.set_show_context(false);
-                        self.password_mgr.clear();
-                    }
+            Message::PasswordPaste(password, pane, entity) => {
+                // The keyring may answer late: only the tab it was asked for,
+                // still shown, with the password list still open.
+                if let Some(tab_model) = self.pane_model.panes.get(pane)
+                    && tab_model.active() == entity
+                    && self.core.show_context()
+                    && self.context_page == ContextPage::PasswordManager
+                    && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
+                {
+                    let terminal = terminal.lock().unwrap();
+                    terminal.paste(password.into_unsecure());
+                    terminal.input_scroll(b"\n".as_slice());
+                    self.core.set_show_context(false);
+                    self.password_mgr.clear();
                 }
             }
             Message::Paste(entity_opt) => {
@@ -3479,10 +3528,10 @@ impl App {
                 }
             }
             Message::TabActivate(entity) => {
-                self.panel_focus = false;
                 if let Some(tab_model) = self.pane_model.active_mut() {
                     tab_model.activate(entity);
                 }
+                self.keyboard_to_terminal();
                 return self.update_title(None);
             }
             Message::TabActivateJump(pos) => {
@@ -3503,63 +3552,19 @@ impl App {
                 }
             }
             Message::TabClose(entity_opt) => {
-                // A connection closed by the user while still running.
-                let history = self.pane_model.active_mut().and_then(|tab_model| {
-                    let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    tab_model
-                        .data_mut::<connections::Connection>(entity)
-                        .and_then(|c| {
-                            c.cancelled();
-                            c.history_entry()
-                        })
-                });
-                let history_task = match history {
-                    Some(entry) => self.sessions.record_history(entry),
-                    None => Task::none(),
+                let pane = self.pane_model.focused();
+                let Some(entity) =
+                    entity_opt.or_else(|| self.pane_model.active().map(|tabs| tabs.active()))
+                else {
+                    return Task::none();
                 };
-                if let Some(tab_model) = self.pane_model.active_mut() {
-                    let entity = entity_opt.unwrap_or_else(|| tab_model.active());
-                    if let (Some(broker), Some(token)) = (
-                        &self.ssh_broker,
-                        tab_model
-                            .data::<connections::Connection>(entity)
-                            .and_then(|c| c.token.as_deref()),
-                    ) {
-                        broker.forget(token);
-                    }
-
-                    // Activate closest item if closing active tab
-                    if entity == tab_model.active()
-                        && let Some(position) = tab_model.position(entity)
-                    {
-                        if position > 0 {
-                            tab_model.activate_position(position - 1);
-                        } else {
-                            tab_model.activate_position(position + 1);
-                        }
-                    }
-
-                    // Remove item
-                    tab_model.remove(entity);
-
-                    // If that was the last tab, close current pane
-                    if tab_model.iter().next().is_none() {
-                        if let Some((_state, sibling)) =
-                            self.pane_model.panes.close(self.pane_model.focused())
-                        {
-                            self.terminal_ids.remove(&self.pane_model.focused());
-                            self.pane_model.set_focus(sibling);
-                        } else {
-                            //Last pane, closing window
-                            return Task::batch([
-                                history_task,
-                                self.update(Message::AskExit(true)),
-                            ]);
-                        }
-                    }
-                }
-
-                return Task::batch([history_task, self.update_title(None)]);
+                return self.update(Message::TabCloseIn(pane, entity));
+            }
+            Message::TabCloseIn(pane, entity) => {
+                // Closed by the user, who goes on working in the terminal.
+                self.pane_model.set_focus(pane);
+                self.keyboard_to_terminal();
+                return self.close_tab(pane, entity);
             }
             Message::TabContextAction(entity, action) => {
                 let mut tasks = Vec::new();
@@ -3736,10 +3741,10 @@ impl App {
                         if keep == Some(true) {
                             return history;
                         }
-                        return Task::batch([
-                            history,
-                            self.update(Message::TabClose(Some(entity))),
-                        ]);
+                        // Not `TabClose`: the shell may have ended in a pane
+                        // that is not focused, and the user may be typing
+                        // somewhere else.
+                        return Task::batch([history, self.close_tab(pane, entity)]);
                     }
                     TermEvent::PtyWrite(text) => {
                         if let Some(tab_model) = self.pane_model.panes.get(pane)
@@ -3839,6 +3844,9 @@ impl App {
                 return self.update(Message::TabNew);
             }
             Message::ToggleContextPage(context_page) => {
+                // A shortcut being captured must not bind a key typed later.
+                self.shortcut_capture = None;
+                self.shortcut_conflict = None;
                 if self.context_page == context_page {
                     self.toggle_show_context();
                     self.pane_model.update_terminal_focus();
@@ -3904,7 +3912,7 @@ impl App {
             }
             Message::WindowClose => return self.update(Message::AskExit(false)),
             Message::AskExit(reopen) => {
-                if self.sessions.tunnels_running() {
+                if self.sessions.work_running() {
                     self.exit_prompt = Some(reopen);
                 } else if let Some(window_id) = self.core.main_window_id() {
                     return window::close(window_id);
@@ -3912,6 +3920,7 @@ impl App {
             }
             Message::ExitConfirm => {
                 self.exit_prompt = None;
+                self.sessions.abort_transfers();
                 if let Some(window_id) = self.core.main_window_id() {
                     return window::close(window_id);
                 }
@@ -3927,9 +3936,7 @@ impl App {
                     return Task::none();
                 };
                 // Cancelled while OpenSSH was asked.
-                if self.sessions.tunnel_status(session_id)
-                    != Some(&sessions::panel::TunnelStatus::Starting)
-                {
+                if !self.still_wanted(&launch) {
                     return Task::none();
                 }
                 let error = match result {
@@ -3974,7 +3981,10 @@ impl App {
                         command.arg(dir);
                     }
                     match command.spawn() {
-                        Ok(_child) => {}
+                        // Reaped when it ends, or it would stay as a zombie.
+                        Ok(mut child) => {
+                            std::thread::spawn(move || child.wait());
+                        }
                         Err(err) => {
                             log::error!("failed to execute {:?}: {}", exe, err);
                         }
@@ -3985,7 +3995,7 @@ impl App {
                 }
             },
             Message::WindowFocused => {
-                if !self.core.show_context() {
+                if !self.core.show_context() && !self.panel_focus && !self.modal_open() {
                     self.pane_model.update_terminal_focus();
                 }
                 return self.update_focus();
@@ -4099,7 +4109,7 @@ impl App {
         &mut self,
         launch: sessions::LaunchSpec,
         credential: bool,
-        existing: Option<(pane_grid::Pane, segmented_button::Entity)>,
+        existing: Option<(pane_grid::Pane, segmented_button::Entity, u64)>,
     ) -> Task<Message> {
         if !credential {
             return self.launch_ssh(launch, None, existing);
@@ -4248,6 +4258,10 @@ impl App {
                         if !self.config.files_right {
                             self.broadcast.open = false;
                         }
+                        // Only now is the previous server let go.
+                        if let Some(old) = self.sessions.sftp_session().map(str::to_string) {
+                            self.stop_background(&old, true);
+                        }
                         self.sessions.open_sftp(sessions::sftp_view::SftpView::new(
                             session_id.clone(),
                             name.clone(),
@@ -4312,6 +4326,29 @@ impl App {
         Task::none()
     }
 
+    /// Whether a launch that was waiting (for a secret, for `ssh -G`) is still
+    /// the current one: not cancelled, nor replaced by a newer request.
+    fn still_wanted(&self, launch: &BackgroundLaunch) -> bool {
+        match launch {
+            BackgroundLaunch::Tunnels {
+                session_id,
+                attempt,
+                ..
+            } => {
+                self.tunnel_attempts.get(session_id) == Some(attempt)
+                    && self.sessions.tunnel_status(session_id)
+                        == Some(&sessions::panel::TunnelStatus::Starting)
+            }
+            BackgroundLaunch::Sftp { attempt, .. } => self.sftp_attempt == *attempt,
+        }
+    }
+
+    fn next_attempt(&mut self) -> u64 {
+        let id = self.next_connection_id;
+        self.next_connection_id += 1;
+        id
+    }
+
     fn background_failed(&mut self, launch: &BackgroundLaunch, error: String) -> Task<Message> {
         match launch {
             BackgroundLaunch::Tunnels { session_id, .. } => self.sessions.set_tunnel_status(
@@ -4320,8 +4357,10 @@ impl App {
                     sessions::panel::TunnelError::new(error),
                 )),
             ),
-            BackgroundLaunch::Sftp { .. } => {
-                self.sessions.sftp_failed(error);
+            BackgroundLaunch::Sftp { name, .. } => {
+                // Its browser is not open yet: another server's may be.
+                self.sessions
+                    .report_error(format!("SFTP · {name}: {error}"));
                 Task::none()
             }
         }
@@ -4436,6 +4475,10 @@ impl App {
 
     fn update_broadcast(&mut self, message: broadcast::Message) -> Task<Message> {
         use broadcast::Message as M;
+        // A dialog does not take the keyboard from the composer behind it.
+        if matches!(message, M::Submit | M::Edit(_)) && self.modal_open() {
+            return Task::none();
+        }
         match message {
             M::Toggle(id) => {
                 let targets = self.broadcast_targets();
@@ -4516,8 +4559,7 @@ impl App {
                 if self.files_bottom() {
                     self.sessions.toggle_sftp();
                 }
-                self.panel_focus = false;
-                self.pane_model.update_terminal_focus();
+                self.keyboard_to_terminal();
                 return self.update_focus();
             }
             M::ToggleMaximize => self.broadcast.maximized = !self.broadcast.maximized,
@@ -4539,6 +4581,18 @@ impl App {
                 return self.focus_composer();
             }
             M::Unrecorded(unrecorded) => self.broadcast.set_unrecorded(unrecorded),
+        }
+        Task::none()
+    }
+
+    /// Brings the open file manager to the front, on one of its tabs.
+    fn show_files(&mut self, tab: sessions::sftp_view::FilesTab) -> Task<Message> {
+        if !self.config.files_right {
+            self.broadcast.open = false;
+        }
+        self.sessions.show_files(tab);
+        if self.config.files_right && !self.sftp_docked() {
+            return self.show_view(sessions::panel::View::Files);
         }
         Task::none()
     }
@@ -4609,8 +4663,18 @@ impl App {
         self.terminal_targets().into_iter().find(|t| t.id == id)
     }
 
+    /// The lists only take keys while they are on screen and nothing covers
+    /// them.
+    fn side_panel_reachable(&self) -> bool {
+        self.config.show_sessions && !self.core.show_context()
+    }
+
+    fn sessions_tree_focused(&self) -> bool {
+        self.side_panel_reachable() && self.sessions.tree_focused()
+    }
+
     fn commands_tree_focused(&self) -> bool {
-        self.config.show_sessions
+        self.side_panel_reachable()
             && self.sessions.current_view() == sessions::panel::View::Commands
             && self.commands.tree_focused()
     }
@@ -4638,10 +4702,10 @@ impl App {
         self.save_commands_tree();
         if !was_busy && self.commands.is_busy() {
             self.pane_model.unfocus_all_terminals();
+            tasks.push(self.update(Message::FieldFocus));
             tasks.push(widget::text_input::focus(CommandsPanel::first_field()));
         } else if was_busy && !self.commands.is_busy() {
-            self.panel_focus = false;
-            self.pane_model.update_terminal_focus();
+            self.keyboard_to_terminal();
             tasks.push(self.update_focus());
         }
         if clicked || (!had_tree && self.commands.tree_focused()) {
@@ -4714,7 +4778,7 @@ impl App {
     }
 
     fn history_focused(&self) -> bool {
-        self.config.show_sessions
+        self.side_panel_reachable()
             && self.sessions.current_view() == sessions::panel::View::History
             && self.history.focused()
     }
@@ -4749,8 +4813,7 @@ impl App {
         if !was_asking && self.history.asking() {
             self.pane_model.unfocus_all_terminals();
         } else if was_asking && !self.history.asking() {
-            self.panel_focus = false;
-            self.pane_model.update_terminal_focus();
+            self.keyboard_to_terminal();
             tasks.push(self.update_focus());
         }
         if !had_focus && self.history.focused() {
@@ -4784,6 +4847,7 @@ impl App {
     /// shortcuts may react to it.
     fn modal_open(&self) -> bool {
         self.exit_prompt.is_some()
+            || self.reconnect_prompt.is_some()
             || self.broadcast.reviewing()
             || self.commands.is_busy()
             || self.history.asking()
@@ -4808,6 +4872,8 @@ impl App {
             }
             Request::Dialog(purpose) => {
                 if self.dialog_opt.is_some() {
+                    // The open picker was for something else.
+                    self.sessions.forget_pick();
                     return Task::none();
                 }
                 let kind = match purpose {
@@ -4857,7 +4923,10 @@ impl App {
                 // Forwardings from ~/.ssh/config would open ports this group
                 // does not show: OpenSSH's effective configuration is read first.
                 let check = connections::tunnels::check_effective_config("ssh".into(), &target);
+                let attempt = self.next_attempt();
+                self.tunnel_attempts.insert(session_id.clone(), attempt);
                 let launch = BackgroundLaunch::Tunnels {
+                    attempt,
                     session_id,
                     name,
                     target,
@@ -4885,9 +4954,11 @@ impl App {
                 target,
                 credential,
             } => {
-                self.sessions.show_sftp();
+                let attempt = self.next_attempt();
+                self.sftp_attempt = attempt;
                 self.prepare_background(
                     BackgroundLaunch::Sftp {
+                        attempt,
                         session_id,
                         name,
                         target,
@@ -4895,6 +4966,7 @@ impl App {
                     credential,
                 )
             }
+            Request::ShowSftp => self.show_files(sessions::sftp_view::FilesTab::Files),
             Request::CloseSftp(session_id) => {
                 self.stop_background(&session_id, true);
                 Task::none()
@@ -4954,10 +5026,22 @@ impl App {
         &mut self,
         launch: sessions::LaunchSpec,
         secret: Option<secstr::SecUtf8>,
-        existing: Option<(pane_grid::Pane, segmented_button::Entity)>,
+        existing: Option<(pane_grid::Pane, segmented_button::Entity, u64)>,
     ) -> Task<Message> {
+        // The tab may have been closed or reconnected while the secret loaded.
+        if let Some((pane, entity, id)) = existing
+            && !self
+                .pane_model
+                .panes
+                .get(pane)
+                .and_then(|tabs| tabs.data::<connections::Connection>(entity))
+                .is_some_and(|c| c.id == id && !c.state.is_live())
+        {
+            return Task::none();
+        }
+        let existing = existing.map(|(pane, entity, _)| (pane, entity));
         let title = self.session_title(&launch);
-        let sessions::LaunchKind::Ssh { target, credential } = launch.kind else {
+        let sessions::LaunchKind::Ssh { target, .. } = launch.kind else {
             return Task::none();
         };
         let target = match target.validated() {
@@ -5038,7 +5122,7 @@ impl App {
                 self.sessions
                     .report_error(format!("Could not start ssh: {error}"));
                 return if created {
-                    self.update(Message::TabClose(Some(entity)))
+                    self.close_tab(pane, entity)
                 } else {
                     Task::none()
                 };
@@ -5052,14 +5136,8 @@ impl App {
             broker.set_pid(token, terminal.shell_pid());
         }
         let opened = sessions::OpenedSession(launch.session_id.clone());
-        let connection = connections::Connection::new(
-            id,
-            launch.session_id,
-            launch.name.clone(),
-            target,
-            credential,
-            token,
-        );
+        let connection =
+            connections::Connection::new(id, launch.session_id, launch.name.clone(), target, token);
         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
             tab_model.data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
             tab_model.data_set::<connections::Connection>(entity, connection);
@@ -5068,7 +5146,141 @@ impl App {
             tab_model.activate(entity);
         }
         self.pane_model.set_focus(pane);
+        self.keyboard_to_terminal();
         Task::batch([self.update_focus(), self.update_title(Some(pane))])
+    }
+
+    /// Connects a tab whose connection ended again.
+    fn reconnect(
+        &mut self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+        confirmed: bool,
+    ) -> Task<Message> {
+        let Some(connection) = self
+            .pane_model
+            .panes
+            .get(pane)
+            .and_then(|tabs| tabs.data::<connections::Connection>(entity))
+            .filter(|c| !c.state.is_live())
+            .cloned()
+        else {
+            return Task::none();
+        };
+        let old = connection.target.clone();
+        let before = (&old.host, old.port, &old.user);
+        let from = old.display();
+        // The session as it is now: its stored secret belongs to its
+        // current host. Without it, the old target and no secret.
+        let launch =
+            self.sessions
+                .launch_spec(&connection.session_id)
+                .unwrap_or(sessions::LaunchSpec {
+                    session_id: connection.session_id,
+                    name: connection.name,
+                    kind: sessions::LaunchKind::Ssh {
+                        target: connection.target,
+                        credential: false,
+                    },
+                });
+        // The session may point somewhere else since this tab was opened.
+        if let sessions::LaunchKind::Ssh { target, .. } = &launch.kind
+            && !confirmed
+            && (&target.host, target.port, &target.user) != before
+        {
+            self.reconnect_prompt = Some(ReconnectPrompt {
+                pane,
+                entity,
+                from,
+                to: target.display(),
+            });
+            self.pane_model.unfocus_all_terminals();
+            return Task::none();
+        }
+        self.forget_connection(pane, entity);
+        let credential = matches!(
+            launch.kind,
+            sessions::LaunchKind::Ssh {
+                credential: true,
+                ..
+            }
+        );
+        self.prepare_ssh(launch, credential, Some((pane, entity, connection.id)))
+    }
+
+    /// Closes one tab, and its pane with the last one. The focused pane and
+    /// whoever has the keyboard only change when they were part of it.
+    fn close_tab(
+        &mut self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+    ) -> Task<Message> {
+        // A connection closed while still running.
+        let history = self
+            .pane_model
+            .panes
+            .get_mut(pane)
+            .and_then(|tabs| tabs.data_mut::<connections::Connection>(entity))
+            .and_then(|connection| {
+                connection.cancelled();
+                connection.history_entry()
+            });
+        let history = match history {
+            Some(entry) => self.sessions.record_history(entry),
+            None => Task::none(),
+        };
+        self.forget_connection(pane, entity);
+        let Some(tabs) = self.pane_model.panes.get_mut(pane) else {
+            return history;
+        };
+        // Activate the closest tab if closing the active one.
+        if entity == tabs.active()
+            && let Some(position) = tabs.position(entity)
+        {
+            tabs.activate_position(if position > 0 {
+                position - 1
+            } else {
+                position + 1
+            });
+        }
+        tabs.remove(entity);
+        if tabs.iter().next().is_none() {
+            let Some((_, sibling)) = self.pane_model.panes.close(pane) else {
+                // The last pane: this closes the window.
+                return Task::batch([history, self.update(Message::AskExit(true))]);
+            };
+            self.terminal_ids.remove(&pane);
+            if self.pane_model.focused() == pane {
+                self.pane_model.set_focus(sibling);
+            }
+        }
+        if self.panel_focus {
+            self.pane_model.unfocus_all_terminals();
+        } else if !self.core.show_context() && !self.modal_open() {
+            self.pane_model.update_terminal_focus();
+        }
+        Task::batch([history, self.update_title(None)])
+    }
+
+    /// A panel, the find bar or the drawer has the keyboard, not a terminal.
+    fn field_has_keyboard(&self) -> bool {
+        self.panel_focus || self.find || self.core.show_context()
+    }
+
+    fn list_has_keyboard(&self) -> bool {
+        self.sessions_tree_focused() || self.commands_tree_focused() || self.history_focused()
+    }
+
+    /// The focused pane's terminal gets the keyboard back: no field or list
+    /// claims it any more.
+    fn keyboard_to_terminal(&mut self) {
+        self.panel_focus = false;
+        self.sessions.blur_tree();
+        self.commands.blur_tree();
+        self.history.blur();
+        if !self.core.show_context() && !self.modal_open() {
+            self.pane_model.update_terminal_focus();
+        }
     }
 
     /// Ends the broker registration of the connection shown in a tab.
@@ -5260,6 +5472,11 @@ impl App {
                             widget::text::caption_heading(label)
                                 .class(cosmic::theme::Text::Color(color)),
                         )
+                        .push(production.then(|| {
+                            widget::text::caption_heading(fl!("sessions-production-badge"))
+                                .size(10)
+                                .class(cosmic::theme::Text::Color(color))
+                        }))
                         .spacing(4)
                         .align_y(Alignment::Center),
                 )
@@ -5318,7 +5535,7 @@ impl App {
             )
             .push(widget::tooltip(
                 widget::button::icon(widget::icon::from_name("window-close-symbolic"))
-                    .on_press(Message::SshCloseTab(pane, entity)),
+                    .on_press(Message::TabCloseIn(pane, entity)),
                 widget::text::caption(fl!("ssh-close-terminal")),
                 widget::tooltip::Position::Top,
             ))
@@ -5618,6 +5835,9 @@ impl Application for App {
             broadcast: broadcast::Broadcast::default(),
             commands,
             history: history::panel::HistoryPanel::default(),
+            tunnel_attempts: HashMap::new(),
+            sftp_attempt: 0,
+            reconnect_prompt: None,
         };
 
         app.set_curr_font_weights_and_stretches();
@@ -5629,7 +5849,7 @@ impl Application for App {
     /// The window's close button: running tunnel groups would end with it.
     fn on_app_exit(&mut self) -> Option<Message> {
         self.sessions
-            .tunnels_running()
+            .work_running()
             .then_some(Message::AskExit(false))
     }
 
@@ -5638,18 +5858,19 @@ impl Application for App {
         if self.exit_prompt.is_some() {
             return self.update(Message::ExitCancel);
         }
+        if self.reconnect_prompt.is_some() {
+            return self.update(Message::ReconnectCancel);
+        }
         if self.broadcast.reviewing() {
             return self.update_broadcast(broadcast::Message::CancelReview);
         }
         if self.history.cancel() {
-            self.panel_focus = false;
-            self.pane_model.update_terminal_focus();
+            self.keyboard_to_terminal();
             return self.update_focus();
         }
         if self.commands.cancel_pending() {
             if !self.commands.is_busy() {
-                self.panel_focus = false;
-                self.pane_model.update_terminal_focus();
+                self.keyboard_to_terminal();
                 return self.update_focus();
             }
             return Task::none();
@@ -5657,12 +5878,11 @@ impl Application for App {
         if self.sessions.cancel_sftp_form() {
             return Task::none();
         }
-        if self.sessions.tree_focused() || self.commands_tree_focused() || self.history_focused() {
+        if self.sessions_tree_focused() || self.commands_tree_focused() || self.history_focused() {
             self.history.blur();
             self.sessions.blur_tree();
             self.commands.blur_tree();
-            self.panel_focus = false;
-            self.pane_model.update_terminal_focus();
+            self.keyboard_to_terminal();
             return self.update_focus();
         }
         if self.sessions.cancel_pending() {
@@ -5670,8 +5890,7 @@ impl Application for App {
                 // Only the discard question changed; the editor stays.
                 return Task::none();
             }
-            self.panel_focus = false;
-            self.pane_model.update_terminal_focus();
+            self.keyboard_to_terminal();
             return self.update_focus();
         }
         if self.core.show_context() {
@@ -5697,8 +5916,7 @@ impl Application for App {
 
         // Escape from a panel control hands the keyboard back to the terminal.
         if self.panel_focus {
-            self.panel_focus = false;
-            self.pane_model.update_terminal_focus();
+            self.keyboard_to_terminal();
         }
         self.update_focus()
     }
@@ -5771,16 +5989,43 @@ impl Application for App {
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
         if self.exit_prompt.is_some() {
+            let mut body = Vec::with_capacity(2);
+            if self.sessions.tunnels_running() {
+                body.push(fl!("exit-tunnels-body"));
+            }
+            let transfers = self.sessions.sftp_activity().map_or(0, |(_, n)| n);
+            if transfers > 0 {
+                body.push(fl!("exit-transfers-body", count = transfers));
+            }
             return Some(
                 widget::dialog()
                     .title(fl!("exit-tunnels-title"))
-                    .body(fl!("exit-tunnels-body"))
+                    .body(body.join("\n\n"))
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::ExitCancel),
                     )
                     .primary_action(
                         widget::button::destructive(fl!("exit-tunnels-confirm"))
                             .on_press(Message::ExitConfirm),
+                    )
+                    .into(),
+            );
+        }
+        if let Some(prompt) = &self.reconnect_prompt {
+            return Some(
+                widget::dialog()
+                    .title(fl!("reconnect-changed-title"))
+                    .body(fl!(
+                        "reconnect-changed-body",
+                        from = prompt.from.as_str(),
+                        to = prompt.to.as_str()
+                    ))
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::ReconnectCancel),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("reconnect-changed-confirm"))
+                            .on_press(Message::ReconnectConfirm),
                     )
                     .into(),
             );
@@ -5831,13 +6076,13 @@ impl Application for App {
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![
+        vec![named(
             widget::button::custom(icon_cache_get("list-add-symbolic", 16))
                 .on_press(Message::TabNew)
                 .padding(8)
-                .class(style::Button::Icon)
-                .into(),
-        ]
+                .class(style::Button::Icon),
+            fl!("new-tab"),
+        )]
     }
 
     fn view_window(&self, window_id: window::Id) -> Element<'_, Message> {
@@ -5856,6 +6101,11 @@ impl Application for App {
             space_xxs,
             ..
         } = cosmic.spacing;
+
+        // Spacing follows the desktop (interface density must not resize the
+        // terminal grid); colors follow the interface theme in use.
+        let theme = cosmic::theme::active();
+        let colors = theme.cosmic();
 
         let split = self.pane_model.panes.panes.len() > 1;
         let focused_pane = self.pane_model.focused();
@@ -5892,7 +6142,7 @@ impl Application for App {
                                 .show_close_icon_on_hover(true)
                                 .maximum_button_width(TAB_MAX_WIDTH)
                                 .on_activate(Message::TabActivate)
-                                .on_close(|entity| Message::TabClose(Some(entity))),
+                                .on_close(move |entity| Message::TabCloseIn(pane, entity)),
                         )
                         .width(Length::Fill)
                         .max_width(bar_width),
@@ -5944,12 +6194,12 @@ impl Application for App {
                     .border(if split && pane == focused_pane {
                         // With splits, the pane receiving keys is marked.
                         iced::Border {
-                            color: Color::from(cosmic.accent_color()).scale_alpha(0.6),
+                            color: Color::from(colors.accent_color()),
                             width: 1.0,
                             ..Default::default()
                         }
                     } else {
-                        pane_border(cosmic, t.transparent, show_pane_borders || split)
+                        pane_border(colors, t.transparent, show_pane_borders || split)
                     });
 
                 if self.config.focus_follow_mouse {
@@ -6007,12 +6257,12 @@ impl Application for App {
                     }
                 })
                 .width(Length::Fixed(320.0))
-                .trailing_icon(
+                .trailing_icon(named(
                     button::custom(icon_cache_get("edit-clear-symbolic", 16))
                         .on_press(Message::FindSearchValueChanged(String::new()))
-                        .class(style::Button::Icon)
-                        .into(),
-                );
+                        .class(style::Button::Icon),
+                    fl!("find-clear"),
+                ));
                 let find_widget = widget::row::with_children(vec![
                     find_input.into(),
                     widget::tooltip(
@@ -6034,11 +6284,13 @@ impl Application for App {
                     )
                     .into(),
                     widget::space::horizontal().into(),
-                    button::custom(icon_cache_get("window-close-symbolic", 16))
-                        .on_press(Message::Find(false))
-                        .padding(space_xxs)
-                        .class(style::Button::Icon)
-                        .into(),
+                    named(
+                        button::custom(icon_cache_get("window-close-symbolic", 16))
+                            .on_press(Message::Find(false))
+                            .padding(space_xxs)
+                            .class(style::Button::Icon),
+                        fl!("find-close"),
+                    ),
                 ])
                 .align_y(Alignment::Center)
                 .padding(space_xxs)
@@ -6458,6 +6710,24 @@ fn pane_border(cosmic: &cosmic_theme::Theme, transparent: bool, show: bool) -> i
         }
     } else {
         iced::Border::default()
+    }
+}
+
+/// An icon-only button with its name as a tooltip.
+fn named<'a>(button: impl Into<Element<'a, Message>>, name: String) -> Element<'a, Message> {
+    widget::tooltip(
+        button,
+        widget::text::caption(name),
+        widget::tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn expand_label(expanded: bool) -> String {
+    if expanded {
+        fl!("collapse")
+    } else {
+        fl!("expand")
     }
 }
 

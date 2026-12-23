@@ -15,3 +15,14 @@ O binário inicial ainda é o COSMIC Terminal original. Nenhuma capacidade nova 
 | 6 · Distribuição | CI/release e pacotes Linux | Validar Arch/AUR, Flatpak, Debian/Ubuntu e Fedora; considerar AppImage após testar integração nativa e GPU |
 
 Fase 1 implementada: identidade, namespaces e coexistência verificados. Fase 2 implementada para sessões locais (ver [plano e estado](docs/SESSIONS.md) e [medições](docs/PERFORMANCE.md)); drag-and-drop, exportação/backup e seleção múltipla ficaram para depois. Pendentes de smoke: Secret Service em runtime, instalação de ícones e Xorg nativo. Fase 3 implementada com OpenSSH no PTY (ver [ADR 0003](docs/adr/0003-transporte-ssh.md), [segurança](docs/SECURITY.md) e [medições](docs/PERFORMANCE.md)); reconexão automática, keyboard-interactive com senha guardada e ProxyJump bem-sucedido não foram verificados de ponta a ponta. Fase 4 implementada (túneis, SFTP, broadcast, histórico, workspaces, importação/exportação; ver [funcionalidades](docs/FEATURE_MATRIX.md) e [medições](docs/PERFORMANCE.md)); a validação pela interface ficou parcial. Fase 5 implementada (temas, densidade, tokens, marcadores de estado sem depender de cor, contraste verificado; ver [design](docs/DESIGN_SYSTEM.md)); escala fracionária e ícones próprios não validados. Fase 6 implementada (pacotes construídos e instalados em contêineres limpos; Flatpak com shell e SSH no host; ver [empacotamento](docs/PACKAGING.md)); a execução do workflow no GitHub e a publicação no AUR/Flathub não foram feitas. Fase 7 (portabilidade) cancelada: o Termora é exclusivo de Linux. Não misturar a independência do aplicativo com SQLite, SSH ou mudanças no desenho do terminal. Ver [prioridades por funcionalidade](docs/FEATURE_MATRIX.md).
+
+## Consolidação e bloqueios da versão estável
+
+Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMANCE.md)). Próxima etapa: configurações, personalização e consistência visual. Antes de publicar uma versão estável falta validar no aplicativo em execução:
+
+- Chaveiro lento, cancelado ou que recusa, com troca de aba durante a espera; colagem de senha.
+- Seletor de arquivos do SFTP com troca de sessão e de pasta; cancelamento de envio e download.
+- Túnel cancelado e reiniciado em seguida; host key alterada; jump hosts pela interface.
+- Fluxos principais em Wayland nativo (a consolidação foi testada num display X virtual).
+- Rede instável: perda de conectividade e latência alta durante transferências e túneis.
+- Navegação completa por teclado e leitor de tela.

@@ -166,6 +166,7 @@ pub fn folder_content<'a, M: 'static>(
     expanded: bool,
     count: usize,
     width: f32,
+    selected: bool,
 ) -> (Element<'a, M>, bool) {
     let count = count.to_string();
     let shown = design::truncate_middle(name, fit(width, depth, 6.0 + 8.0 * count.len() as f32));
@@ -177,7 +178,10 @@ pub fn folder_content<'a, M: 'static>(
         } else {
             "folder-symbolic"
         }))
-        .push(name_label(shown.unwrap_or_else(|| name.to_string()), false))
+        .push(name_label(
+            shown.unwrap_or_else(|| name.to_string()),
+            selected,
+        ))
         .push(widget::text::caption(count))
         .spacing(6)
         .align_y(Alignment::Center);

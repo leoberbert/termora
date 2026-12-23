@@ -38,9 +38,9 @@ pub const GRAPHITE: Palette = Palette {
     surface: 0x1D2129,
     text: 0xDCE0E8,
     accent: 0x7295C4,
-    success: 0x73AD91,
+    success: 0x83B69E,
     warning: 0xC6A66B,
-    error: 0xC87880,
+    error: 0xD79CA2,
 };
 
 pub const OBSIDIAN: Palette = Palette {
@@ -51,9 +51,9 @@ pub const OBSIDIAN: Palette = Palette {
     surface: 0x1F1F1F,
     text: 0xE0E0E0,
     accent: 0xA8A8A8,
-    success: 0x86A890,
+    success: 0x8DAD97,
     warning: 0xC2A874,
-    error: 0xC98A8A,
+    error: 0xCF9898,
 };
 
 pub const NORDIC: Palette = Palette {
@@ -64,9 +64,9 @@ pub const NORDIC: Palette = Palette {
     surface: 0x2E3440,
     text: 0xECEFF4,
     accent: 0x88C0D0,
-    success: 0xA3BE8C,
-    warning: 0xD8B56E,
-    error: 0xCF7F87,
+    success: 0xB3C9A0,
+    warning: 0xDDBF81,
+    error: 0xE4B7BC,
 };
 
 pub const CARBON: Palette = Palette {
@@ -79,7 +79,7 @@ pub const CARBON: Palette = Palette {
     accent: 0x6FAF8E,
     success: 0x7DB894,
     warning: 0xC9AC6E,
-    error: 0xCB7E7E,
+    error: 0xD79D9D,
 };
 
 pub const PAPER: Palette = Palette {
@@ -90,9 +90,9 @@ pub const PAPER: Palette = Palette {
     surface: 0xE1E4E9,
     text: 0x1F2329,
     accent: 0x3D6AA3,
-    success: 0x2E7353,
-    warning: 0x85601A,
-    error: 0xA8394A,
+    success: 0x276247,
+    warning: 0x715216,
+    error: 0x983443,
 };
 
 pub const PALETTES: [Palette; 5] = [GRAPHITE, OBSIDIAN, NORDIC, CARBON, PAPER];
@@ -440,7 +440,7 @@ pub fn grip_style(
         let color = if active {
             Color::from(c.accent.base)
         } else {
-            Color::from(c.background(t.transparent).on).scale_alpha(0.35)
+            Color::from(c.background(t.transparent).on).scale_alpha(0.5)
         };
         cosmic::iced::widget::container::Style {
             background: Some(color.into()),
@@ -485,7 +485,7 @@ pub fn command_field_style(
             color: if matches!(status, Status::Focused { .. }) {
                 Color::from(c.accent.base)
             } else {
-                on.scale_alpha(0.4)
+                on.scale_alpha(0.55)
             },
             width: 1.0,
             radius: c.corner_radii.radius_s.into(),
@@ -592,6 +592,53 @@ mod tests {
             );
             assert_eq!(t.is_dark, palette.dark, "{}", palette.name);
         }
+    }
+
+    fn over(top: Srgba, alpha: f32, bottom: Srgba) -> Srgba {
+        let mix = |t: f32, b: f32| t * alpha + b * (1.0 - alpha);
+        Srgba::new(
+            mix(top.red, bottom.red),
+            mix(top.green, bottom.green),
+            mix(top.blue, bottom.blue),
+            1.0,
+        )
+    }
+
+    /// State text also shows on selected and hovered rows and on tinted
+    /// notices, not only on the plain panel.
+    #[test]
+    fn state_text_is_readable_on_highlighted_rows() {
+        let mut low = Vec::new();
+        for palette in PALETTES {
+            let t = palette.cosmic();
+            let panel = t.primary(false).base;
+            let hover = t.primary(false).component.hover;
+            let on = t.primary(false).on;
+            let surfaces = [
+                ("panel", panel),
+                ("selected", over(t.accent.base, 0.22, panel)),
+                ("hovered", over(hover, hover.alpha, panel)),
+                ("card", over(on, 0.05, panel)),
+            ];
+            for (label, color) in [
+                ("success", t.success_text_color()),
+                ("warning", t.warning_text_color()),
+                ("error", t.destructive_text_color()),
+            ] {
+                for (name, surface) in surfaces {
+                    let ratio = contrast(color, surface);
+                    if ratio < 4.5 {
+                        low.push(format!("{} {label} on {name}: {ratio:.2}", palette.name));
+                    }
+                }
+                let notice = over(color, 0.08, panel);
+                let ratio = contrast(color, notice);
+                if ratio < 4.5 {
+                    low.push(format!("{} {label} notice: {ratio:.2}", palette.name));
+                }
+            }
+        }
+        assert!(low.is_empty(), "{}", low.join("\n"));
     }
 
     #[test]

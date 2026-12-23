@@ -64,6 +64,13 @@ fn diagnostic(line: &str) -> bool {
     if line.starts_with("debug") {
         return line.contains("remote forward failure");
     }
+    // One forwarded connection whose destination did not answer: the group
+    // goes on, and this must not be taken for the reason it ended later.
+    if (line.starts_with("channel ") && line.contains(": open failed:"))
+        || line.starts_with("connect_to ")
+    {
+        return false;
+    }
     !["Authenticated to ", "Transferred: ", "Bytes per second:"]
         .iter()
         .any(|p| line.starts_with(p))
@@ -234,6 +241,9 @@ mod tests {
             "Error: remote port forwarding failed for listen port 22"
         ));
         assert!(diagnostic("bind [127.0.0.1]:8080: Address already in use"));
+        assert!(!diagnostic(
+            "channel 3: open failed: connect failed: Connection refused"
+        ));
         assert!(diagnostic(
             "debug1: remote forward failure for: listen 127.0.0.1:22, connect 127.0.0.1:3000"
         ));

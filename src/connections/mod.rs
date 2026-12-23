@@ -67,8 +67,6 @@ pub struct Connection {
     pub session_id: String,
     pub name: String,
     pub target: ssh::SshTarget,
-    /// The session has a secret in the keyring.
-    pub credential: bool,
     /// Broker token of this attempt, if the broker is available.
     pub token: Option<String>,
     pub state: State,
@@ -86,7 +84,6 @@ impl Connection {
         session_id: String,
         name: String,
         target: ssh::SshTarget,
-        credential: bool,
         token: Option<String>,
     ) -> Self {
         Self {
@@ -94,7 +91,6 @@ impl Connection {
             session_id,
             name,
             target,
-            credential,
             state: if token.is_some() {
                 State::Connecting
             } else {
@@ -197,7 +193,6 @@ mod tests {
             "s".into(),
             "n".into(),
             ssh::SshTarget::default(),
-            false,
             hooked.then(|| "t".into()),
         )
     }

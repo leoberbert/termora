@@ -968,7 +968,14 @@ impl CommandsPanel {
                 },
             )),
         ];
-        let (content, cut) = tree_view::folder_content(name, depth, expanded, items, width);
+        let (content, cut) = tree_view::folder_content(
+            name,
+            depth,
+            expanded,
+            items,
+            width,
+            self.is_cursor(SECTION_ALL, true, &id),
+        );
         tree_view::item(
             content,
             cut.then(|| name.to_string()),

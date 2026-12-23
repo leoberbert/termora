@@ -239,6 +239,31 @@ Medido num display virtual (`Xvfb`, `wgpu` por OpenGL em software), não na sess
 
 Leitura: tempos dentro da dispersão. A diferença de RSS para o COSMIC Terminal continua em ~4,5 MiB; ler 1.000 registros na abertura soma ~3,4 MiB. Todas as 18 rodadas encerraram com código 0 e sem filho restante. Rebuild release incremental 45 s; 103 testes unitários em 0,3 s; 9 testes de ponta a ponta em 1,8 s. Binário: 70,0 MB.
 
+## Consolidação — estabilidade e carga
+
+Display virtual (`Xvfb`, `wgpu` por OpenGL em software), como na seção anterior; ordem alternada, n=6. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term | 606 [554–1034] | 233,1 [233–269] | 0 [0–14] | 291 [237–460] |
+| termora | 580 [542–596] | 238,0 [238–286] | 0 [0–8] | 283 [270–296] |
+
+Todas as rodadas encerraram com código 0. Diferenças de tempo dentro da dispersão; RSS +4,9 MiB (era ~4,5).
+
+| Carga no app | RSS (MiB) | Descritores | Threads | Filhos |
+|---|---:|---:|---:|---|
+| 1 aba local | 252,4 | 37 | 56 | 1 shell |
+| + 20 abas SSH, ociosas (CPU 0%) | 342,7 | 157 | 76 | 20 `ssh` |
+| 20 abas fechadas | 254,4 | 37 | 56 | 1 shell |
+| após mais 5 ciclos de abrir e fechar 10 | 255,0 | 37 | 56 | 1 shell |
+
+| Teste prolongado | Resultado |
+|---|---|
+| 5 min com ~11 GB por um túnel `-L` e `yes` contínuo numa aba SSH | RSS 556,0 → 556,8 MiB, descritores e threads constantes; nenhuma falha atribuída ao túnel (169 pedidos falharam enquanto o servidor HTTP de teste esteve fora do ar; o túnel continuou ativo) |
+| 10 quedas de todas as conexões, com reconexão do terminal e dos túneis | 10 de 10; mesmo número de processos e descritores |
+
+As duas tabelas de carga foram medidas antes dos últimos ajustes da etapa (as abas, antes das correções; o teste prolongado, antes do filtro de mensagens dos túneis). Os ~300 MiB a mais com `yes` são o histórico de rolagem de 100 mil linhas do upstream, por aba, liberado ao reconectar ou fechar. Rebuild release incremental 45–74 s; 112 testes unitários em 0,3 s; 9 de ponta a ponta em 1,7 s. Binário: 70,3 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

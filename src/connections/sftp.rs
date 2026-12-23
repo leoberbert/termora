@@ -219,7 +219,13 @@ pub struct Transfer {
     pub done: oneshot::Receiver<Result<String, String>>,
 }
 
-pub fn start_transfer(args: Vec<String>, command: String) -> io::Result<Transfer> {
+/// `partial`: the local file being written, removed by the worker unless the
+/// transfer completes, whatever happened to the view that started it.
+pub fn start_transfer(
+    args: Vec<String>,
+    command: String,
+    partial: Option<PathBuf>,
+) -> io::Result<Transfer> {
     let (program, args) = crate::host::command("sftp", &args, &Default::default());
     let mut child = Command::new(program)
         .args(&args)
@@ -245,6 +251,10 @@ pub fn start_transfer(args: Vec<String>, command: String) -> io::Result<Transfer
                 )),
                 Err(e) => Err(e.to_string()),
             };
+            if let Some(partial) = partial.filter(|_| result.is_err()) {
+                // The path was free and reserved for this transfer.
+                let _ = std::fs::remove_file(partial);
+            }
             let _ = reply.send(result);
         })?;
     Ok(Transfer { pid, done })

@@ -226,7 +226,14 @@ impl TunnelForm {
 #[derive(Clone, Debug)]
 pub enum SessionsMessage {
     Loaded(Result<Catalog, StoreError>),
+    /// A change made outside the dialogs finished: only the catalog changes.
     Mutated(Result<(), StoreError>),
+    /// The open editor or delete question was stored.
+    Saved(Result<(), StoreError>),
+    /// Try to open the database again.
+    Reload,
+    /// The keyring refused to forget a deleted session's password.
+    SecretKept(String),
     Filter(String),
     ToggleFolder(String),
     Open(String),
@@ -339,6 +346,8 @@ pub enum Request {
         credential: bool,
     },
     CloseSftp(String),
+    /// Bring the open file manager to the front.
+    ShowSftp,
 }
 
 /// Why a tunnel group stopped: a short explanation and OpenSSH's own lines.
@@ -586,6 +595,8 @@ enum Mode {
         target: Target,
         label: String,
         contents: usize,
+        /// Why the keyring did not forget the passwords.
+        secret_error: Option<String>,
     },
     /// Starting a group with listeners that may be exposed.
     ConfirmTunnels(String),
@@ -595,6 +606,8 @@ pub struct SessionsPanel {
     /// Started on first use so a hidden panel costs no thread, database or memory.
     store: Option<Store>,
     catalog: Catalog,
+    /// Production sessions deleted while this window is open.
+    deleted_production: HashSet<String>,
     loaded: bool,
     error: Option<String>,
     filter: String,
@@ -646,6 +659,7 @@ impl SessionsPanel {
     pub fn new() -> Self {
         Self {
             store: None,
+            deleted_production: HashSet::new(),
             catalog: Catalog::default(),
             loaded: false,
             error: None,
@@ -846,7 +860,7 @@ impl SessionsPanel {
     /// A session counts as production when a tag or its folder path says so.
     pub fn is_production(&self, session_id: &str) -> bool {
         let Some(session) = self.catalog.session(session_id) else {
-            return false;
+            return self.deleted_production.contains(session_id);
         };
         let marked = |text: &str| {
             let text = text.to_lowercase();
@@ -856,6 +870,38 @@ impl SessionsPanel {
         };
         session.tags.iter().any(|t| marked(t))
             || marked(&self.catalog.folder_path(session.folder_id.as_deref()))
+    }
+
+    /// How to connect to a session as it is configured now.
+    pub fn launch_spec(&self, session_id: &str) -> Option<LaunchSpec> {
+        let session = self.catalog.session(session_id)?;
+        let Protocol::Ssh(target) = &session.protocol else {
+            return None;
+        };
+        Some(LaunchSpec {
+            session_id: session.id.clone(),
+            name: session.name.clone(),
+            kind: super::LaunchKind::Ssh {
+                target: target.clone(),
+                credential: session.credential,
+            },
+        })
+    }
+
+    /// Leaving now would cut tunnels or transfers short.
+    pub fn work_running(&self) -> bool {
+        self.tunnels_running()
+            || self
+                .sftp
+                .as_ref()
+                .is_some_and(|v| v.pending_transfers() > 0)
+    }
+
+    /// Stops the transfers before the window closes, without partial files.
+    pub fn abort_transfers(&mut self) {
+        if let Some(view) = &mut self.sftp {
+            view.abort();
+        }
     }
 
     pub fn tunnel_status(&self, session_id: &str) -> Option<&TunnelStatus> {
@@ -1032,6 +1078,13 @@ impl SessionsPanel {
             .map_or_else(Task::none, SftpView::connected)
     }
 
+    /// The file picker could not be opened for what was just asked.
+    pub fn forget_pick(&mut self) {
+        if let Some(view) = &mut self.sftp {
+            view.forget_pick();
+        }
+    }
+
     pub fn sftp_failed(&mut self, message: String) {
         if let Some(view) = &mut self.sftp {
             view.failed(message);
@@ -1107,20 +1160,36 @@ impl SessionsPanel {
         )
     }
 
-    /// Runs a database change that returns keyring entries to remove afterwards.
-    fn mutate_and_forget_secrets(
-        &mut self,
-        work: impl FnOnce(&mut rusqlite::Connection) -> Result<Vec<String>, StoreError> + Send + 'static,
-    ) -> Task<cosmic::Action<Message>> {
-        let work = self.store().run(work);
+    /// Deletes a session or folder. Its passwords go first: once the rows are
+    /// gone nothing would lead to them. `keep_secrets` deletes the rows even
+    /// though the keyring refused.
+    fn delete(&mut self, target: Target, keep_secrets: bool) -> Task<cosmic::Action<Message>> {
+        let store = self.store().clone();
         cosmic::task::future(async move {
-            let result = match work.await {
-                Ok(ids) => credentials::delete(ids)
-                    .await
-                    .map_err(StoreError::Unavailable),
-                Err(error) => Err(error),
-            };
-            to_app(SessionsMessage::Mutated(result))
+            if !keep_secrets {
+                let of = target.clone();
+                let ids = store
+                    .run(move |c| match of {
+                        Target::Session(id) => store::session_credentials(c, &id),
+                        Target::Folder(id) => store::folder_credentials(c, &id),
+                    })
+                    .await;
+                match ids {
+                    Ok(ids) => {
+                        if let Err(error) = credentials::delete(ids).await {
+                            return to_app(SessionsMessage::SecretKept(error));
+                        }
+                    }
+                    Err(error) => return to_app(SessionsMessage::Saved(Err(error))),
+                }
+            }
+            let result = store
+                .run(move |c| match target {
+                    Target::Session(id) => store::delete_session(c, &id),
+                    Target::Folder(id) => store::delete_folder(c, &id),
+                })
+                .await;
+            to_app(SessionsMessage::Saved(result))
         })
     }
 
@@ -1430,25 +1499,26 @@ impl SessionsPanel {
                 let Protocol::Ssh(target) = &session.protocol else {
                     return (Task::none(), Vec::new());
                 };
-                // Switching servers would stop transfers to the current one.
                 if let Some(old) = &self.sftp
-                    && old.session_id != id
-                    && old.pending_transfers() > 0
+                    && old.is_alive()
                 {
-                    self.error = Some(fl!("sftp-busy", name = old.name.as_str()));
-                    return (Task::none(), Vec::new());
+                    // Already open: show it again.
+                    if old.session_id == id && old.target() == target {
+                        return (Task::none(), vec![Request::ShowSftp]);
+                    }
+                    // Switching servers would stop transfers to the current one.
+                    if old.pending_transfers() > 0 {
+                        self.error = Some(fl!("sftp-busy", name = old.name.as_str()));
+                        return (Task::none(), Vec::new());
+                    }
                 }
-                let mut requests = Vec::new();
-                if let Some(old) = self.sftp_session() {
-                    requests.push(Request::CloseSftp(old.to_string()));
-                }
-                requests.push(Request::OpenSftp {
+                let request = Request::OpenSftp {
                     session_id: id.clone(),
                     name: session.name.clone(),
                     target: target.clone(),
                     credential: session.credential,
-                });
-                return (Task::none(), requests);
+                };
+                return (Task::none(), vec![request]);
             }
             SessionsMessage::Sftp(message) => {
                 let Some(view) = &mut self.sftp else {
@@ -1524,14 +1594,25 @@ impl SessionsPanel {
                 return (Task::none(), vec![Request::Dialog(purpose)]);
             }
             SessionsMessage::Picked(purpose, paths) => match (purpose, paths.first().cloned()) {
-                (Purpose::SftpUpload, _) => match &mut self.sftp {
-                    Some(view) => view.upload(paths),
-                    None => Task::none(),
-                },
-                (Purpose::SftpDownloadDir, Some(dir)) => match &mut self.sftp {
-                    Some(view) => view.download_to(dir),
-                    None => Task::none(),
-                },
+                (Purpose::SftpUpload | Purpose::SftpDownloadDir, _) => {
+                    // The picker does not block the window: what it was opened
+                    // for may be gone or show another folder by now.
+                    let task = match (&mut self.sftp, purpose) {
+                        (Some(view), Purpose::SftpUpload) => view.upload_picked(&paths),
+                        (Some(view), _) => match paths.first() {
+                            Some(dir) => view.download_to(dir),
+                            None => {
+                                view.forget_pick();
+                                return (Task::none(), Vec::new());
+                            }
+                        },
+                        (None, _) => None,
+                    };
+                    if task.is_none() && !paths.is_empty() {
+                        self.error = Some(fl!("sftp-pick-stale"));
+                    }
+                    task.unwrap_or_else(Task::none)
+                }
                 (_, None) => Task::none(),
                 (Purpose::IdentityFile, Some(path)) => {
                     if let Mode::Editing(editor) = &mut self.mode {
@@ -1597,6 +1678,18 @@ impl SessionsPanel {
             SessionsMessage::Loaded(result) => {
                 match result {
                     Ok(catalog) => {
+                        // Terminals of a deleted production session stay
+                        // protected for as long as they are open.
+                        let gone: Vec<String> = self
+                            .catalog
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                catalog.session(&s.id).is_none() && self.is_production(&s.id)
+                            })
+                            .map(|s| s.id.clone())
+                            .collect();
+                        self.deleted_production.extend(gone);
                         self.catalog = catalog;
                         self.loaded = true;
                         self.error = None;
@@ -1608,13 +1701,33 @@ impl SessionsPanel {
                 }
                 Task::none()
             }
-            SessionsMessage::Mutated(Ok(())) => {
-                if matches!(self.mode, Mode::Editing(_) | Mode::Deleting { .. }) {
+            SessionsMessage::Mutated(Ok(())) => self.reload(),
+            SessionsMessage::Mutated(Err(error)) => {
+                self.error = Some(error.to_string());
+                Task::none()
+            }
+            SessionsMessage::Reload => {
+                self.error = None;
+                self.reload()
+            }
+            SessionsMessage::SecretKept(error) => {
+                if let Mode::Deleting { secret_error, .. } = &mut self.mode {
+                    *secret_error = Some(error);
+                }
+                Task::none()
+            }
+            SessionsMessage::Saved(Ok(())) => {
+                let done = match &self.mode {
+                    Mode::Editing(editor) => editor.saving,
+                    Mode::Deleting { .. } => true,
+                    _ => false,
+                };
+                if done {
                     self.mode = Mode::Browse;
                 }
                 self.reload()
             }
-            SessionsMessage::Mutated(Err(error)) => {
+            SessionsMessage::Saved(Err(error)) => {
                 match &mut self.mode {
                     Mode::Editing(editor) => {
                         editor.saving = false;
@@ -1793,12 +1906,18 @@ impl SessionsPanel {
                         target,
                         label,
                         contents,
+                        secret_error: None,
                     };
                 }
                 Task::none()
             }
             SessionsMessage::ConfirmDelete => {
-                let Mode::Deleting { target, .. } = self.mode.clone() else {
+                let Mode::Deleting {
+                    target,
+                    secret_error,
+                    ..
+                } = self.mode.clone()
+                else {
                     return (Task::none(), Vec::new());
                 };
                 // Deleted sessions take their running tunnel groups with them.
@@ -1811,14 +1930,7 @@ impl SessionsPanel {
                         Request::StopTunnels(id)
                     })
                     .collect();
-                let task = match target {
-                    Target::Session(id) => {
-                        self.mutate_and_forget_secrets(move |c| store::delete_session(c, &id))
-                    }
-                    Target::Folder(id) => {
-                        self.mutate_and_forget_secrets(move |c| store::delete_folder(c, &id))
-                    }
-                };
+                let task = self.delete(target, secret_error.is_some());
                 return (task, stops);
             }
             SessionsMessage::InputFocus => Task::none(),
@@ -1945,12 +2057,12 @@ impl SessionsPanel {
         let id = editor.id.clone();
         let name = editor.name.clone();
         if editor.is_folder {
-            return match id {
-                Some(id) => {
-                    self.mutate(move |c| store::update_folder(c, &id, parent.as_deref(), &name))
-                }
-                None => self.mutate(move |c| store::create_folder(c, parent.as_deref(), &name)),
-            };
+            editor.saving = true;
+            let work = self.store().run(move |c| match id {
+                Some(id) => store::update_folder(c, &id, parent.as_deref(), &name),
+                None => store::create_folder(c, parent.as_deref(), &name).map(|_| ()),
+            });
+            return cosmic::task::future(async move { to_app(SessionsMessage::Saved(work.await)) });
         }
         let protocol = if editor.ssh {
             match ssh_target(editor) {
@@ -2013,7 +2125,7 @@ impl SessionsPanel {
         editor.saving = true;
         let store = self.store().clone();
         cosmic::task::future(async move {
-            to_app(SessionsMessage::Mutated(
+            to_app(SessionsMessage::Saved(
                 save_session(store, id, draft, secret, drop_secret).await,
             ))
         })
@@ -2708,7 +2820,27 @@ impl SessionsPanel {
             list = list.push(widget::text::caption(fl!("sessions-loading")));
         }
         if let Some(error) = &self.error {
-            list = list.push(widget::text::caption(error.clone()));
+            let muted = |text: String| {
+                widget::text::caption(text).class(cosmic::theme::Text::Color(muted_color()))
+            };
+            list = list.push(if self.loaded {
+                widget::column::with_children(vec![widget::text::caption(error.clone()).into()])
+            } else {
+                // Nothing could be read: which file, and what to do.
+                let path = store::default_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                widget::column::with_children(vec![
+                    widget::text::body(fl!("sessions-db-error")).into(),
+                    muted(path).into(),
+                    muted(error.clone()).into(),
+                    muted(fl!("sessions-db-hint")).into(),
+                    widget::button::standard(fl!("tunnels-retry"))
+                        .on_press(SessionsMessage::Reload)
+                        .into(),
+                ])
+                .spacing(8)
+            });
         }
 
         let sections = !filtering && (!self.favorites.is_empty() || !self.recent.is_empty());
@@ -2876,8 +3008,14 @@ impl SessionsPanel {
                 SessionsMessage::AskDelete(Target::Folder(id.clone())),
             )),
         ];
-        let (content, cut) =
-            tree_view::folder_content(&name, depth, expanded, sessions, self.width);
+        let (content, cut) = tree_view::folder_content(
+            &name,
+            depth,
+            expanded,
+            sessions,
+            self.width,
+            self.is_cursor(SECTION_ALL, true, &id),
+        );
         self.item(
             content,
             cut.then_some(name),
@@ -3131,7 +3269,8 @@ impl SessionsPanel {
                 target,
                 label,
                 contents,
-            } => Some(self.delete_dialog(target, label, *contents)),
+                secret_error,
+            } => Some(self.delete_dialog(target, label, *contents, secret_error.as_deref())),
             Mode::ConfirmTunnels(id) => Some(self.exposure_dialog(id)),
         }
     }
@@ -3599,6 +3738,7 @@ impl SessionsPanel {
         target: &'a Target,
         label: &'a str,
         contents: usize,
+        secret_error: Option<&str>,
     ) -> Element<'a, SessionsMessage> {
         let mut body = match target {
             Target::Session(_) => fl!("sessions-delete-session-body", name = label),
@@ -3611,6 +3751,13 @@ impl SessionsPanel {
         if !self.running_groups(target).is_empty() {
             body = format!("{body}\n\n{}", fl!("tunnels-delete-running"));
         }
+        let confirm = match secret_error {
+            Some(error) => {
+                body = fl!("sessions-delete-secret-kept", error = error);
+                fl!("sessions-delete-anyway")
+            }
+            None => fl!("sessions-delete"),
+        };
         widget::dialog()
             .title(fl!("sessions-delete"))
             .body(body)
@@ -3618,8 +3765,7 @@ impl SessionsPanel {
                 widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel),
             )
             .primary_action(
-                widget::button::destructive(fl!("sessions-delete"))
-                    .on_press(SessionsMessage::ConfirmDelete),
+                widget::button::destructive(confirm).on_press(SessionsMessage::ConfirmDelete),
             )
             .into()
     }
@@ -4127,10 +4273,44 @@ fn tunnel_form_view<'a>(
     rows
 }
 
-/// Centered icon and explanation for a view without content.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_write_leaves_the_open_editor_alone() {
+        let mut panel = panel();
+        panel.start_editor(Some("s1".into()), false, None);
+        let _ = panel.update(SessionsMessage::Mutated(Ok(())));
+        assert!(matches!(panel.mode, Mode::Editing(_)));
+        // Nor does the answer to an earlier editor close this one.
+        let _ = panel.update(SessionsMessage::Saved(Ok(())));
+        assert!(matches!(panel.mode, Mode::Editing(_)));
+        if let Mode::Editing(editor) = &mut panel.mode {
+            editor.saving = true;
+        }
+        let _ = panel.update(SessionsMessage::Saved(Ok(())));
+        assert!(matches!(panel.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn a_deleted_production_session_stays_production() {
+        let mut panel = panel();
+        assert!(panel.is_production("s1") && !panel.is_production("s2"));
+        let _ = panel.update(SessionsMessage::Loaded(Ok(Catalog::default())));
+        assert!(panel.is_production("s1") && !panel.is_production("s2"));
+    }
+
+    #[test]
+    fn deleting_waits_for_the_keyring_or_a_second_confirmation() {
+        let mut panel = panel();
+        let _ = panel.update(SessionsMessage::AskDelete(Target::Session("s1".into())));
+        let _ = panel.update(SessionsMessage::SecretKept("locked".into()));
+        assert!(matches!(
+            &panel.mode,
+            Mode::Deleting { secret_error: Some(e), .. } if e == "locked"
+        ));
+    }
 
     fn panel() -> SessionsPanel {
         let session = |id: &str, folder: Option<&str>| Session {

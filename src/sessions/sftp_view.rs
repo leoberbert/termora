@@ -58,6 +58,8 @@ pub enum SftpMessage {
     CancelMode,
     OpDone(Result<(), String>),
     TransferDone(u64, Result<String, String>),
+    /// A partial upload was removed from the server.
+    CleanedUp,
     CancelTransfer(u64),
     ClearTransfers,
     /// Hide the browser; the connection and transfers keep running.
@@ -86,6 +88,10 @@ impl SftpMessage {
                 | Self::Refresh
                 | Self::ShowHidden(_)
                 | Self::EditPath
+                // Their field gets the focus without a click.
+                | Self::StartRename(_)
+                | Self::StartMkdir
+                | Self::StartChmod(_)
         )
     }
 }
@@ -127,6 +133,14 @@ enum Mode {
     },
     /// Disconnect asked while transfers are queued or running.
     Disconnect,
+}
+
+/// A download whose local folder is being chosen: what was clicked, not what
+/// has that name when the picker closes.
+struct PendingDownload {
+    name: String,
+    remote: String,
+    size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,7 +201,13 @@ pub struct SftpView {
     last_click: Option<(String, std::time::Instant)>,
     editing_path: bool,
     /// File waiting for the user to choose where to download it.
-    pending_download: Option<String>,
+    pending_download: Option<PendingDownload>,
+    /// Remote folder an open file picker is uploading to.
+    pending_upload: Option<String>,
+    /// Disconnecting: waits for partial files to be removed.
+    closing: bool,
+    /// Partial uploads being removed.
+    cleanups: usize,
     target: SshTarget,
     control: PathBuf,
     ready: bool,
@@ -243,6 +263,9 @@ impl SftpView {
             last_click: None,
             editing_path: false,
             pending_download: None,
+            pending_upload: None,
+            closing: false,
+            cleanups: 0,
             target,
             control,
             ready: false,
@@ -329,19 +352,19 @@ impl SftpView {
             .unwrap_or_else(|| name.to_string())
     }
 
-    pub fn upload(&mut self, paths: Vec<PathBuf>) -> Task<cosmic::Action<Message>> {
+    pub fn upload(&mut self, paths: &[PathBuf]) -> Task<cosmic::Action<Message>> {
         for path in paths {
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
             let remote = sftp::join(&self.cwd, &self.free_remote_name(&name));
-            let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             let command = format!(
                 "put {} {}\n",
                 sftp::quote(&path.to_string_lossy()),
                 sftp::quote(&remote)
             );
-            self.queue(name, true, path, remote, total, command);
+            self.queue(name, true, path.clone(), remote, total, command);
         }
         self.pump()
     }
@@ -386,7 +409,11 @@ impl SftpView {
             if row.state != TransferState::Queued {
                 continue;
             }
-            match sftp::start_transfer(args.clone(), row.command.clone()) {
+            match sftp::start_transfer(
+                args.clone(),
+                row.command.clone(),
+                (!row.upload).then(|| row.local.clone()),
+            ) {
                 Ok(transfer) => {
                     row.state = TransferState::Running(transfer.pid);
                     running += 1;
@@ -469,17 +496,52 @@ impl SftpView {
     }
 
     /// The user picked the folder for the pending "download to" request.
-    pub fn download_to(&mut self, dir: PathBuf) -> Task<cosmic::Action<Message>> {
-        match self.pending_download.take() {
-            Some(name) => self.download(&name, &dir),
-            None => Task::none(),
+    /// `None` when this browser did not ask for one.
+    pub fn download_to(&mut self, dir: &std::path::Path) -> Option<Task<cosmic::Action<Message>>> {
+        let pending = self.pending_download.take()?;
+        Some(self.download_file(&pending.name, pending.remote, pending.size, dir))
+    }
+
+    /// Uploads what was picked, to the folder the picker was opened from.
+    /// `None` when that folder is not shown any more: its listing is what
+    /// keeps an upload from replacing a file.
+    pub fn upload_picked(&mut self, paths: &[PathBuf]) -> Option<Task<cosmic::Action<Message>>> {
+        let dir = self.pending_upload.take()?;
+        if paths.is_empty() {
+            return Some(Task::none());
         }
+        (dir == self.cwd && self.ready).then(|| self.upload(paths))
+    }
+
+    pub fn forget_pick(&mut self) {
+        self.pending_download = None;
+        self.pending_upload = None;
+    }
+
+    pub fn target(&self) -> &SshTarget {
+        &self.target
+    }
+
+    /// Connected, or still trying to.
+    pub fn is_alive(&self) -> bool {
+        !self.closing && (self.ready || self.error.is_none())
     }
 
     fn download(&mut self, name: &str, dir: &std::path::Path) -> Task<cosmic::Action<Message>> {
-        let Some(entry) = self.entry(name).cloned() else {
+        let Some(size) = self.entry(name).map(|e| e.size) else {
             return Task::none();
         };
+        let remote = sftp::join(&self.cwd, name);
+        self.download_file(name, remote, size, dir)
+    }
+
+    fn download_file(
+        &mut self,
+        name: &str,
+        remote: String,
+        size: u64,
+        dir: &std::path::Path,
+    ) -> Task<cosmic::Action<Message>> {
         // Never overwrites: an existing local name, or one another download
         // will create, gets a numbered variant.
         let local = sftp::free_local_path(dir, name, |p| {
@@ -489,7 +551,6 @@ impl SftpView {
                     && t.local == p
             })
         });
-        let remote = sftp::join(&self.cwd, name);
         let command = format!(
             "get {} {}\n",
             sftp::quote(&remote),
@@ -501,7 +562,7 @@ impl SftpView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.to_string());
-        self.queue(label, false, local, remote, entry.size, command);
+        self.queue(label, false, local, remote, size, command);
         self.pump()
     }
 
@@ -518,11 +579,32 @@ impl SftpView {
     /// Stops every running transfer (the view is closing).
     pub fn stop_all(&mut self) {
         for row in &mut self.transfers {
-            if let TransferState::Running(pid) = row.state {
-                row.cancel_requested = true;
-                background::stop(pid);
+            match row.state {
+                TransferState::Running(pid) => {
+                    row.cancel_requested = true;
+                    background::stop(pid);
+                }
+                TransferState::Queued => row.state = TransferState::Cancelled,
+                _ => {}
             }
         }
+    }
+
+    /// The window is closing: nothing will run after this, so partial
+    /// downloads are removed here.
+    pub fn abort(&mut self) {
+        self.stop_all();
+        for row in &self.transfers {
+            if !row.upload && matches!(row.state, TransferState::Running(_)) {
+                let _ = std::fs::remove_file(&row.local);
+            }
+        }
+    }
+
+    /// Disconnecting and nothing left to stop or clean up.
+    fn closed(&self) -> Option<SftpRequest> {
+        (self.closing && self.cleanups == 0 && !self.has_active_transfers())
+            .then_some(SftpRequest::Close)
     }
 
     pub fn update(
@@ -581,7 +663,14 @@ impl SftpView {
             }
             SftpMessage::Download(name) => self.download(&name, &download_dir()),
             SftpMessage::DownloadTo(name) => {
-                self.pending_download = Some(name);
+                let Some(size) = self.entry(&name).map(|e| e.size) else {
+                    return (Task::none(), None);
+                };
+                self.pending_download = Some(PendingDownload {
+                    remote: sftp::join(&self.cwd, &name),
+                    name,
+                    size,
+                });
                 return (Task::none(), Some(SftpRequest::PickDownloadDir));
             }
             SftpMessage::Select(name) => {
@@ -631,7 +720,10 @@ impl SftpView {
                 self.editing_path = false;
                 self.list(Some(path))
             }
-            SftpMessage::Upload => return (Task::none(), Some(SftpRequest::PickUpload)),
+            SftpMessage::Upload => {
+                self.pending_upload = Some(self.cwd.clone());
+                return (Task::none(), Some(SftpRequest::PickUpload));
+            }
             SftpMessage::StartRename(name) => {
                 self.selected = Some(name.clone());
                 self.mode = Mode::Rename {
@@ -722,7 +814,8 @@ impl SftpView {
                     Mode::Disconnect => {
                         self.mode = Mode::Browse;
                         self.stop_all();
-                        return (Task::none(), Some(SftpRequest::Close));
+                        self.closing = true;
+                        return (Task::none(), self.closed());
                     }
                     Mode::Browse => return (Task::none(), None),
                 };
@@ -754,13 +847,9 @@ impl SftpView {
                         Err(_) if row.cancel_requested => TransferState::Cancelled,
                         Err(error) => TransferState::Failed(error),
                     };
-                    if !row.upload && row.state != TransferState::Done {
-                        // Do not leave a partial download behind. The path was
-                        // free and reserved for this transfer, so it is ours.
-                        let _ = std::fs::remove_file(&row.local);
-                    }
                     if row.upload && row.state != TransferState::Done {
-                        // Same for a partial upload (a name reserved for it).
+                        // No partial upload is left behind (the name was
+                        // reserved for it); downloads clean up on their own.
                         cleanup = Some(format!("rm {}\n", sftp::quote(&row.remote)));
                     }
                 }
@@ -768,12 +857,16 @@ impl SftpView {
                 if let Some(commands) = cleanup {
                     // Best effort: the file may not exist if it never started.
                     // and the listing is refreshed either way.
+                    self.cleanups += 1;
                     let work = sftp::run(self.args(), commands);
                     let done = cosmic::task::future(async move {
                         let _ = work.await;
-                        to_app(SftpMessage::OpDone(Ok(())))
+                        to_app(SftpMessage::CleanedUp)
                     });
                     return (Task::batch([next, done]), None);
+                }
+                if self.closing {
+                    return (next, self.closed());
                 }
                 if refresh {
                     let cwd = self.cwd.clone();
@@ -781,6 +874,14 @@ impl SftpView {
                 } else {
                     next
                 }
+            }
+            SftpMessage::CleanedUp => {
+                self.cleanups = self.cleanups.saturating_sub(1);
+                if self.closing {
+                    return (Task::none(), self.closed());
+                }
+                let cwd = self.cwd.clone();
+                self.list(Some(cwd))
             }
             SftpMessage::CancelTransfer(id) => {
                 if let Some(row) = self.transfers.iter_mut().find(|t| t.id == id) {
@@ -803,7 +904,8 @@ impl SftpView {
             }
             SftpMessage::Close => {
                 // Disconnecting cancels transfers: ask first if there are any.
-                if self.pending_transfers() > 0 {
+                // Asked again, it does not wait for the cleanup.
+                if self.pending_transfers() > 0 && !self.closing {
                     self.mode = Mode::Disconnect;
                     return (Task::none(), None);
                 }
@@ -1102,9 +1204,14 @@ impl SftpView {
                 .class(cosmic::theme::Text::Color(color))
                 .into()
         } else {
-            widget::text::caption("●")
-                .class(cosmic::theme::Text::Color(color))
-                .into()
+            // A shape per state, not only a color.
+            widget::text::caption(match (self.ready, &self.error) {
+                (true, _) => "●",
+                (false, Some(_)) => "✕",
+                (false, None) => "○",
+            })
+            .class(cosmic::theme::Text::Color(color))
+            .into()
         };
         identity = identity.push(widget::tooltip(
             state_view,
@@ -2079,6 +2186,40 @@ mod tests {
             modified: String::new(),
             modified_key: 0,
         }
+    }
+
+    #[test]
+    fn picked_files_only_go_where_the_picker_was_opened() {
+        let mut v = view();
+        let files = [PathBuf::from("/tmp/f")];
+        // This browser did not open one: it was another server's.
+        assert!(v.upload_picked(&files).is_none());
+        v.cwd = "/srv/a".into();
+        v.ready = true;
+        let _ = v.update(SftpMessage::Upload);
+        v.cwd = "/srv/b".into();
+        assert!(v.upload_picked(&files).is_none());
+        assert!(v.transfers.is_empty());
+        // A download keeps the file that was clicked.
+        v.entries = vec![file("a.log")];
+        let _ = v.update(SftpMessage::DownloadTo("a.log".into()));
+        v.cwd = "/srv/c".into();
+        let pending = v.pending_download.as_ref().unwrap();
+        assert_eq!(pending.remote, "/srv/b/a.log");
+    }
+
+    #[test]
+    fn disconnecting_waits_for_partial_files() {
+        let mut v = view();
+        v.queue_for_test();
+        v.transfers[0].upload = true;
+        v.transfers[0].state = TransferState::Running(u32::MAX);
+        v.closing = true;
+        v.transfers[0].cancel_requested = true;
+        let (_, request) = v.update(SftpMessage::TransferDone(1, Err("x".into())));
+        assert!(request.is_none(), "the partial upload is still there");
+        let (_, request) = v.update(SftpMessage::CleanedUp);
+        assert!(matches!(request, Some(SftpRequest::Close)));
     }
 
     #[test]

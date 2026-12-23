@@ -448,7 +448,7 @@ status-tunnels-groups = { $count } túneis · { $groups } sessões
 status-tunnels-tooltip = Encaminhamentos SSH confirmados como ativos. Clique para gerenciar.
 exit-tunnels-title = Encerrar o Termora?
 exit-tunnels-body = Há túneis SSH em execução. Ao sair, todos os encaminhamentos serão encerrados.
-exit-tunnels-confirm = Sair e encerrar túneis
+exit-tunnels-confirm = Sair mesmo assim
 ssh-invalid-jump = Jump host inválido "{ $hop }": use [usuário@]host[:porta], separados por vírgula
 ssh-invalid-seconds = Keepalive e tempo limite devem estar entre 1 e { $max } segundos
 sftp-up = Pasta acima
@@ -695,3 +695,31 @@ history-clear-body = { $count ->
 history-clear-filters = Limpar filtros
 history-original = Destinos originais
 history-date = { $day }/{ $month }/{ $year }
+
+# Consolidação
+find-clear = Limpar busca
+find-close = Fechar busca
+shortcut-remove = Remover atalho
+profile-remove = Remover perfil
+color-scheme-options = Opções do esquema de cores
+expand = Expandir
+collapse = Recolher
+password-delete = Excluir senha
+password-delete-ask = Excluir “{ $name }”?
+sessions-delete-anyway = Excluir mesmo assim
+sessions-delete-secret-kept = Não foi possível remover a senha do chaveiro: { $error }
+
+    Cancele para tentar mais tarde. Excluir mesmo assim deixa a senha no chaveiro, sem sessão que a use.
+sftp-pick-stale = Nada foi transferido: a pasta ou o servidor mudou durante a escolha dos arquivos.
+exit-transfers-body = { $count ->
+    [one] Há uma transferência de arquivo
+   *[other] Há { $count } transferências de arquivos
+} em andamento. Sair agora cancela o que falta e pode deixar arquivos incompletos no servidor.
+sessions-db-error = Não foi possível abrir suas sessões
+sessions-db-hint = O arquivo não foi alterado. Os terminais continuam funcionando; novas sessões só podem ser salvas quando ele abrir.
+reconnect-changed-title = Conectar a outro destino?
+reconnect-changed-body = A sessão foi editada depois que esta aba foi aberta.
+
+    Antes: { $from }
+    Agora: { $to }
+reconnect-changed-confirm = Conectar

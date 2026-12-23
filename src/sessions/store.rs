@@ -13,7 +13,7 @@ use super::{
 use crate::connections::ssh::{AuthMethod, SshTarget};
 use crate::connections::tunnels::{Tunnel, canonical};
 use cosmic::iced::futures::channel::oneshot;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     fmt,
     future::Future,
@@ -69,14 +69,24 @@ impl Store {
         let spawned = thread::Builder::new()
             .name("termora-sessions-db".into())
             .spawn(move || {
-                let mut connection = match path {
-                    Some(path) => open(&path).map_err(|e| e.to_string()),
-                    None => Err("no data directory: set XDG_DATA_HOME or HOME".to_string()),
+                let connect = || {
+                    let connection = match &path {
+                        Some(path) => open(path).map_err(|e| e.to_string()),
+                        None => Err("no data directory: set XDG_DATA_HOME or HOME".to_string()),
+                    };
+                    if let Err(error) = &connection {
+                        log::error!("session database unavailable: {error}");
+                    }
+                    connection
                 };
-                if let Err(error) = &connection {
-                    log::error!("session database unavailable: {error}");
-                }
+                let mut connection = connect();
+                let mut first = true;
                 while let Ok(job) = queue.recv() {
+                    // Tried again for each request: the cause may be gone.
+                    if connection.is_err() && !first {
+                        connection = connect();
+                    }
+                    first = false;
                     job(&mut connection);
                 }
             });
@@ -272,9 +282,14 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         )));
     }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = connection.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+        // Another window may be upgrading too: the write lock comes first,
+        // then the version is read again.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        if version as usize == index {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+        }
         tx.commit()?;
     }
     Ok(())
@@ -789,19 +804,21 @@ pub fn update_folder_in(
 
 /// Deletes a folder with everything below it. Returns the ids of deleted
 /// sessions that had a keyring secret, so the caller can remove those too.
-pub fn delete_folder(connection: &mut Connection, id: &str) -> Result<Vec<String>, StoreError> {
-    let tx = connection.transaction()?;
-    let credentials = tx
+/// Sessions of a folder and its subfolders that have a password in the keyring.
+pub fn folder_credentials(connection: &Connection, id: &str) -> Result<Vec<String>, StoreError> {
+    Ok(connection
         .prepare(
             "WITH RECURSIVE sub(id) AS (
                  SELECT ?1 UNION SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id
              ) SELECT s.id FROM sessions s JOIN sub ON s.folder_id = sub.id WHERE s.credential",
         )?
         .query_map([id], |r| r.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
-    tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
-    tx.commit()?;
-    Ok(credentials)
+        .collect::<Result<_, _>>()?)
+}
+
+pub fn delete_folder(connection: &Connection, id: &str) -> Result<(), StoreError> {
+    connection.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 fn write_tags(tx: &rusqlite::Transaction<'_>, id: &str, tags: &[String]) -> Result<(), StoreError> {
@@ -969,19 +986,17 @@ pub fn set_favorite(
 }
 
 /// Deletes a session. Returns its id when it had a keyring secret.
-pub fn delete_session(connection: &mut Connection, id: &str) -> Result<Vec<String>, StoreError> {
-    let tx = connection.transaction()?;
-    let credential: Option<bool> = tx
-        .query_row("SELECT credential FROM sessions WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
-    tx.commit()?;
-    Ok(credential
-        .filter(|c| *c)
-        .map(|_| vec![id.to_string()])
-        .unwrap_or_default())
+/// The session itself, if it has a password in the keyring.
+pub fn session_credentials(connection: &Connection, id: &str) -> Result<Vec<String>, StoreError> {
+    Ok(connection
+        .prepare("SELECT id FROM sessions WHERE id = ?1 AND credential")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+pub fn delete_session(connection: &Connection, id: &str) -> Result<(), StoreError> {
+    connection.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 pub fn record_opened(connection: &mut Connection, ids: &[String]) -> Result<(), StoreError> {
@@ -1078,7 +1093,7 @@ mod tests {
         let b = create_folder(&mut c, Some(&a), "b").unwrap();
         let keep = create_session(&mut c, &draft("keep", None)).unwrap();
         let s = create_session(&mut c, &draft("gone", Some(&b))).unwrap();
-        delete_folder(&mut c, &a).unwrap();
+        delete_folder(&c, &a).unwrap();
         let catalog = load_catalog(&c).unwrap();
         assert!(catalog.folders.is_empty());
         assert!(catalog.session(&s).is_none());
@@ -1141,8 +1156,10 @@ mod tests {
         assert!(!catalog.session(&copy).unwrap().credential);
 
         // Deleting reports which keyring entries must go.
-        assert!(delete_session(&mut c, &copy).unwrap().is_empty());
-        assert_eq!(delete_folder(&mut c, &folder).unwrap(), [id]);
+        assert!(session_credentials(&c, &copy).unwrap().is_empty());
+        delete_session(&c, &copy).unwrap();
+        assert_eq!(folder_credentials(&c, &folder).unwrap(), [id]);
+        delete_folder(&c, &folder).unwrap();
 
         let mut bad = draft("bad", None);
         bad.protocol = Protocol::Ssh(SshTarget {
@@ -1217,7 +1234,7 @@ mod tests {
         assert_eq!(catalog.workspaces.len(), 1);
         assert_eq!(catalog.workspaces[0].session_ids.len(), 2);
         // Deleting the session keeps history (unlinked) and empties workspaces.
-        delete_session(&mut c, &id).unwrap();
+        delete_session(&c, &id).unwrap();
         let catalog = load_catalog(&c).unwrap();
         assert_eq!(catalog.history[0].session_id, None);
         assert!(catalog.workspaces[0].session_ids.is_empty());
@@ -1234,6 +1251,21 @@ mod tests {
         let mut names: Vec<_> = catalog.sessions.iter().map(|s| s.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["a", "a", "a (2)", "a (2)"]);
+    }
+
+    #[test]
+    fn a_database_that_could_not_be_opened_is_tried_again() {
+        let dir = std::env::temp_dir().join(format!("termora-store-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        std::fs::write(&path, b"not a database, long enough to have a header").unwrap();
+        let store = Store::start(Some(path.clone()));
+        let load = || cosmic::iced::futures::executor::block_on(store.run(|c| load_catalog(c)));
+        assert!(matches!(load(), Err(StoreError::Unavailable(_))));
+        assert!(path.exists(), "a damaged file is never replaced");
+        std::fs::remove_file(&path).unwrap();
+        assert!(load().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

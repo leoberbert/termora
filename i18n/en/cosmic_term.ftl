@@ -416,7 +416,7 @@ status-tunnels-groups = { $count } tunnels · { $groups } sessions
 status-tunnels-tooltip = SSH forwardings confirmed active. Click to manage.
 exit-tunnels-title = Quit Termora?
 exit-tunnels-body = SSH tunnels are running. Quitting ends all of their forwardings.
-exit-tunnels-confirm = Quit and stop tunnels
+exit-tunnels-confirm = Quit anyway
 ssh-invalid-jump = Invalid jump host "{ $hop }": use [user@]host[:port], separated by commas
 ssh-invalid-seconds = Keepalive and timeout must be between 1 and { $max } seconds
 sftp-up = Parent folder
@@ -659,3 +659,31 @@ history-clear-body = { $count ->
 history-clear-filters = Clear filters
 history-original = Original destinations
 history-date = { $year }-{ $month }-{ $day }
+
+# Consolidation
+find-clear = Clear search
+find-close = Close search
+shortcut-remove = Remove shortcut
+profile-remove = Remove profile
+color-scheme-options = Color scheme options
+expand = Expand
+collapse = Collapse
+password-delete = Delete password
+password-delete-ask = Delete “{ $name }”?
+sessions-delete-anyway = Delete anyway
+sessions-delete-secret-kept = The password could not be removed from the keyring: { $error }
+
+    Cancel to try again later. Deleting anyway leaves the password in the keyring, without a session that uses it.
+sftp-pick-stale = Nothing was transferred: the folder or server changed while files were being chosen.
+exit-transfers-body = { $count ->
+    [one] A file transfer is
+   *[other] { $count } file transfers are
+} still running. Quitting now cancels what is left and may leave incomplete files on the server.
+sessions-db-error = Could not open your sessions
+sessions-db-hint = The file was not changed. Terminals keep working; new sessions cannot be saved until it opens.
+reconnect-changed-title = Connect to a different destination?
+reconnect-changed-body = This session was edited since the tab was opened.
+
+    Before: { $from }
+    Now: { $to }
+reconnect-changed-confirm = Connect

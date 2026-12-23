@@ -583,6 +583,15 @@ impl HistoryPanel {
                 widget::container(
                     widget::text::monotext(shown)
                         .size(13)
+                        .font(cosmic::iced::Font {
+                            // Selected entries are bold, like in the trees.
+                            weight: if self.selected == Some(id) {
+                                cosmic::iced::font::Weight::Bold
+                            } else {
+                                cosmic::iced::font::Weight::Normal
+                            },
+                            ..cosmic::font::mono()
+                        })
                         .wrapping(Wrapping::None),
                 )
                 .width(Length::Fill)
@@ -655,7 +664,27 @@ impl HistoryPanel {
             }
             return column.into();
         }
-        for entry in self.entries.iter().take(PAGE) {
+        // The same entries as the side list, whose filter may be out of sight.
+        if !self.filter.is_empty() {
+            column = column.push(
+                widget::row::with_capacity(2)
+                    .push(muted(fl!(
+                        "history-count-filtered",
+                        shown = self.shown.len(),
+                        count = self.entries.len()
+                    )))
+                    .push(
+                        widget::button::text(fl!("history-clear-filters"))
+                            .on_press(Message::ClearFilters),
+                    )
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            );
+            if self.shown.is_empty() {
+                column = column.push(muted(fl!("history-no-match")));
+            }
+        }
+        for entry in self.shown.iter().take(PAGE).map(|i| &self.entries[*i]) {
             let when = if entry.day == self.today {
                 entry.time.clone()
             } else {

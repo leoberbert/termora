@@ -478,6 +478,7 @@ fn e2e_sftp_browse_edit_and_transfer() {
             sftp::quote(&renamed),
             sftp::quote(&local.to_string_lossy())
         ),
+        Some(local.clone()),
     )
     .unwrap();
     block_on(transfer.done).unwrap().unwrap();
@@ -490,6 +491,7 @@ fn e2e_sftp_browse_edit_and_transfer() {
             sftp::quote(&local.to_string_lossy()),
             sftp::quote(&up)
         ),
+        None,
     )
     .unwrap();
     block_on(transfer.done).unwrap().unwrap();
@@ -509,6 +511,7 @@ fn e2e_sftp_browse_edit_and_transfer() {
             sftp::quote(&big),
             sftp::quote(&local.to_string_lossy())
         ),
+        Some(local.clone()),
     )
     .unwrap();
     block_on(transfer.done).unwrap().unwrap();
@@ -525,6 +528,7 @@ fn e2e_sftp_browse_edit_and_transfer() {
             sftp::quote(&big),
             sftp::quote(&local.to_string_lossy())
         ),
+        Some(local.clone()),
     )
     .unwrap();
     std::thread::sleep(Duration::from_millis(30));
@@ -533,6 +537,7 @@ fn e2e_sftp_browse_edit_and_transfer() {
         block_on(transfer.done).unwrap().is_err(),
         "cancelled transfer reports failure"
     );
+    assert!(!local.exists(), "a partial download is not left behind");
 
     // Clean up the remote changes and the control connection.
     run(format!(
