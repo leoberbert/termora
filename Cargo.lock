@@ -6781,7 +6781,7 @@ dependencies = [
 
 [[package]]
 name = "termora"
-version = "1.12.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alacritty_terminal",
  "clap_lex",

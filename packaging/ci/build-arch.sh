@@ -9,7 +9,7 @@ work=$(mktemp -d); cp "$here/../arch/PKGBUILD" "$work/"
 deps=$(cd "$work" && . ./PKGBUILD && echo "${depends[*]} ${makedepends[*]}")
 pacman -Syu --noconfirm --needed base-devel $deps >/dev/null
 useradd -m builder 2>/dev/null || true
-version=$(sed -n 's/^pkgver=//p' "$work/PKGBUILD")
+version=$(sed -n 's/^_release=//p' "$work/PKGBUILD")
 # Same layout as the GitHub tag archive: termora-VERSION/.
 cp "$tarball" "$work/termora-$version.tar.gz"
 chown -R builder "$work"

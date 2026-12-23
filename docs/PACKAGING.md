@@ -25,6 +25,10 @@ Flatpak: `flatpak-builder --user --force-clean build packaging/flatpak/io.github
 
 `.github/workflows/release.yml` roda em tags `vX.Y.Z` (a tag precisa coincidir com a versão do `Cargo.toml`): gera o tarball, os quatro pacotes e um rascunho de release com `SHA256SUMS`. Rodar manualmente (`workflow_dispatch`) gera os artefatos sem publicar. O `.deb` da release é construído em Ubuntu 24.04 (glibc 2.39), a base mais antiga suportada.
 
+O pacote Arch da 1.0.0-rc.1 foi homologado em contêiner `archlinux:latest` limpo com o mesmo artefato: instalação, atualização sobre uma versão anterior simulada com dados preservados, convivência com o COSMIC Terminal, abertura só com as dependências declaradas, encerramento e remoção sem sobras. O binário do pacote foi exercitado em Wayland (niri aninhado) com SSH por chave, senha no chaveiro, SFTP e saída sem processos órfãos.
+
+Uma candidata tem a tag `v1.0.0-rc.1`; no Arch a versão vira `1.0.0rc1` (`_release` guarda a grafia da tag) e em Debian/Fedora `1.0.0~rc.1`, para que a 1.0.0 seja vista como mais nova.
+
 Para o AUR, publicar `packaging/arch/PKGBUILD` com `sha256sums` do tarball da tag e gerar `.SRCINFO` com `makepkg --printsrcinfo`.
 
 ## Flatpak

@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Termora
-Comment=Terminal emulator derived from COSMIC Terminal
+Comment=Terminal with SSH sessions, SFTP, tunnels and broadcast
 Exec=termora
 Terminal=false
 Type=Application
@@ -8,4 +8,4 @@ StartupNotify=true
 Icon=io.github.leoberbert.Termora
 StartupWMClass=io.github.leoberbert.Termora
 Categories=System;TerminalEmulator;
-Keywords=Command;Shell;Terminal;CLI;
+Keywords=Command;Shell;Terminal;CLI;SSH;SFTP;

@@ -38,4 +38,4 @@ modules:
       - for size in res/icons/hicolor/*; do install -Dm0644 "$size/apps/io.github.leoberbert.Termora.svg" "/app/share/icons/hicolor/${size##*/}/apps/io.github.leoberbert.Termora.svg"; done
     sources:
       - type: archive
-        path: ../../dist/termora-1.12.0-vendored.tar.gz
+        path: ../../dist/termora-1.0.0-rc.1-vendored.tar.gz

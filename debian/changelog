@@ -1,4 +1,4 @@
-termora (1.12.0) UNRELEASED; urgency=medium
+termora (1.0.0~rc.1) UNRELEASED; urgency=medium
 
   * Package Termora separately from COSMIC Terminal.
 

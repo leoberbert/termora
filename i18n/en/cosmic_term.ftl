@@ -1,9 +1,9 @@
 cosmic-terminal = COSMIC Terminal
 comment = Terminal emulator for the COSMIC desktop
 app-name = Termora
-app-description = Terminal emulator derived from COSMIC Terminal
+app-description = Terminal with SSH sessions, SFTP, tunnels and broadcast
 menu-about-app = About Termora…
-keywords = Command;Shell;Terminal;CLI;
+keywords = Command;Shell;Terminal;CLI;SSH;SFTP;
 new-terminal = New terminal
 
 # Context Pages

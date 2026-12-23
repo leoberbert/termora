@@ -1,12 +1,14 @@
 Name:           termora
-Version:        1.12.0
+# The release as its tag spells it.
+%global release_tag 1.0.0-rc.1
+Version:        1.0.0~rc.1
 Release:        1%{?dist}
 Summary:        Terminal emulator with SSH session management
 
 License:        GPL-3.0-only
 URL:            https://github.com/leoberbert/termora
 # Release tarball with vendored crates: `just vendor` output plus sources.
-Source0:        %{name}-%{version}-vendored.tar.gz
+Source0:        %{name}-%{release_tag}-vendored.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
 # Needs Rust >= 1.93 (Cargo.toml rust-version). Fedora's own toolchain may be
@@ -38,7 +40,7 @@ broadcast, derived from COSMIC Terminal. It uses the system OpenSSH client and
 stores secrets only in the Secret Service.
 
 %prep
-%autosetup -n %{name}-%{version}
+%autosetup -n %{name}-%{release_tag}
 
 %build
 just build-vendored
@@ -59,5 +61,5 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/io.github.leob
 %{_datadir}/icons/hicolor/*/apps/io.github.leoberbert.Termora.svg
 
 %changelog
-* Tue Dec 22 2026 Leonardo Berbert <leo4berbert@gmail.com> - 1.12.0-1
+* Tue Dec 22 2026 Leonardo Berbert <leo4berbert@gmail.com> - 1.0.0~rc.1-1
 - First package of Termora.

@@ -1,6 +1,8 @@
-# Termora — nome provisório
+# Termora
 
-Fundação de um terminal profissional independente para Linux, derivado do COSMIC Terminal. A versão atual tem identidade, configuração e pacote próprios e pode coexistir com o COSMIC Terminal, mas ainda não tem catálogo de sessões remotas.
+Terminal para Linux voltado a quem trabalha com muitos servidores: sessões SSH em pastas, gerenciador de arquivos SFTP por aba, túneis, broadcast com revisão e senhas só no chaveiro do sistema. Usa o OpenSSH instalado e importa sessões do OpenSSH, Zashterminal e SecureCRT. Deriva do COSMIC Terminal e pode conviver com ele.
+
+Versão atual: 1.0.0-rc.1, candidata à 1.0. Pacotes: [Arch/CachyOS e Flatpak](docs/PACKAGING.md).
 
 - [Roadmap](ROADMAP.md) e [matriz de funcionalidades](docs/FEATURE_MATRIX.md)
 - [Arquitetura](docs/ARCHITECTURE.md) e [plano do gerenciador de sessões](docs/SESSIONS.md)

@@ -9,20 +9,33 @@
   <url type="homepage">https://github.com/leoberbert/termora</url>
   <url type="bugtracker">https://github.com/leoberbert/termora/issues</url>
   <name>Termora</name>
-  <summary>Terminal emulator derived from COSMIC Terminal</summary>
+  <summary>Terminal with SSH sessions, SFTP, tunnels and broadcast</summary>
   <description>
-    <p>Termora is an independent Linux terminal emulator derived from System76's COSMIC Terminal. It retains the upstream terminal engine, tabs, split panes and configurable keyboard shortcuts.</p>
+    <p>Termora is a Linux terminal for people who work on many servers. It keeps your SSH sessions in folders, browses remote files, runs tunnels and sends a command to several terminals at once, using the OpenSSH of your system.</p>
+    <ul>
+      <li>SSH sessions in folders, with search, favorites, tags and production marks</li>
+      <li>A file manager and an SFTP terminal for each tab</li>
+      <li>Local, remote and dynamic tunnels</li>
+      <li>Broadcast to several terminals, reviewed before it is sent to production</li>
+      <li>Passwords only in the system keyring</li>
+      <li>Imports sessions from OpenSSH, Zashterminal and SecureCRT</li>
+    </ul>
+    <p>It is derived from System76's COSMIC Terminal and keeps its terminal engine, tabs and split panes.</p>
   </description>
   <keywords>
     <keyword>Command</keyword>
     <keyword>Shell</keyword>
     <keyword>Terminal</keyword>
     <keyword>CLI</keyword>
+    <keyword>SSH</keyword>
+    <keyword>SFTP</keyword>
   </keywords>
   <launchable type="desktop-id">io.github.leoberbert.Termora.desktop</launchable>
   <provides>
-    <binaries>
-      <binary>termora</binary>
-    </binaries>
+    <binary>termora</binary>
   </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0.0~rc.1" type="development" date="2026-12-23"/>
+  </releases>
 </component>
