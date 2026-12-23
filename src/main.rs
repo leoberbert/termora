@@ -2064,6 +2064,16 @@ impl App {
             .min(max)
     }
 
+    /// Header items in the text color; libcosmic draws them in the accent one.
+    fn header_item<'a>(&self, item: Element<'a, Message>) -> Element<'a, Message> {
+        let focused = self.core.focused_window() == self.core.main_window_id();
+        widget::container(item)
+            .class(cosmic::theme::Container::custom(design::header_item_style(
+                focused,
+            )))
+            .into()
+    }
+
     /// Horizontal grab bar above the bottom file manager.
     fn files_handle(&self) -> Element<'_, Message> {
         let active = self.files_drag.is_some();
@@ -7390,18 +7400,25 @@ impl Application for App {
                     fl!("show-sidebar")
                 },
             ),
-            menu_bar(&self.core, &self.config, &self.key_binds),
+            self.header_item(menu_bar(
+                &self.core,
+                &self.config,
+                &self.key_binds,
+                self.broadcast.open,
+            )),
         ]
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![named(
-            widget::button::custom(icon_cache_get("list-add-symbolic", 16))
-                .on_press(Message::TabNew)
-                .padding(8)
-                .class(style::Button::Icon),
-            fl!("new-tab"),
-        )]
+        vec![
+            self.header_item(named(
+                widget::button::custom(icon_cache_get("list-add-symbolic", 16))
+                    .on_press(Message::TabNew)
+                    .padding(8)
+                    .class(style::Button::Icon),
+                fl!("new-tab"),
+            )),
+        ]
     }
 
     fn view_window(&self, window_id: window::Id) -> Element<'_, Message> {
@@ -7429,13 +7446,8 @@ impl Application for App {
         let split = self.pane_model.panes.panes.len() > 1;
         let focused_pane = self.pane_model.focused();
         let show_pane_borders = self.config.show_pane_borders && split;
-        let pane_corner_radius: iced::border::Radius = {
-            let pad = f32::from(space_xxxs) / 2.0;
-            cosmic
-                .radius_s()
-                .map(|r| if r > 0.0 { r + pad } else { 0.0 })
-                .into()
-        };
+        // Panes meet each other and the bars around them in straight lines.
+        let pane_corner_radius = iced::border::Radius::from(0.0);
         let left = if self.config.panel_shown() {
             f32::from(self.config.panel_width) + design::RESIZE_HANDLE_WIDTH
         } else {
@@ -7848,7 +7860,10 @@ impl Application for App {
         let area = widget::mouse_area(
             widget::column::with_capacity(2)
                 .push(content.height(Length::Fill))
-                .push(widget::divider::horizontal::light())
+                .push(
+                    widget::container(widget::Space::new().width(Length::Fill).height(1))
+                        .class(cosmic::theme::Container::custom(design::separator_style)),
+                )
                 .push(self.status_bar()),
         );
         if self.panel_drag.is_some() || self.sftp_drag.is_some() || self.files_drag.is_some() {

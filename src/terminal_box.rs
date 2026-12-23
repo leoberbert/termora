@@ -427,11 +427,14 @@ where
                 .radius_s()
                 .map(|x| if x < 4.0 { x - 1.0 } else { x + 3.0 })
         };
-        // When there's a headerbar and no pane border, only round the bottom corners
-        let border_radius: Radius = if self.show_headerbar && self.pane_border_radius.is_none() {
-            [0.0, 0.0, corner_radius[2], corner_radius[3]].into()
-        } else {
+        // The status bar is always below, so only the top corners can meet the
+        // window border, and only without a headerbar.
+        let border_radius: Radius = if self.pane_border_radius.is_some() {
             corner_radius.into()
+        } else if self.show_headerbar {
+            0.0.into()
+        } else {
+            [corner_radius[0], corner_radius[1], 0.0, 0.0].into()
         };
         let scrollbar_w = f32::from(cosmic_theme.spacing.space_xxs);
 

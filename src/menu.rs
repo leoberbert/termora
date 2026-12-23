@@ -214,6 +214,7 @@ pub fn menu_bar<'a>(
     core: &Core,
     config: &Config,
     key_binds: &HashMap<KeyBind, Action>,
+    broadcast_open: bool,
 ) -> Element<'a, Message> {
     let mut profile_items = Vec::with_capacity(config.profiles.len());
     for (name, id) in config.profile_names() {
@@ -225,8 +226,8 @@ pub fn menu_bar<'a>(
     let color_scheme_kind = config.color_scheme_kind(core.system_theme());
 
     responsive_menu_bar()
-        .item_height(ItemHeight::Dynamic(40))
-        .item_width(ItemWidth::Uniform(320))
+        .item_height(ItemHeight::Dynamic(36))
+        .item_width(ItemWidth::Uniform(350))
         .spacing(4.0)
         .into_element(
             core,
@@ -265,30 +266,63 @@ pub fn menu_bar<'a>(
                 (
                     fl!("view"),
                     vec![
-                        MenuItem::Button(fl!("zoom-in"), None, Action::ZoomIn),
-                        MenuItem::Button(fl!("zoom-reset"), None, Action::ZoomReset),
-                        MenuItem::Button(fl!("zoom-out"), None, Action::ZoomOut),
-                        MenuItem::Divider,
-                        MenuItem::Button(fl!("toggle-sidebar"), None, Action::ToggleSidebar),
-                        MenuItem::Button(fl!("toggle-sessions"), None, Action::ToggleSessions),
-                        MenuItem::Button(fl!("toggle-broadcast"), None, Action::ToggleBroadcast),
-                        MenuItem::Divider,
-                        MenuItem::Button(fl!("next-tab"), None, Action::TabNext),
-                        MenuItem::Button(fl!("previous-tab"), None, Action::TabPrev),
-                        MenuItem::Divider,
-                        MenuItem::Button(fl!("move-tab-left"), None, Action::TabMoveLeft),
-                        MenuItem::Button(fl!("move-tab-right"), None, Action::TabMoveRight),
-                        MenuItem::Divider,
-                        MenuItem::Button(
-                            fl!("split-horizontal"),
-                            None,
-                            Action::PaneSplitHorizontal,
+                        MenuItem::Folder(
+                            fl!("shortcut-group-zoom"),
+                            vec![
+                                MenuItem::Button(fl!("zoom-in"), None, Action::ZoomIn),
+                                MenuItem::Button(fl!("zoom-reset"), None, Action::ZoomReset),
+                                MenuItem::Button(fl!("zoom-out"), None, Action::ZoomOut),
+                            ],
                         ),
-                        MenuItem::Button(fl!("split-vertical"), None, Action::PaneSplitVertical),
-                        MenuItem::Button(
-                            fl!("pane-toggle-maximize"),
+                        MenuItem::Divider,
+                        MenuItem::CheckBox(
+                            fl!("menu-sidebar"),
                             None,
-                            Action::PaneToggleMaximized,
+                            config.show_sidebar,
+                            Action::ToggleSidebar,
+                        ),
+                        MenuItem::CheckBox(
+                            fl!("menu-sessions-panel"),
+                            None,
+                            config.panel_shown(),
+                            Action::ToggleSessions,
+                        ),
+                        MenuItem::CheckBox(
+                            fl!("menu-broadcast"),
+                            None,
+                            broadcast_open,
+                            Action::ToggleBroadcast,
+                        ),
+                        MenuItem::Divider,
+                        MenuItem::Folder(
+                            fl!("shortcut-group-tabs"),
+                            vec![
+                                MenuItem::Button(fl!("next-tab"), None, Action::TabNext),
+                                MenuItem::Button(fl!("previous-tab"), None, Action::TabPrev),
+                                MenuItem::Divider,
+                                MenuItem::Button(fl!("move-tab-left"), None, Action::TabMoveLeft),
+                                MenuItem::Button(fl!("move-tab-right"), None, Action::TabMoveRight),
+                            ],
+                        ),
+                        MenuItem::Folder(
+                            fl!("splits"),
+                            vec![
+                                MenuItem::Button(
+                                    fl!("split-horizontal"),
+                                    None,
+                                    Action::PaneSplitHorizontal,
+                                ),
+                                MenuItem::Button(
+                                    fl!("split-vertical"),
+                                    None,
+                                    Action::PaneSplitVertical,
+                                ),
+                                MenuItem::Button(
+                                    fl!("pane-toggle-maximize"),
+                                    None,
+                                    Action::PaneToggleMaximized,
+                                ),
+                            ],
                         ),
                         MenuItem::Divider,
                         MenuItem::Button(

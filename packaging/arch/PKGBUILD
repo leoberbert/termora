@@ -3,7 +3,7 @@ pkgname=termora
 pkgver=1.0.0rc1
 # The release as its tag spells it.
 _release=1.0.0-rc.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Terminal emulator with SSH sessions, SFTP, tunnels and broadcast'
 arch=(x86_64 aarch64)
 url='https://github.com/leoberbert/termora'

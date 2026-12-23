@@ -87,7 +87,10 @@ file = Arquivo
 new-tab = Nova aba
 new-window = Nova janela
 profile = Perfil
-menu-profiles = Perfis...
+menu-profiles = Gerenciar perfis…
+menu-sidebar = Barra lateral
+menu-sessions-panel = Painel de sessões
+menu-broadcast = Broadcast SSH
 duplicate-tab = Duplicar aba
 rename-tab = Renomear aba…
 rename-tab-title = Renomear aba
@@ -115,7 +118,7 @@ next-tab = Próxima aba
 previous-tab = Aba anterior
 split-horizontal = Dividir horizontalmente
 split-vertical = Dividir verticalmente
-pane-toggle-maximize = Maximizar ou restaurar o quadro
+pane-toggle-maximize = Maximizar/restaurar divisão
 menu-color-schemes = Esquemas de cores...
 menu-settings = Configurações...
 menu-about = Sobre o Terminal...
@@ -155,8 +158,8 @@ tab-new-inherit-working-directory = Novas abas herdam o diretório
 tab-new-inherit-working-directory-description = Abre novos terminais locais no diretório do terminal ativo.
 show-pane-borders = Mostrar bordas das divisões
 window-header = Cabeçalho da janela
-move-tab-left = Mover a aba para a esquerda
-move-tab-right = Mover a aba para a direita
+move-tab-left = Mover para a esquerda
+move-tab-right = Mover para a direita
 
 ## Sessions
 save = Salvar
@@ -194,7 +197,7 @@ sessions-folder = Pasta
 sessions-top-level = (Nível superior)
 sessions-delete-session-body = Excluir a sessão “{ $name }”? Isso não pode ser desfeito.
 sessions-delete-folder-body = Excluir a pasta “{ $name }” e { $count ->
-    [one] a sua 1 sessão
+    [one] a sua { $count } sessão
    *[other] as suas { $count } sessões
 }? Isso não pode ser desfeito.
 sessions-protocol = Tipo de conexão
@@ -227,7 +230,7 @@ tunnel-side-local = escuta aqui
 tunnel-side-remote = no servidor
 tunnels-exposed-short = Exposto à rede
 tunnels-tree-marker = { $count ->
-        [one] Túneis ativos: 1 encaminhamento
+        [one] Túneis ativos: { $count } encaminhamento
        *[other] Túneis ativos: { $count } encaminhamentos
     }
 tunnels-socks-exposed = Este proxy pode ficar acessível a outros dispositivos da rede, sem autenticação própria.
@@ -255,7 +258,7 @@ tunnels-summary = { $running } { $running ->
        *[other] parados
     } · { $failed } com falha
 tunnels-count = { $count ->
-        [one] 1 encaminhamento
+        [one] { $count } encaminhamento
        *[other] { $count } encaminhamentos
     }
 tunnels-empty-title = Nenhum túnel configurado
@@ -328,12 +331,12 @@ sftp-clear = Limpar concluídos
 broadcast-title = Broadcast
 broadcast-connected = { $count ->
     [0] 0 conectados
-    [one] 1 conectado
+    [one] { $count } conectado
    *[other] { $count } conectados
 }
 broadcast-selected = { $count ->
     [0] 0 selecionados
-    [one] 1 selecionado
+    [one] { $count } selecionado
    *[other] { $count } selecionados
 }
 broadcast-search = Buscar terminais...
@@ -352,7 +355,7 @@ broadcast-history-short = Histórico
 broadcast-hide = Ocultar painel (mantém rascunho e destinos)
 broadcast-no-targets = Nenhum destino selecionado. Escolha os terminais na barra lateral.
 broadcast-targets = { $count ->
-    [one] 1 terminal selecionado
+    [one] { $count } terminal selecionado
    *[other] { $count } terminais selecionados
 }
 broadcast-production-count = { $count } PROD
@@ -360,7 +363,7 @@ broadcast-placeholder = Digite um comando...
 broadcast-hint = Ctrl+Enter para enviar
 broadcast-send-none = Enviar comando
 broadcast-send = { $count ->
-    [one] Enviar para 1 terminal
+    [one] Enviar para { $count } terminal
    *[other] Enviar para { $count } terminais
 }
 broadcast-removed = Fora dos destinos, conexão encerrada: { $names }
@@ -369,15 +372,15 @@ broadcast-review-changed = Envio cancelado: os destinos mudaram durante a revis�
 broadcast-last = ÚLTIMO ENVIO
 broadcast-total-queued = { $count ->
     [0] 0 enfileirados
-    [one] 1 enfileirado
+    [one] { $count } enfileirado
    *[other] { $count } enfileirados
 }
 broadcast-total-failed = { $count ->
-    [one] 1 falha
+    [one] { $count } falha
    *[other] { $count } falhas
 }
 broadcast-total-skipped = { $count ->
-    [one] 1 ignorado
+    [one] { $count } ignorado
    *[other] { $count } ignorados
 }
 broadcast-queued = Enfileirado
@@ -385,7 +388,7 @@ broadcast-failed = Falha no envio
 broadcast-skipped = Ignorado
 broadcast-confirm-title = Enviar comando para produção?
 broadcast-confirm-body = O comando será enviado para { $count ->
-    [one] 1 terminal, de produção.
+    [one] { $count } terminal, de produção.
    *[other] { $count } terminais, incluindo { $production } de produção.
 }
 broadcast-confirm-targets = DESTINOS
@@ -398,7 +401,7 @@ broadcast-production-tag = Marcado como produção
 broadcast-review = Revisar destinos
 broadcast-review-title = Os destinos mudaram. Enviar mesmo assim?
 broadcast-review-body = O comando será enviado para { $count ->
-    [one] 1 terminal.
+    [one] { $count } terminal.
    *[other] { $count } terminais.
 }
 density = Densidade da interface
@@ -437,7 +440,7 @@ tunnel-error-resolve = Não foi possível localizar o servidor.
 tunnel-error-host-key = Não foi possível verificar a identidade do servidor.
 tunnel-error-unknown = Não foi possível iniciar os túneis SSH.
 status-tunnels = { $count ->
-        [one] 1 túnel ativo
+        [one] { $count } túnel ativo
        *[other] { $count } túneis ativos
     }
 status-tunnels-groups = { $count } túneis · { $groups } sessões
@@ -466,7 +469,7 @@ status-closed = Desconectado
 status-local = Terminal local
 status-connected-in = Conectado em { $ms } ms
 status-broadcast = { $count ->
-    [one] Broadcast · 1 destino
+    [one] Broadcast · { $count } destino
    *[other] Broadcast · { $count } destinos
 }
 status-broadcast-tooltip = Terminais selecionados para broadcast. Clique para abrir o painel.
@@ -519,12 +522,12 @@ sftp-transfers-pending = { $count } em andamento
 sftp-busy = Ainda há transferências para { $name }; aguarde ou cancele antes.
 files-docked = Os arquivos de { $name } estão abertos no gerenciador de arquivos (Ctrl+Shift+E mostra ou oculta).
 status-transfers = { $count ->
-    [one] 1 transferência · { $server }
+    [one] { $count } transferência · { $server }
    *[other] { $count } transferências · { $server }
 }
 sftp-name-exists = “{ $name }” já existe aqui; escolha outro nome
 sftp-disconnect-body = { $count ->
-    [one] Desconectar cancela 1 transferência em andamento.
+    [one] Desconectar cancela { $count } transferência em andamento.
    *[other] Desconectar cancela { $count } transferências em andamento.
 }
 sftp-disconnect-tooltip = Desconectar SFTP
@@ -548,7 +551,8 @@ sftp-column-group = Grupo
 sftp-no-match = Nenhum arquivo corresponde ao filtro
 sftp-filter = Filtrar arquivos…
 sftp-items = { $count ->
-    [one] 1 item
+    [0] 0 itens
+    [one] { $count } item
    *[other] { $count } itens
 }
 files-position = Gerenciador de arquivos à direita
@@ -614,17 +618,17 @@ composer-replace-keep = Manter rascunho
 composer-replace-confirm = Substituir
 commands-count = { $count ->
     [0] nenhum comando
-    [one] 1 comando
+    [one] { $count } comando
    *[other] { $count } comandos
 }
 commands-folder-count = { $count ->
     [0] nenhuma pasta
-    [one] 1 pasta
+    [one] { $count } pasta
    *[other] { $count } pastas
 }
 commands-delete-folder-body = { $count ->
     [0] A pasta “{ $name }” será excluída. Esta ação não pode ser desfeita.
-    [one] A pasta “{ $name }” e 1 comando dentro dela serão excluídos. Esta ação não pode ser desfeita.
+    [one] A pasta “{ $name }” e { $count } comando dentro dela serão excluídos. Esta ação não pode ser desfeita.
    *[other] A pasta “{ $name }” e { $count } comandos dentro dela serão excluídos. Esta ação não pode ser desfeita.
 }
 composer-send = Enviar para este terminal
@@ -671,21 +675,21 @@ settings-history-clear = Limpar histórico de comandos
 settings-history-clear-description = Não afeta sessões, conexões nem comandos salvos.
 history-count = { $count ->
     [0] nenhum registro
-    [one] 1 registro
+    [one] { $count } registro
    *[other] { $count } registros
 }
 history-destinations = { $count ->
-    [one] 1 destino
+    [one] { $count } destino
    *[other] { $count } destinos
 }
 history-removed = { $count ->
     [0] Nenhum registro removido.
-    [one] 1 registro removido.
+    [one] { $count } registro removido.
    *[other] { $count } registros removidos.
 }
 history-clear-body = { $count ->
     [0] Não há registros para remover.
-    [one] 1 registro será removido. Sessões, conexões e comandos salvos não são afetados. Cópias de segurança não são alteradas.
+    [one] { $count } registro será removido. Sessões, conexões e comandos salvos não são afetados. Cópias de segurança não são alteradas.
    *[other] { $count } registros serão removidos. Sessões, conexões e comandos salvos não são afetados. Cópias de segurança não são alteradas.
 }
 history-clear-filters = Limpar filtros
@@ -887,7 +891,7 @@ data-open-folder = Abrir pasta
 data-export-failed = Não foi possível salvar o backup.
 data-export-empty = Não há sessões para exportar.
 data-export-contents = { $count ->
-    [one] 1 sessão, com as configurações de conexão, tags e túneis.
+    [one] { $count } sessão, com as configurações de conexão, tags e túneis.
    *[other] { $count } sessões, com as configurações de conexão, tags e túneis.
 }
 data-export-folders = { $count ->

@@ -407,6 +407,31 @@ pub fn status_bar_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::S
     }
 }
 
+/// The full-width line above the status bar. Opaque: the window is not painted
+/// behind it.
+pub fn separator_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    cosmic::iced::widget::container::Style {
+        background: Some(Color::from(t.cosmic().background(t.transparent).divider).into()),
+        ..Default::default()
+    }
+}
+
+/// Menus and buttons of the header: neutral, faded while the window is not
+/// focused.
+pub fn header_item_style(
+    focused: bool,
+) -> impl Fn(&cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    move |t| {
+        let on = Color::from(t.cosmic().background(t.transparent).on);
+        let color = if focused { on } else { on.scale_alpha(0.62) };
+        cosmic::iced::widget::container::Style {
+            text_color: Some(color),
+            icon_color: Some(color),
+            ..Default::default()
+        }
+    }
+}
+
 /// Activity bar and side panel surfaces.
 pub fn activity_bar_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
     let c = t.cosmic();
