@@ -1,0 +1,120 @@
+name: Publish
+
+# CD: roda quando o rascunho criado pelo workflow Release é publicado.
+# - AUR: atualiza versão e checksum do PKGBUILD e envia para o AUR.
+# - Flathub: gera o manifesto apontando para o tarball da release e o anexa
+#   à release; se o repositório do app no Flathub existir, abre um PR nele.
+# Cada destino só é publicado se o segredo correspondente existir.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag já publicada (ex.: v1.0.0)'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  AUR_PACKAGE: termora
+  FLATHUB_REPO: flathub/io.github.leoberbert.Termora
+
+jobs:
+  aur:
+    name: AUR
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ env.TAG }}'}
+      - name: Update PKGBUILD
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git openssh pacman-contrib namcap >/dev/null
+          release="${TAG#v}"
+          # 1.0.0-rc.1 -> 1.0.0rc1 (pacman não aceita '-' em pkgver).
+          pkgver=$(printf '%s' "$release" | sed -e 's/-//g' -e 's/rc\./rc/')
+          useradd -m builder 2>/dev/null || true
+          work=/home/builder/pkg; mkdir -p "$work"
+          cp packaging/arch/PKGBUILD "$work/"
+          sed -i -e "s/^pkgver=.*/pkgver=$pkgver/" -e "s/^_release=.*/_release=$release/" -e "s/^pkgrel=.*/pkgrel=1/" "$work/PKGBUILD"
+          chown -R builder "$work"
+          su builder -c "cd $work && updpkgsums && makepkg --printsrcinfo > .SRCINFO"
+          namcap "$work/PKGBUILD"
+          cat "$work/PKGBUILD" "$work/.SRCINFO"
+      - name: Push to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::warning::AUR_SSH_PRIVATE_KEY não configurado; PKGBUILD gerado mas não publicado."
+            exit 0
+          fi
+          install -dm700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur && chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone "ssh://aur@aur.archlinux.org/$AUR_PACKAGE.git" aur
+          cp /home/builder/pkg/PKGBUILD /home/builder/pkg/.SRCINFO aur/
+          cd aur
+          git config user.name "Leonardo Berbert"
+          git config user.email "leo4berbert@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then echo "AUR já está em $TAG"; exit 0; fi
+          git commit -m "Update to ${TAG#v}"
+          git push origin HEAD:master
+
+  flathub:
+    name: Flathub manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ env.TAG }}'}
+      - name: Generate manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="${TAG#v}"
+          tarball="termora-$release-vendored.tar.gz"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$tarball" -D dl
+          sha=$(sha256sum "dl/$tarball" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$tarball"
+          python3 - "$url" "$sha" <<'EOF'
+          import re, sys
+          url, sha = sys.argv[1], sys.argv[2]
+          path = "packaging/flatpak/io.github.leoberbert.Termora.yml"
+          text = open(path).read()
+          new, n = re.subn(r"(      - type: archive\n)        path: \S+\n",
+                           rf"\1        url: {url}\n        sha256: {sha}\n", text)
+          assert n == 1, "archive source not found in the manifest"
+          open("io.github.leoberbert.Termora.yml", "w").write(new)
+          EOF
+          cat io.github.leoberbert.Termora.yml
+          cp io.github.leoberbert.Termora.yml io.github.leoberbert.Termora.flathub.yml
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber io.github.leoberbert.Termora.flathub.yml
+      - name: Open PR on Flathub
+        env:
+          GH_TOKEN: ${{ secrets.FLATHUB_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::FLATHUB_TOKEN não configurado; manifesto anexado à release, sem PR no Flathub."
+            exit 0
+          fi
+          if ! gh repo view "$FLATHUB_REPO" >/dev/null 2>&1; then
+            echo "::warning::$FLATHUB_REPO não existe ainda. A primeira submissão ao Flathub é um PR manual em flathub/flathub."
+            exit 0
+          fi
+          branch="update-${TAG#v}"
+          gh repo clone "$FLATHUB_REPO" flathub -- --depth 1
+          cd flathub
+          git config user.name "Leonardo Berbert"
+          git config user.email "leo4berbert@gmail.com"
+          git checkout -b "$branch"
+          cp ../io.github.leoberbert.Termora.yml .
+          git add io.github.leoberbert.Termora.yml
+          if git diff --cached --quiet; then echo "Flathub já está em $TAG"; exit 0; fi
+          git commit -m "Update to ${TAG#v}"
+          git push origin "$branch"
+          gh pr create -R "$FLATHUB_REPO" --head "$branch" --title "Update to ${TAG#v}" --body "Termora ${TAG#v}: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"

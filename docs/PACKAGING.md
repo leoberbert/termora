@@ -23,7 +23,16 @@ Flatpak: `flatpak-builder --user --force-clean build packaging/flatpak/io.github
 
 ## Release
 
-`.github/workflows/release.yml` roda em tags `vX.Y.Z` (a tag precisa coincidir com a versão do `Cargo.toml`): gera o tarball, os quatro pacotes e um rascunho de release com `SHA256SUMS`. Rodar manualmente (`workflow_dispatch`) gera os artefatos sem publicar. O `.deb` da release é construído em Ubuntu 24.04 (glibc 2.39), a base mais antiga suportada.
+`.github/workflows/release.yml` roda em tags `vX.Y.Z` (a tag precisa coincidir com a versão do `Cargo.toml`): gera o tarball, os quatro pacotes, o binário portátil para Linux (`termora-VERSÃO-linux-x86_64.tar.gz` e `-aarch64`) e um rascunho de release com `SHA256SUMS`. Rodar manualmente (`workflow_dispatch`) gera os artefatos sem publicar. O `.deb` e o binário portátil são construídos em Ubuntu 24.04 (glibc 2.39), a base mais antiga suportada.
+
+O binário portátil segue a estrutura de `/usr` (`bin/`, `share/applications`, `share/metainfo`, `share/icons`). Para instalar só para o usuário: `tar -xzf termora-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local`.
+
+### CI e CD dos pacotes
+
+- **CI** (`.github/workflows/packaging.yml`): em PRs e na `main` que mexem em `packaging/`, `Cargo.*`, `justfile`, `build.rs`, `res/` ou `i18n/`, constrói o pacote Arch (com `namcap` e `.SRCINFO`) e o Flatpak (com `flatpak-builder-lint`).
+- **CD** (`.github/workflows/publish.yml`): roda quando o rascunho da release é publicado (ou manualmente, informando a tag).
+  - **AUR:** ajusta `pkgver`, `_release` e `pkgrel=1`, calcula o `sha256sums` do arquivo da tag, gera o `.SRCINFO` e envia para `ssh://aur@aur.archlinux.org/termora.git`. Exige o segredo `AUR_SSH_PRIVATE_KEY` (chave SSH cadastrada na conta do AUR); sem ele, o PKGBUILD é gerado e nada é publicado.
+  - **Flathub:** gera o manifesto apontando para o tarball da release, com `sha256`, e o anexa à release como `io.github.leoberbert.Termora.flathub.yml`. Se existir o repositório `flathub/io.github.leoberbert.Termora` e o segredo `FLATHUB_TOKEN`, abre um PR de atualização nele. A primeira submissão ao Flathub é manual, por PR em `flathub/flathub`.
 
 O pacote Arch da 1.0.0-rc.1 foi homologado em contêiner `archlinux:latest` limpo com o mesmo artefato: instalação, atualização sobre uma versão anterior simulada com dados preservados, convivência com o COSMIC Terminal, abertura só com as dependências declaradas, encerramento e remoção sem sobras. O binário do pacote foi exercitado em Wayland (niri aninhado) com SSH por chave, senha no chaveiro, SFTP e saída sem processos órfãos.
 

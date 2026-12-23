@@ -12,6 +12,8 @@ depends=(glibc hicolor-icon-theme libgcc libglvnd libx11 libxcb libxi libxkbcomm
 makedepends=(cargo git just)
 optdepends=('gnome-keyring: store SSH passwords and passphrases (any Secret Service provider works)'
             'noto-fonts: default interface and terminal fonts')
+# termora-bin (AUR) é outro aplicativo (TermoraDev) e já declara conflito com termora.
+conflicts=(termora-bin)
 options=(!lto)
 source=("$pkgname-$_release.tar.gz::$url/archive/refs/tags/v$_release.tar.gz")
 sha256sums=('SKIP')

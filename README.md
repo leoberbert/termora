@@ -84,6 +84,7 @@ O Termora não lê nem altera os dados do COSMIC Terminal; os dois podem rodar a
 | **Flatpak** | ⚠️ Gerado pelo workflow; shells, `ssh` e `sftp` rodam no host. Limites em [empacotamento](docs/PACKAGING.md#flatpak) |
 | **Debian 13+ / Ubuntu 24.04+** | ⚠️ `.deb` gerado pelo workflow |
 | **Fedora** | ⚠️ `.rpm` gerado pelo workflow |
+| **Binário portátil** (x86_64, aarch64) | ⚠️ `.tar.gz` gerado pelo workflow, glibc 2.39+ |
 | AUR / Flathub | 🚧 planejado, ainda não publicado |
 | macOS / Windows | ❌ fora do escopo |
 
