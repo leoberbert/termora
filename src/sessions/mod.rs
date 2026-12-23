@@ -162,12 +162,50 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-struct RowContext<'a> {
+/// An entry kept in folders and shown in a tree.
+pub trait Leaf {
+    fn id(&self) -> &str;
+    fn folder_id(&self) -> Option<&str>;
+    fn name(&self) -> &str;
+    fn favorite(&self) -> bool;
+    /// Whether it matches a lowercase, non-empty search.
+    fn matches(&self, query: &str) -> bool;
+}
+
+impl Leaf for Session {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn folder_id(&self) -> Option<&str> {
+        self.folder_id.as_deref()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn favorite(&self) -> bool {
+        self.favorite
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let contains = |text: &str| text.to_lowercase().contains(query);
+        contains(&self.name)
+            || contains(&self.description)
+            || contains(&self.command)
+            || matches!(&self.protocol, Protocol::Ssh(t)
+                if contains(&t.host) || contains(&t.user))
+            || self.tags.iter().any(|t| contains(t))
+    }
+}
+
+struct RowContext<'a, T> {
     filtering: bool,
     expanded: &'a HashSet<String>,
     counts: &'a HashMap<&'a str, usize>,
     child_folders: &'a HashMap<Option<&'a str>, Vec<&'a Folder>>,
-    child_sessions: &'a HashMap<Option<&'a str>, Vec<&'a Session>>,
+    child_items: &'a HashMap<Option<&'a str>, Vec<&'a T>>,
     limit: usize,
 }
 
@@ -178,9 +216,9 @@ pub enum Row {
         depth: usize,
         name: String,
         expanded: bool,
-        sessions: usize,
+        items: usize,
     },
-    Session {
+    Item {
         id: String,
         depth: usize,
         name: String,
@@ -197,36 +235,12 @@ impl Catalog {
         self.folders.iter().find(|f| f.id == id)
     }
 
-    /// `Parent/Child` path of a folder, empty for the root.
     pub fn folder_path(&self, id: Option<&str>) -> String {
-        let mut names = Vec::new();
-        let mut current = id;
-        // The depth bound keeps a corrupted parent cycle from hanging the UI.
-        for _ in 0..=self.folders.len() {
-            let Some(folder) = current.and_then(|id| self.folder(id)) else {
-                break;
-            };
-            names.push(folder.name.as_str());
-            current = folder.parent_id.as_deref();
-        }
-        names.reverse();
-        names.join("/")
+        folder_path(&self.folders, id)
     }
 
-    /// `folder` plus every folder below it.
     pub fn folder_subtree(&self, folder: &str) -> HashSet<String> {
-        let mut found = HashSet::from([folder.to_string()]);
-        loop {
-            let before = found.len();
-            for f in &self.folders {
-                if f.parent_id.as_ref().is_some_and(|p| found.contains(p)) {
-                    found.insert(f.id.clone());
-                }
-            }
-            if found.len() == before {
-                return found;
-            }
-        }
+        folder_subtree(&self.folders, folder)
     }
 
     pub fn sessions_in_subtree(&self, folder: &str) -> Vec<&Session> {
@@ -267,118 +281,154 @@ impl Catalog {
         list
     }
 
-    /// Flattens the tree into visible rows.
-    ///
-    /// With a non-empty `filter`, every folder holding a match is shown expanded
-    /// and `expanded` is ignored, so clearing the filter restores the original state.
-    /// Runs in O(folders + sessions) plus sorting; callers should cache the result.
+    /// Visible rows of the session tree; see [`tree_rows`].
     pub fn rows(&self, filter: &str, expanded: &HashSet<String>) -> Vec<Row> {
-        let query = filter.trim().to_lowercase();
-        let filtering = !query.is_empty();
-        let by_id: HashMap<&str, &Folder> =
-            self.folders.iter().map(|f| (f.id.as_str(), f)).collect();
-        // Ancestor chain of a folder, bounded so a corrupted cycle cannot hang.
-        let ancestors = |start: Option<&str>| {
-            let mut chain = Vec::new();
-            let mut current = start;
-            while let Some(folder) = current.and_then(|id| by_id.get(id)) {
-                if chain.len() > self.folders.len() {
-                    break;
-                }
-                chain.push(folder.id.as_str());
-                current = folder.parent_id.as_deref();
-            }
-            chain
-        };
-
-        // Lowercased folder paths, only needed while filtering.
-        let folder_paths: HashMap<&str, String> = if filtering {
-            self.folders
-                .iter()
-                .map(|f| {
-                    let mut names: Vec<&str> = ancestors(Some(&f.id))
-                        .iter()
-                        .filter_map(|id| by_id.get(id).map(|f| f.name.as_str()))
-                        .collect();
-                    names.reverse();
-                    (f.id.as_str(), names.join("/").to_lowercase())
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
-
-        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(self.folders.len());
-        let mut visible_folders: HashSet<&str> = HashSet::new();
-        let mut child_sessions: HashMap<Option<&str>, Vec<&Session>> = HashMap::new();
-        for session in &self.sessions {
-            let chain = ancestors(session.folder_id.as_deref());
-            for id in &chain {
-                *counts.entry(id).or_default() += 1;
-            }
-            if filtering {
-                let contains = |text: &str| text.to_lowercase().contains(&query);
-                let hit = contains(&session.name)
-                    || contains(&session.description)
-                    || contains(&session.command)
-                    || matches!(&session.protocol, Protocol::Ssh(t)
-                        if contains(&t.host) || contains(&t.user))
-                    || session.tags.iter().any(|t| contains(t))
-                    || session
-                        .folder_id
-                        .as_deref()
-                        .and_then(|id| folder_paths.get(id))
-                        .is_some_and(|path| path.contains(&query));
-                if !hit {
-                    continue;
-                }
-                visible_folders.extend(chain);
-            }
-            child_sessions
-                .entry(session.folder_id.as_deref())
-                .or_default()
-                .push(session);
-        }
-        if filtering {
-            for (id, path) in &folder_paths {
-                if path.contains(&query) {
-                    visible_folders.insert(id);
-                }
-            }
-        }
-
-        let mut child_folders: HashMap<Option<&str>, Vec<&Folder>> = HashMap::new();
-        for folder in &self.folders {
-            if filtering && !visible_folders.contains(folder.id.as_str()) {
-                continue;
-            }
-            child_folders
-                .entry(folder.parent_id.as_deref())
-                .or_default()
-                .push(folder);
-        }
-        for list in child_folders.values_mut() {
-            list.sort_by(|a, b| name_order(&a.name, &b.name));
-        }
-        for list in child_sessions.values_mut() {
-            list.sort_by(|a, b| name_order(&a.name, &b.name));
-        }
-
-        let ctx = RowContext {
-            filtering,
-            expanded,
-            counts: &counts,
-            child_folders: &child_folders,
-            child_sessions: &child_sessions,
-            limit: self.folders.len(),
-        };
-        let mut rows = Vec::new();
-        push_rows(None, 0, &ctx, &mut rows);
-        rows
+        tree_rows(&self.folders, &self.sessions, filter, expanded)
     }
 }
 
-fn push_rows(parent: Option<&str>, depth: usize, ctx: &RowContext<'_>, rows: &mut Vec<Row>) {
+/// `Parent/Child` path of a folder, empty for the root.
+pub fn folder_path(folders: &[Folder], id: Option<&str>) -> String {
+    let mut names = Vec::new();
+    let mut current = id;
+    // The depth bound keeps a corrupted parent cycle from hanging the UI.
+    for _ in 0..=folders.len() {
+        let Some(folder) = current.and_then(|id| folders.iter().find(|f| f.id == id)) else {
+            break;
+        };
+        names.push(folder.name.as_str());
+        current = folder.parent_id.as_deref();
+    }
+    names.reverse();
+    names.join("/")
+}
+
+/// `folder` plus every folder below it.
+pub fn folder_subtree(folders: &[Folder], folder: &str) -> HashSet<String> {
+    let mut found = HashSet::from([folder.to_string()]);
+    loop {
+        let before = found.len();
+        for f in folders {
+            if f.parent_id.as_ref().is_some_and(|p| found.contains(p)) {
+                found.insert(f.id.clone());
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// Flattens the tree into visible rows.
+///
+/// With a non-empty `filter`, every folder holding a match is shown expanded
+/// and `expanded` is ignored, so clearing the filter restores the original state.
+/// Runs in O(folders + items) plus sorting; callers should cache the result.
+pub fn tree_rows<T: Leaf>(
+    folders: &[Folder],
+    items: &[T],
+    filter: &str,
+    expanded: &HashSet<String>,
+) -> Vec<Row> {
+    let query = filter.trim().to_lowercase();
+    let filtering = !query.is_empty();
+    let by_id: HashMap<&str, &Folder> = folders.iter().map(|f| (f.id.as_str(), f)).collect();
+    // Ancestor chain of a folder, bounded so a corrupted cycle cannot hang.
+    let ancestors = |start: Option<&str>| {
+        let mut chain = Vec::new();
+        let mut current = start;
+        while let Some(folder) = current.and_then(|id| by_id.get(id)) {
+            if chain.len() > folders.len() {
+                break;
+            }
+            chain.push(folder.id.as_str());
+            current = folder.parent_id.as_deref();
+        }
+        chain
+    };
+
+    // Lowercased folder paths, only needed while filtering.
+    let folder_paths: HashMap<&str, String> = if filtering {
+        folders
+            .iter()
+            .map(|f| {
+                let mut names: Vec<&str> = ancestors(Some(&f.id))
+                    .iter()
+                    .filter_map(|id| by_id.get(id).map(|f| f.name.as_str()))
+                    .collect();
+                names.reverse();
+                (f.id.as_str(), names.join("/").to_lowercase())
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(folders.len());
+    let mut visible_folders: HashSet<&str> = HashSet::new();
+    let mut child_items: HashMap<Option<&str>, Vec<&T>> = HashMap::new();
+    for item in items {
+        let chain = ancestors(item.folder_id());
+        for id in &chain {
+            *counts.entry(id).or_default() += 1;
+        }
+        if filtering {
+            let hit = item.matches(&query)
+                || item
+                    .folder_id()
+                    .and_then(|id| folder_paths.get(id))
+                    .is_some_and(|path| path.contains(&query));
+            if !hit {
+                continue;
+            }
+            visible_folders.extend(chain);
+        }
+        child_items.entry(item.folder_id()).or_default().push(item);
+    }
+    if filtering {
+        for (id, path) in &folder_paths {
+            if path.contains(&query) {
+                visible_folders.insert(id);
+            }
+        }
+    }
+
+    let mut child_folders: HashMap<Option<&str>, Vec<&Folder>> = HashMap::new();
+    for folder in folders {
+        if filtering && !visible_folders.contains(folder.id.as_str()) {
+            continue;
+        }
+        child_folders
+            .entry(folder.parent_id.as_deref())
+            .or_default()
+            .push(folder);
+    }
+    for list in child_folders.values_mut() {
+        list.sort_by(|a, b| name_order(&a.name, &b.name));
+    }
+    for list in child_items.values_mut() {
+        list.sort_by(|a, b| name_order(a.name(), b.name()));
+    }
+
+    let ctx = RowContext {
+        filtering,
+        expanded,
+        counts: &counts,
+        child_folders: &child_folders,
+        child_items: &child_items,
+        limit: folders.len(),
+    };
+    let mut rows = Vec::new();
+    push_rows(None, 0, &ctx, &mut rows);
+    rows
+}
+
+fn push_rows<T: Leaf>(
+    parent: Option<&str>,
+    depth: usize,
+    ctx: &RowContext<'_, T>,
+    rows: &mut Vec<Row>,
+) {
     if depth > ctx.limit {
         return;
     }
@@ -389,18 +439,18 @@ fn push_rows(parent: Option<&str>, depth: usize, ctx: &RowContext<'_>, rows: &mu
             depth,
             name: folder.name.clone(),
             expanded: is_expanded,
-            sessions: ctx.counts.get(folder.id.as_str()).copied().unwrap_or(0),
+            items: ctx.counts.get(folder.id.as_str()).copied().unwrap_or(0),
         });
         if is_expanded {
             push_rows(Some(&folder.id), depth + 1, ctx, rows);
         }
     }
-    for session in ctx.child_sessions.get(&parent).into_iter().flatten() {
-        rows.push(Row::Session {
-            id: session.id.clone(),
+    for item in ctx.child_items.get(&parent).into_iter().flatten() {
+        rows.push(Row::Item {
+            id: item.id().to_string(),
             depth,
-            name: session.name.clone(),
-            favorite: session.favorite,
+            name: item.name().to_string(),
+            favorite: item.favorite(),
         });
     }
 }
@@ -459,14 +509,14 @@ mod tests {
         let ids: Vec<_> = collapsed
             .iter()
             .map(|r| match r {
-                Row::Folder { id, .. } | Row::Session { id, .. } => id.as_str(),
+                Row::Folder { id, .. } | Row::Item { id, .. } => id.as_str(),
             })
             .collect();
         assert_eq!(ids, ["c", "a", "s2"]);
 
         let open = catalog.rows("", &HashSet::from(["a".to_string(), "b".to_string()]));
         assert_eq!(open.len(), 6);
-        assert!(matches!(&open[3], Row::Session { id, depth: 2, .. } if id == "s3"));
+        assert!(matches!(&open[3], Row::Item { id, depth: 2, .. } if id == "s3"));
     }
 
     #[test]
@@ -476,7 +526,7 @@ mod tests {
         let ids: Vec<_> = rows
             .iter()
             .map(|r| match r {
-                Row::Folder { id, .. } | Row::Session { id, .. } => id.as_str(),
+                Row::Folder { id, .. } | Row::Item { id, .. } => id.as_str(),
             })
             .collect();
         assert_eq!(ids, ["a", "b", "s3"]);

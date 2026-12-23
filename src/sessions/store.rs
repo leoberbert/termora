@@ -185,6 +185,26 @@ const MIGRATIONS: &[&str] = &[
          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
          PRIMARY KEY (workspace_id, position)
      );",
+    // 4: saved commands, with their own folders
+    "CREATE TABLE command_folders (
+         id TEXT PRIMARY KEY,
+         parent_id TEXT REFERENCES command_folders(id) ON DELETE CASCADE,
+         name TEXT NOT NULL CHECK (length(name) > 0)
+     );
+     CREATE UNIQUE INDEX command_folders_sibling_name
+         ON command_folders(COALESCE(parent_id, ''), name);
+     CREATE TABLE commands (
+         id TEXT PRIMARY KEY,
+         folder_id TEXT REFERENCES command_folders(id) ON DELETE CASCADE,
+         name TEXT NOT NULL CHECK (length(name) > 0),
+         description TEXT NOT NULL DEFAULT '',
+         command TEXT NOT NULL CHECK (length(command) > 0),
+         favorite INTEGER NOT NULL DEFAULT 0,
+         created_at INTEGER NOT NULL,
+         updated_at INTEGER NOT NULL
+     );
+     CREATE UNIQUE INDEX commands_sibling_name ON commands(COALESCE(folder_id, ''), name);
+     CREATE INDEX commands_folder ON commands(folder_id);",
 ];
 
 /// History rows kept; older ones are dropped when a new one is recorded.
@@ -239,11 +259,11 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn new_id(connection: &Connection) -> Result<String, StoreError> {
+pub fn new_id(connection: &Connection) -> Result<String, StoreError> {
     Ok(connection.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
 }
 
-const NOW: &str = "CAST(strftime('%s', 'now') AS INTEGER)";
+pub const NOW: &str = "CAST(strftime('%s', 'now') AS INTEGER)";
 
 fn clean_name(name: &str) -> Result<String, StoreError> {
     let name = name.trim();
@@ -652,10 +672,19 @@ fn local_date(connection: &Connection) -> Result<String, StoreError> {
     Ok(connection.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?)
 }
 
-fn ensure_folder_exists(connection: &Connection, id: Option<&str>) -> Result<(), StoreError> {
+/// Folder table of the session tree; saved commands have their own.
+const FOLDERS: &str = "folders";
+
+pub fn ensure_folder_exists(
+    connection: &Connection,
+    table: &'static str,
+    id: Option<&str>,
+) -> Result<(), StoreError> {
     if let Some(id) = id {
         let exists: Option<i64> = connection
-            .query_row("SELECT 1 FROM folders WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(&format!("SELECT 1 FROM {table} WHERE id = ?1"), [id], |r| {
+                r.get(0)
+            })
             .optional()?;
         if exists.is_none() {
             return Err(StoreError::Invalid(
@@ -671,12 +700,21 @@ pub fn create_folder(
     parent: Option<&str>,
     name: &str,
 ) -> Result<String, StoreError> {
+    create_folder_in(connection, FOLDERS, parent, name)
+}
+
+pub fn create_folder_in(
+    connection: &mut Connection,
+    table: &'static str,
+    parent: Option<&str>,
+    name: &str,
+) -> Result<String, StoreError> {
     let name = clean_name(name)?;
     let tx = connection.transaction()?;
-    ensure_folder_exists(&tx, parent)?;
+    ensure_folder_exists(&tx, table, parent)?;
     let id = new_id(&tx)?;
     tx.execute(
-        "INSERT INTO folders (id, parent_id, name) VALUES (?1, ?2, ?3)",
+        &format!("INSERT INTO {table} (id, parent_id, name) VALUES (?1, ?2, ?3)"),
         params![id, parent, name],
     )?;
     tx.commit()?;
@@ -690,15 +728,27 @@ pub fn update_folder(
     parent: Option<&str>,
     name: &str,
 ) -> Result<(), StoreError> {
+    update_folder_in(connection, FOLDERS, id, parent, name)
+}
+
+pub fn update_folder_in(
+    connection: &mut Connection,
+    table: &'static str,
+    id: &str,
+    parent: Option<&str>,
+    name: &str,
+) -> Result<(), StoreError> {
     let name = clean_name(name)?;
     let tx = connection.transaction()?;
-    ensure_folder_exists(&tx, Some(id))?;
-    ensure_folder_exists(&tx, parent)?;
+    ensure_folder_exists(&tx, table, Some(id))?;
+    ensure_folder_exists(&tx, table, parent)?;
     if let Some(parent) = parent {
         let in_subtree: bool = tx.query_row(
-            "WITH RECURSIVE sub(id) AS (
-                 SELECT ?1 UNION SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id
-             ) SELECT EXISTS(SELECT 1 FROM sub WHERE id = ?2)",
+            &format!(
+                "WITH RECURSIVE sub(id) AS (
+                     SELECT ?1 UNION SELECT f.id FROM {table} f JOIN sub ON f.parent_id = sub.id
+                 ) SELECT EXISTS(SELECT 1 FROM sub WHERE id = ?2)"
+            ),
             params![id, parent],
             |r| r.get(0),
         )?;
@@ -709,7 +759,7 @@ pub fn update_folder(
         }
     }
     tx.execute(
-        "UPDATE folders SET parent_id = ?2, name = ?3 WHERE id = ?1",
+        &format!("UPDATE {table} SET parent_id = ?2, name = ?3 WHERE id = ?1"),
         params![id, parent, name],
     )?;
     tx.commit()?;
@@ -750,7 +800,7 @@ pub fn create_session(
 ) -> Result<String, StoreError> {
     let draft = validate_draft(draft)?;
     let tx = connection.transaction()?;
-    ensure_folder_exists(&tx, draft.folder_id.as_deref())?;
+    ensure_folder_exists(&tx, FOLDERS, draft.folder_id.as_deref())?;
     let id = insert_session(&tx, &draft)?;
     tx.commit()?;
     Ok(id)
@@ -801,7 +851,7 @@ pub fn update_session(
 ) -> Result<(), StoreError> {
     let draft = validate_draft(draft)?;
     let tx = connection.transaction()?;
-    ensure_folder_exists(&tx, draft.folder_id.as_deref())?;
+    ensure_folder_exists(&tx, FOLDERS, draft.folder_id.as_deref())?;
     let p = protocol_columns(&draft.protocol);
     let changed = tx.execute(
         "UPDATE sessions SET folder_id = ?2, name = ?3, description = ?4, favorite = ?5,

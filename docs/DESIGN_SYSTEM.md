@@ -40,8 +40,9 @@ Limites: com densidade diferente de Padrão, "seguir o sistema" vira uma cópia 
 
 ## Painel inferior compartilhado
 
-Arquivos, Transferências, Broadcast e Histórico de envios são abas de um único painel sob o terminal: mesmo divisor, maximizar e ocultar. A altura é lembrada por ferramenta (35 % para Arquivos, 28 % para Broadcast; no máximo 65 %). A barra lateral escolhe, o painel inferior opera e a área central executa; uma ferramenta nova entra como aba, não como outro painel.
+Arquivos, Transferências, Comandos, Broadcast e Histórico de envios são abas de um único painel sob o terminal: mesmo divisor, maximizar e ocultar. A altura é lembrada por ferramenta (35 % para Arquivos, 28 % para Broadcast; no máximo 65 %). A barra lateral escolhe, o painel inferior opera e a área central executa; uma ferramenta nova entra como aba, não como outro painel.
 
 - Âmbar marca atenção e produção (`warning_button`, `badge_style`); vermelho fica para ações destrutivas e falhas.
 - Estados só afirmam o que o aplicativo observa ("Enfileirado", não "Executado").
 - Um campo de painel com foco retém Ctrl+C, colar e selecionar tudo; com um diálogo aberto, nem o terminal nem os atalhos do aplicativo respondem.
+- As árvores laterais (sessões e comandos) compartilham linhas, seções, menu e navegação por teclado em `src/tree_view.rs`.

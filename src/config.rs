@@ -280,6 +280,11 @@ pub struct Config {
     /// Session tree sections the user collapsed (favorites, recent, all).
     #[serde(default)]
     pub collapsed_sections: Vec<String>,
+    /// The same for the saved commands tree.
+    #[serde(default)]
+    pub expanded_command_folders: Vec<String>,
+    #[serde(default)]
+    pub collapsed_command_sections: Vec<String>,
     /// Width of the SFTP panel docked on the right.
     #[serde(default = "default_sftp_width")]
     pub sftp_width: u16,
@@ -351,6 +356,8 @@ impl Default for Config {
             panel_view: String::new(),
             expanded_folders: Vec::new(),
             collapsed_sections: Vec::new(),
+            expanded_command_folders: Vec::new(),
+            collapsed_command_sections: Vec::new(),
             sftp_width: SFTP_WIDTH_DEFAULT,
             files_right: false,
             files_height: FILES_HEIGHT_DEFAULT,

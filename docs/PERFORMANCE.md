@@ -214,6 +214,19 @@ Intercalado, Wayland, painel oculto, catálogo vazio. Máquina em uso por outros
 
 Leitura: sem regressão mensurável no lote PTY nem na CPU em repouso. RSS +4 MiB sobre a referência (era +3 MiB na Fase 6). Em `tiny-skia` a janela abre ~30 ms depois, diferença já vista na Fase 5. Todas as 20 rodadas encerraram com código 0 e sem filho restante. A verificação dos destinos de broadcast só percorre as abas quando há seleção; seu custo sob saída intensa não foi medido. Rebuild release incremental 40 s; 85 testes unitários em 0,3 s; 9 testes de ponta a ponta em 1,8 s. Binário: 68,2 MB.
 
+## Redesenho — comandos salvos
+
+Mesmo protocolo e mesma ressalva da seção anterior (máquina em uso; vale a comparação entre os binários), com a ordem alternada a cada rodada. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term `wgpu` (n=6) | 826 [786–856] | 221,7 | 0,5 [0–1] | 256 [213–289] |
+| termora `wgpu` (n=6) | 835 [794–883] | 226,3 | 0,5 [0–3] | 234 [208–257] |
+| cosmic-term `tiny-skia` (n=4) | 391 [356–434] | 44,5 | 3,0 [0–5] | 248 [207–279] |
+| termora `tiny-skia` (n=4) | 384 [383–392] | 49,2 | 2,5 [1–4] | 259 [229–268] |
+
+Leitura: diferenças de tempo dentro da dispersão. RSS do termora +0,7–0,8 MiB em relação à etapa anterior; a biblioteca só é lida do banco quando a visão Comandos aparece. Todas as 20 rodadas encerraram com código 0 e sem filho restante. Rebuild release incremental 42 s; 96 testes unitários em 0,3 s; 9 testes de ponta a ponta em 1,8 s. Binário: 69,3 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

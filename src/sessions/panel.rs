@@ -15,6 +15,11 @@ use crate::{
         tunnels::{self, Kind, Tunnel},
     },
     fl,
+    tree_view::{
+        self, Cursor, DOUBLE_CLICK, MenuEntry, Nav, RowStyle, SECTION_ALL, SECTION_FAVORITES,
+        SECTION_RECENT, Step, chevron, empty_state, icon_action, muted_color, muted_icon,
+        name_label, with_menu,
+    },
 };
 use cosmic::{
     Element, Task,
@@ -301,27 +306,6 @@ pub enum SessionsMessage {
     Tick,
 }
 
-/// Keys the session tree handles while it has keyboard focus.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Nav {
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    Enter,
-    Rename,
-}
-
-/// A visible tree item: the same session can appear in several sections.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Cursor {
-    section: &'static str,
-    folder: bool,
-    id: String,
-}
-
 /// Why the panel asked for a file dialog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Purpose {
@@ -419,17 +403,20 @@ pub enum View {
     Tunnels,
     /// Drawn by the application, which owns the terminals.
     Broadcast,
+    /// Drawn by the application, from [`crate::commands`].
+    Commands,
     Workspaces,
     History,
     Data,
 }
 
 impl View {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Sessions,
         Self::Files,
         Self::Tunnels,
         Self::Broadcast,
+        Self::Commands,
         Self::Workspaces,
         Self::History,
         Self::Data,
@@ -442,6 +429,7 @@ impl View {
             Self::Files => "files",
             Self::Tunnels => "tunnels",
             Self::Broadcast => "broadcast",
+            Self::Commands => "commands",
             Self::Workspaces => "workspaces",
             Self::History => "history",
             Self::Data => "data",
@@ -461,6 +449,7 @@ impl View {
             Self::Files => "folder-open-symbolic",
             Self::Tunnels => "insert-link-symbolic",
             Self::Broadcast => "mail-send-symbolic",
+            Self::Commands => "utilities-terminal-symbolic",
             Self::Workspaces => "view-grid-symbolic",
             Self::History => "document-open-recent-symbolic",
             Self::Data => "mail-send-receive-symbolic",
@@ -473,6 +462,7 @@ impl View {
             Self::Files => fl!("files-title"),
             Self::Tunnels => fl!("tunnels-title"),
             Self::Broadcast => fl!("broadcast-title"),
+            Self::Commands => fl!("commands-title"),
             Self::Workspaces => fl!("workspaces-title"),
             Self::History => fl!("history-title"),
             Self::Data => fl!("data-title"),
@@ -480,13 +470,7 @@ impl View {
     }
 }
 
-/// Tree sections the user can collapse.
-const SECTION_FAVORITES: &str = "favorites";
-const SECTION_RECENT: &str = "recent";
-const SECTION_ALL: &str = "all";
-/// Two clicks on the same row within this time open it.
 const TREE_ID: &str = "sessions-tree";
-const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[derive(Clone, Debug)]
 struct Editor {
@@ -777,84 +761,45 @@ impl SessionsPanel {
                 folder: true,
                 id: id.clone(),
             },
-            Row::Session { id, .. } => session(SECTION_ALL, id),
+            Row::Item { id, .. } => session(SECTION_ALL, id),
         }));
         items
     }
 
     fn navigate(&mut self, nav: Nav) -> (Task<cosmic::Action<Message>>, Vec<Request>) {
-        let none = (Task::none(), Vec::new());
         let items = self.visible_items();
-        if items.is_empty() {
-            return none;
-        }
-        let last = items.len() - 1;
-        let index = self
-            .cursor
-            .as_ref()
-            .and_then(|c| items.iter().position(|item| item == c));
-        let Some(i) = index else {
-            // Nothing highlighted yet: any key starts at the top.
-            return (self.move_cursor(&items, 0), Vec::new());
-        };
-        let item = items[i].clone();
-        let target = match nav {
-            Nav::Home => 0,
-            Nav::End => last,
-            Nav::Down => (i + 1).min(last),
-            Nav::Up => i.saturating_sub(1),
-            Nav::Right if item.folder => {
-                if !self.expanded.contains(&item.id) {
-                    return self.update(SessionsMessage::ToggleFolder(item.id));
-                }
-                (i + 1).min(last)
-            }
-            Nav::Left => {
-                if item.folder && self.expanded.contains(&item.id) {
-                    return self.update(SessionsMessage::ToggleFolder(item.id));
-                }
-                let parent = if item.folder {
-                    self.catalog
-                        .folder(&item.id)
-                        .and_then(|f| f.parent_id.clone())
-                } else if item.section == SECTION_ALL {
-                    self.catalog
-                        .session(&item.id)
-                        .and_then(|s| s.folder_id.clone())
-                } else {
-                    None
-                };
-                match parent
-                    .and_then(|parent| items.iter().position(|c| c.folder && c.id == parent))
-                {
-                    Some(target) => target,
-                    None => return none,
-                }
-            }
-            Nav::Right => return none,
-            Nav::Enter if item.folder => {
-                return self.update(SessionsMessage::ToggleFolder(item.id));
-            }
-            Nav::Enter => {
-                self.tree_focus = false;
-                let sessions = self
-                    .catalog
+        let step = tree_view::step(nav, &items, self.cursor.as_ref(), &self.expanded, |item| {
+            if item.folder {
+                self.catalog
+                    .folder(&item.id)
+                    .and_then(|f| f.parent_id.clone())
+            } else if item.section == SECTION_ALL {
+                self.catalog
                     .session(&item.id)
-                    .cloned()
-                    .into_iter()
-                    .collect();
-                return self.open_specs(sessions);
+                    .and_then(|s| s.folder_id.clone())
+            } else {
+                None
             }
-            Nav::Rename => {
-                self.tree_focus = false;
-                return self.update(if item.folder {
-                    SessionsMessage::EditFolder(item.id)
-                } else {
-                    SessionsMessage::EditSession(item.id)
-                });
-            }
+        });
+        let (folder, id) = match (&step, &self.cursor) {
+            (Step::Stay, _) => return (Task::none(), Vec::new()),
+            (Step::Move(index), _) => return (self.move_cursor(&items, *index), Vec::new()),
+            (_, Some(cursor)) => (cursor.folder, cursor.id.clone()),
+            (_, None) => return (Task::none(), Vec::new()),
         };
-        (self.move_cursor(&items, target), Vec::new())
+        if step == Step::Toggle {
+            return self.update(SessionsMessage::ToggleFolder(id));
+        }
+        self.tree_focus = false;
+        if step == Step::Open {
+            let sessions = self.catalog.session(&id).cloned().into_iter().collect();
+            return self.open_specs(sessions);
+        }
+        self.update(if folder {
+            SessionsMessage::EditFolder(id)
+        } else {
+            SessionsMessage::EditSession(id)
+        })
     }
 
     fn move_cursor(&mut self, items: &[Cursor], index: usize) -> Task<cosmic::Action<Message>> {
@@ -866,31 +811,16 @@ impl SessionsPanel {
         self.scroll_to(items, index)
     }
 
-    /// Scrolls the tree just enough to show visible item `index`. Row height
-    /// follows the density; section headers are counted in.
+    /// Scrolls the tree just enough to show visible item `index`.
     fn scroll_to(&self, items: &[Cursor], index: usize) -> Task<cosmic::Action<Message>> {
-        let spacing = cosmic::theme::active().cosmic().spacing;
-        let row = 2.0 * f32::from((spacing.space_xxs / 2).saturating_sub(1)) + 22.0;
         let section = items[index].section;
-        let headers = if !self.has_sections() {
-            0.0
+        let headers = if self.has_sections() {
+            1 + usize::from(!self.favorites.is_empty() && section != SECTION_FAVORITES)
+                + usize::from(!self.recent.is_empty() && section == SECTION_ALL)
         } else {
-            let mut n = 1.0;
-            if !self.favorites.is_empty() && section != SECTION_FAVORITES {
-                n += 1.0;
-            }
-            if !self.recent.is_empty() && section == SECTION_ALL {
-                n += 1.0;
-            }
-            n
+            0
         };
-        let top = index as f32 * row + headers * 26.0;
-        let (offset, height) = self.viewport;
-        let y = if top < offset {
-            top
-        } else if height > 0.0 && top + row > offset + height {
-            top + row - height
-        } else {
+        let Some(y) = tree_view::scroll_offset(index, headers, self.viewport) else {
             return Task::none();
         };
         cosmic::iced::widget::scrollable::scroll_to(
@@ -1155,7 +1085,8 @@ impl SessionsPanel {
         self.reload()
     }
 
-    fn store(&mut self) -> &Store {
+    /// The database, shared with the saved commands.
+    pub fn store(&mut self) -> &Store {
         self.store
             .get_or_insert_with(|| Store::start(store::default_path()))
     }
@@ -2111,7 +2042,7 @@ impl SessionsPanel {
                     None => self.tools(View::Files, Vec::new(), self.files_empty()),
                 },
                 View::Tunnels => self.tunnels_view(window_id),
-                View::Broadcast => widget::Space::new().into(),
+                View::Broadcast | View::Commands => widget::Space::new().into(),
                 View::History => self.tools(View::History, Vec::new(), self.history_view()),
                 View::Workspaces => {
                     self.tools(View::Workspaces, Vec::new(), self.workspaces_view())
@@ -2473,7 +2404,7 @@ impl SessionsPanel {
         .padding([6, 4])
         .width(Length::Fill);
 
-        let mut menu: Vec<MenuEntry> = vec![Some((
+        let mut menu: Vec<MenuEntry<SessionsMessage>> = vec![Some((
             action_icon,
             action_label.clone(),
             action
@@ -2844,12 +2775,12 @@ impl SessionsPanel {
                         depth,
                         name,
                         expanded,
-                        sessions,
+                        items,
                     } => {
-                        list = list
-                            .push(self.folder_row(id, depth, name, expanded, sessions, window_id))
+                        list =
+                            list.push(self.folder_row(id, depth, name, expanded, items, window_id))
                     }
-                    Row::Session {
+                    Row::Item {
                         id,
                         depth,
                         name,
@@ -2890,59 +2821,22 @@ impl SessionsPanel {
             .and_then(|s| s.folder_id.clone())
     }
 
-    /// Collapsible section header: chevron, small caps label and count.
     fn section(
         &self,
         key: &'static str,
         label: String,
         count: usize,
     ) -> Element<'_, SessionsMessage> {
-        let collapsed = self.collapsed.contains(key);
-        let row = widget::row::with_capacity(3)
-            .push(
-                widget::icon::from_name(chevron(!collapsed))
-                    .size(12)
-                    .icon()
-                    .opacity(0.7),
-            )
-            .push(
-                widget::text::caption_heading(label.to_uppercase())
-                    .class(cosmic::theme::Text::Color(muted_color()))
-                    .width(Length::Fill),
-            )
-            .push(
-                widget::text::caption(count.to_string())
-                    .class(cosmic::theme::Text::Color(muted_color())),
-            )
-            .spacing(6)
-            .align_y(Alignment::Center);
-        widget::button::custom(row)
-            .on_press(SessionsMessage::ToggleSection(key))
-            .class(crate::design::list_row(false))
-            .padding([6, 6, 2, 6])
-            .width(Length::Fill)
-            .into()
+        tree_view::section(
+            &label,
+            count,
+            self.collapsed.contains(key),
+            SessionsMessage::ToggleSection(key),
+        )
     }
 
-    /// Characters that fit next to the icons at this depth with `trailing`
-    /// pixels of badges. Approximate (no text measuring API is used): the UI
-    /// font averages under 8 px per character at 14 px.
     fn fit(&self, depth: usize, trailing: f32) -> usize {
-        // Panel and row padding, chevron and type icons with their spacing.
-        let used = 26.0 + 12.0 + self.indent() * depth as f32 + 16.0 + 16.0 + 12.0 + trailing;
-        (((self.width - used) / 8.8).floor() as usize).max(4)
-    }
-
-    /// Indentation per tree level: narrower panels indent less so deep
-    /// trees keep room for names.
-    fn indent(&self) -> f32 {
-        if self.width < 230.0 {
-            8.0
-        } else if self.width < 280.0 {
-            10.0
-        } else {
-            12.0
-        }
+        tree_view::fit(self.width, depth, trailing)
     }
 
     fn folder_row(
@@ -2983,29 +2877,14 @@ impl SessionsPanel {
                 SessionsMessage::AskDelete(Target::Folder(id.clone())),
             )),
         ];
-        let count = sessions.to_string();
-        let shown =
-            crate::design::truncate_middle(&name, self.fit(depth, 6.0 + 8.0 * count.len() as f32));
-        let content = widget::row::with_capacity(5)
-            .push(muted_icon(chevron(expanded)))
-            .push(muted_icon(if expanded {
-                "folder-open-symbolic"
-            } else {
-                "folder-symbolic"
-            }))
-            .push(name_label(
-                shown.clone().unwrap_or_else(|| name.clone()),
-                false,
-            ))
-            .push(widget::text::caption(count))
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let (content, cut) =
+            tree_view::folder_content(&name, depth, expanded, sessions, self.width);
         self.item(
-            content.into(),
-            shown.map(|_| name),
+            content,
+            cut.then_some(name),
             depth,
             self.is_cursor(SECTION_ALL, true, &id),
-            SessionsMessage::ToggleFolder(id.clone()),
+            SessionsMessage::ToggleFolder(id),
             menu,
             window_id,
         )
@@ -3219,74 +3098,22 @@ impl SessionsPanel {
         depth: usize,
         selected: bool,
         on_press: SessionsMessage,
-        menu: Vec<MenuEntry>,
+        menu: Vec<MenuEntry<SessionsMessage>>,
         window_id: Option<window::Id>,
     ) -> Element<'a, SessionsMessage> {
-        let spacing = cosmic::theme::active().cosmic().spacing;
-        let button = widget::button::custom(content)
-            .on_press(on_press)
-            .class(crate::design::list_row(selected))
-            // 24 / 28 / 34 px rows in compact / standard / spacious density.
-            .padding([
-                (spacing.space_xxs / 2).saturating_sub(1),
-                8,
-                (spacing.space_xxs / 2).saturating_sub(1),
-                4 + self.indent() as u16 * depth as u16,
-            ])
-            .width(Length::Fill);
-        // Truncated names show in full on hover.
-        let button: Element<'a, SessionsMessage> = match full_name {
-            Some(name) => widget::tooltip(
-                button,
-                widget::text::body(name),
-                widget::tooltip::Position::Right,
-            )
-            .into(),
-            None => button.into(),
-        };
-        with_menu(button, menu, window_id, SessionsMessage::Surface)
-    }
-}
-
-/// `content` with a right-click menu; `None` entries are separators.
-pub fn with_menu<'a, M: Clone + 'static>(
-    content: Element<'a, M>,
-    menu: Vec<MenuEntry<M>>,
-    window_id: Option<window::Id>,
-    surface: fn(cosmic::surface::Action<M>) -> M,
-) -> Element<'a, M> {
-    let button = content;
-    {
-        let last = menu.len().saturating_sub(1);
-        let items = menu
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, entry)| match entry {
-                Some((icon, label, message)) => Some(widget::menu::Tree::new(Element::from(
-                    widget::menu::menu_button(vec![
-                        widget::icon::from_name(icon)
-                            .size(16)
-                            .icon()
-                            .opacity(0.7)
-                            .into(),
-                        widget::Space::new().width(8).height(1).into(),
-                        widget::text(label).into(),
-                    ])
-                    .on_press(message),
-                ))),
-                None if i != 0 && i != last => Some(widget::menu::Tree::new(Element::from(
-                    widget::divider::horizontal::light(),
-                ))),
-                None => None,
-            })
-            .collect();
-        let mut context = widget::context_menu(button, Some(items))
-            .item_width(widget::menu::ItemWidth::Uniform(240))
-            .on_surface_action(surface);
-        if let Some(window_id) = window_id {
-            context = context.window_id(window_id);
-        }
-        context.into()
+        tree_view::item(
+            content,
+            full_name,
+            RowStyle {
+                depth,
+                selected,
+                width: self.width,
+                window_id,
+            },
+            on_press,
+            menu,
+            SessionsMessage::Surface,
+        )
     }
 }
 
@@ -3917,62 +3744,6 @@ fn write_private(path: &std::path::Path, contents: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// A context menu action (icon, label, message); `None` separates groups.
-type MenuEntry<M = SessionsMessage> = Option<(&'static str, String, M)>;
-
-/// Tree icons in a softer tone than the names they accompany.
-fn muted_icon<'a>(name: &'static str) -> Element<'a, SessionsMessage> {
-    widget::icon::from_name(name)
-        .size(16)
-        .icon()
-        .opacity(0.7)
-        .into()
-}
-
-fn muted_color() -> cosmic::iced::Color {
-    let theme = cosmic::theme::active();
-    cosmic::iced::Color::from(theme.cosmic().primary(false).on).scale_alpha(0.68)
-}
-
-/// A row's name: one line, clipped to its column so it can never run into
-/// the badges even when the width estimate is off.
-fn name_label<'a>(text: String, selected: bool) -> Element<'a, SessionsMessage> {
-    let label = widget::text::body(text).wrapping(cosmic::iced::widget::text::Wrapping::None);
-    let label = if selected {
-        label.font(cosmic::font::semibold())
-    } else {
-        label
-    };
-    widget::container(label)
-        .width(Length::Fill)
-        .clip(true)
-        .into()
-}
-
-fn chevron(expanded: bool) -> &'static str {
-    if expanded {
-        "pan-down-symbolic"
-    } else {
-        "pan-end-symbolic"
-    }
-}
-
-/// Icon-only header action with a tooltip.
-fn icon_action<'a>(
-    icon: &'static str,
-    tooltip: String,
-    message: SessionsMessage,
-) -> Element<'a, SessionsMessage> {
-    widget::tooltip(
-        widget::button::icon(widget::icon::from_name(icon).size(16))
-            .on_press(message)
-            .padding(6),
-        widget::text::caption(tooltip),
-        widget::tooltip::Position::Bottom,
-    )
-    .into()
-}
-
 fn production_badge<'a>() -> Element<'a, SessionsMessage> {
     widget::container(widget::text::caption_heading(fl!("sessions-production-badge")).size(10))
         .padding([0, 5])
@@ -4358,21 +4129,6 @@ fn tunnel_form_view<'a>(
 }
 
 /// Centered icon and explanation for a view without content.
-fn empty_state<'a>(icon: &'static str, text: String) -> Element<'a, SessionsMessage> {
-    widget::column::with_capacity(2)
-        .push(widget::icon::from_name(icon).size(32))
-        .push(
-            widget::text::caption(text)
-                .align_x(cosmic::iced::alignment::Horizontal::Center)
-                .width(Length::Fill),
-        )
-        .spacing(8)
-        .align_x(Alignment::Center)
-        .padding([24, 8])
-        .width(Length::Fill)
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

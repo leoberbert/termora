@@ -344,10 +344,6 @@ broadcast-targets = { $count ->
 broadcast-production-count = { $count } PROD
 broadcast-placeholder = Type a command...
 broadcast-hint = Ctrl+Enter to send
-broadcast-problem-lines = Broadcast sends one line at a time. Remove the line breaks.
-broadcast-problem-control = The text contains control characters or tabs. Remove them to send.
-broadcast-problem-invisible = The text contains invisible characters that change how it reads. Remove them to send.
-broadcast-problem-long = The command exceeds the 4095 bytes of a terminal line.
 broadcast-send-none = Send command
 broadcast-send = { $count ->
     [one] Send to 1 terminal
@@ -534,3 +530,77 @@ sftp-items = { $count ->
 files-position = File manager on the right
 files-position-description = Compact list beside the terminal instead of a table below it
 sftp-items-filtered = { $count } of { $total } items
+
+commands-title = Commands
+commands-new = New command
+commands-new-folder = New folder
+commands-search = Search commands...
+commands-all = ALL COMMANDS
+commands-no-match = No command found
+commands-prepare-terminal = Prepare for terminal
+commands-prepare-broadcast = Prepare broadcast
+commands-copy = Copy command
+commands-copy-short = Copy
+commands-edit-short = Edit
+commands-favorite = Add to favorites
+commands-move = Move to…
+commands-move-title = Move command
+commands-move-confirm = Move
+commands-none-selected = Select a command in the side panel.
+commands-root = No folder
+commands-edit-title = Edit command
+commands-command = Command
+commands-command-placeholder = One line, as typed in the terminal
+commands-storage-note = Saving does not run the command. The library stays on this computer and is not a vault: do not include passwords, tokens or other credentials.
+commands-problem-name = Names are limited to { $limit } characters.
+commands-problem-description = Descriptions are limited to { $limit } characters.
+commands-problem-taken = This folder already has an item with this name.
+commands-gone = The command no longer exists.
+commands-delete-title = Delete command?
+commands-delete-body = “{ $name }” will be removed from the library. This cannot be undone.
+commands-delete-folder-title = Delete folder?
+commands-empty-title = No saved command
+commands-empty-body = Keep the commands you use often. They are reviewed in the composer before anything is sent.
+commands-add-examples = Add examples
+commands-add-examples-tooltip = Creates three folders with query commands. Review before using: output may contain sensitive data.
+commands-example-linux = Linux diagnostics
+commands-example-uptime = Server uptime
+commands-example-disk = Disk space
+commands-example-memory = Memory usage
+commands-example-hostname = Identify server
+commands-example-processes = Running processes
+commands-example-pods = List pods
+commands-example-nodes = List nodes
+commands-example-network = Network
+commands-example-addresses = Network addresses
+commands-example-ports = Listening ports
+command-problem-empty = Type a command.
+command-problem-lines = Only one line at a time is accepted. Remove the line breaks.
+command-problem-control = The text contains control characters or tabs. Remove them to continue.
+command-problem-invisible = The text contains invisible characters that change how it reads. Remove them to continue.
+command-problem-long = The command exceeds the 4095 bytes of a terminal line.
+composer-single = Destination:
+composer-single-unavailable = { $name } is not available. Nothing will be sent.
+composer-local-terminal = Local terminal
+composer-use-broadcast = Use broadcast
+composer-use-broadcast-tooltip = Sends to the terminals selected in the Broadcast view
+composer-replace-title = Replace the draft?
+composer-replace-body = The composer already has a command that was not sent. It will be replaced by:
+composer-replace-keep = Keep draft
+composer-replace-confirm = Replace
+commands-count = { $count ->
+    [one] 1 command
+   *[other] { $count } commands
+}
+commands-folder-count = { $count ->
+    [one] 1 folder
+   *[other] { $count } folders
+}
+commands-delete-folder-body = { $count ->
+    [0] The folder “{ $name }” will be deleted. This cannot be undone.
+    [one] The folder “{ $name }” and 1 command inside it will be deleted. This cannot be undone.
+   *[other] The folder “{ $name }” and { $count } commands inside it will be deleted. This cannot be undone.
+}
+composer-send = Send to this terminal
+composer-context = Make sure the terminal is ready to receive commands.
+composer-tab = Send command

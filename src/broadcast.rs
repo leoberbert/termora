@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Sends one command line to several connected SSH terminals.
+//! The command composer: sends one line to several connected SSH terminals,
+//! or to one terminal picked explicitly (which may be local).
 //!
 //! A destination is a connection *attempt* ([`crate::connections::Connection`]
 //! id), not a saved session or a tab: two tabs of the same session are two
 //! destinations, and a reconnected tab is a new one that must be selected
 //! again. Nothing is persisted: selection, draft and the list of sent commands
-//! live in memory only, and commands are never logged.
+//! live in memory only, and commands are never logged. The library of saved
+//! commands ([`crate::commands`]) only fills the draft.
 
 use crate::{
+    commands::{Problem, check},
     connections::State,
     design, fl,
-    sessions::{
-        panel::{View, with_menu},
-        sftp_view::FilesTab,
-    },
+    sessions::{panel::View, sftp_view::FilesTab},
+    tree_view::with_menu,
 };
 use cosmic::{
     Apply, Element,
@@ -36,13 +37,12 @@ use std::{
 
 /// Sent commands kept in memory.
 const HISTORY_LIMIT: usize = 100;
-/// Longest line accepted by a terminal in canonical mode, newline included.
-const COMMAND_LIMIT: usize = 4096;
 
-/// An open SSH terminal, as listed in the sidebar.
+/// An open terminal. The sidebar lists only the SSH ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
-    /// Connection attempt id.
+    /// Connection attempt id, or the id given to a local terminal; both come
+    /// from one counter.
     pub id: u64,
     /// Session name, numbered when several terminals share it.
     pub label: String,
@@ -70,19 +70,20 @@ pub enum Outcome {
     Skipped,
 }
 
-/// Why the draft cannot be sent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Problem {
-    Empty,
-    MultiLine,
-    Control,
-    Invisible,
-    TooLong,
-}
-
 struct Review {
     command: String,
     targets: Vec<Target>,
+}
+
+/// Where a prepared command goes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Destination {
+    /// This terminal, whatever tab is active later.
+    Terminal(Target),
+    /// The terminals selected in the sidebar.
+    Selection,
+    /// Whatever the composer is addressed to now.
+    Current,
 }
 
 struct Record {
@@ -96,6 +97,8 @@ pub enum Tab {
     #[default]
     Compose,
     History,
+    /// Details of a saved command, drawn by the application.
+    Commands,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +115,8 @@ pub enum Message {
     Submit,
     Confirm,
     CancelReview,
+    /// Leave the single terminal and use the sidebar selection again.
+    UseSelection,
     /// Show the panel (status bar, sidebar).
     Open,
     Hide,
@@ -133,12 +138,17 @@ pub struct Broadcast {
     /// Selected connection ids and their names.
     selected: BTreeMap<u64, String>,
     filter: String,
+    /// The only destination, while the composer is addressed to one terminal.
+    /// It never follows the active tab.
+    single: Option<Target>,
     draft: Content<cosmic::Renderer>,
+    /// A prepared command waiting for the user to give up the current draft.
+    replacement: Option<(String, Destination)>,
     review: Option<Review>,
     /// Something changed the destinations without the user asking.
     notice: Option<String>,
-    /// Destinations were lost while a command was written: the next request
-    /// shows what is left, production or not.
+    /// Destinations were lost while a command was written, or replaced a
+    /// single terminal: the next request shows them, production or not.
     changed: bool,
     history: VecDeque<Record>,
 }
@@ -159,36 +169,60 @@ impl Send {
     }
 }
 
-/// Only one printable line may be sent: anything else could run something
-/// other than what the composer and the confirmation show.
-fn check(command: &str) -> Option<Problem> {
-    if command.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
-        return Some(Problem::MultiLine);
-    }
-    if command.chars().any(char::is_control) {
-        return Some(Problem::Control);
-    }
-    // Zero-width and bidirectional controls make text read differently from
-    // what is sent.
-    if command.chars().any(|c| {
-        matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    }) {
-        return Some(Problem::Invisible);
-    }
-    if command.trim().is_empty() {
-        return Some(Problem::Empty);
-    }
-    (command.len() >= COMMAND_LIMIT).then_some(Problem::TooLong)
-}
-
 impl Broadcast {
     pub fn composer_id() -> widget::Id {
         static ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
         ID.clone()
     }
 
+    /// Whether a dialog is open.
     pub fn reviewing(&self) -> bool {
-        self.review.is_some()
+        self.review.is_some() || self.replacement.is_some()
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Whether some terminal is a destination, so its state must be followed.
+    pub fn has_destinations(&self) -> bool {
+        self.single.is_some() || !self.selected.is_empty()
+    }
+
+    /// Fills the composer without sending. A different draft is replaced only
+    /// after the user agrees.
+    pub fn prepare(&mut self, command: String, destination: Destination) {
+        if self.reviewing() {
+            return;
+        }
+        self.tab = Tab::Compose;
+        let draft = self.command();
+        if draft.is_empty() || draft == command {
+            self.load(command, destination);
+        } else {
+            self.replacement = Some((command, destination));
+        }
+    }
+
+    fn load(&mut self, command: String, destination: Destination) {
+        self.draft = Content::with_text(&command);
+        self.notice = None;
+        match destination {
+            Destination::Terminal(target) => self.single = Some(target),
+            Destination::Selection => self.leave_single(),
+            Destination::Current => {}
+        }
+    }
+
+    pub fn use_selection(&mut self) {
+        self.notice = None;
+        self.leave_single();
+    }
+
+    /// Going from one terminal to the selection widens the destinations, so
+    /// the next send shows them, production or not.
+    fn leave_single(&mut self) {
+        self.changed |= self.single.take().is_some();
     }
 
     pub fn selected(&self) -> usize {
@@ -235,7 +269,18 @@ impl Broadcast {
             }
             keep
         });
-        if !gone.is_empty() {
+        if let Some(single) = &self.single {
+            // The lost terminal stays as the destination, which blocks the
+            // send: nothing may silently go to the selection instead.
+            let alive = connected(single.id);
+            if !alive && self.review.take().is_some() {
+                self.notice = Some(fl!(
+                    "broadcast-review-cancelled",
+                    names = single.label.as_str()
+                ));
+            }
+            self.changed |= !gone.is_empty() && !self.draft.is_empty();
+        } else if !gone.is_empty() {
             let names = gone.join(", ");
             self.changed |= !self.draft.is_empty() || self.review.is_some();
             self.notice = Some(if self.review.take().is_some() {
@@ -253,7 +298,13 @@ impl Broadcast {
     fn selection(&self, targets: &[Target]) -> Vec<Target> {
         targets
             .iter()
-            .filter(|t| t.connected() && self.is_selected(t.id))
+            .filter(|t| {
+                t.connected()
+                    && match &self.single {
+                        Some(single) => single.id == t.id,
+                        None => self.is_selected(t.id),
+                    }
+            })
             .cloned()
             .collect()
     }
@@ -262,7 +313,7 @@ impl Broadcast {
     /// were lost, this only opens the confirmation; otherwise it returns what
     /// to write.
     pub fn submit(&mut self, targets: &[Target]) -> Option<Send> {
-        if self.review.is_some() {
+        if self.reviewing() {
             return None;
         }
         let command = self.command();
@@ -271,23 +322,32 @@ impl Broadcast {
             return None;
         }
         self.notice = None;
-        if self.changed || targets.iter().any(|t| t.production) {
+        if self.needs_review() || targets.iter().any(|t| t.production) {
             self.review = Some(Review { command, targets });
             return None;
         }
         Some(Send { command, targets })
     }
 
+    /// The selection is not what the user last reviewed or built.
+    fn needs_review(&self) -> bool {
+        self.changed && self.single.is_none()
+    }
+
     /// The user confirmed. Sends exactly what was reviewed, or nothing when a
     /// destination is not what the dialog showed any more.
     pub fn confirm(&mut self, targets: &[Target]) -> Option<Send> {
+        if let Some((command, destination)) = self.replacement.take() {
+            self.load(command, destination);
+            return None;
+        }
         let review = self.review.take()?;
         if self.selection(targets) != review.targets {
-            self.changed = true;
+            self.changed |= self.single.is_none();
             self.notice = Some(fl!("broadcast-review-changed"));
             return None;
         }
-        self.changed = false;
+        self.changed &= self.single.is_some();
         Some(Send {
             command: review.command,
             targets: review.targets,
@@ -295,7 +355,7 @@ impl Broadcast {
     }
 
     pub fn cancel_review(&mut self) -> bool {
-        self.review.take().is_some()
+        self.replacement.take().is_some() || self.review.take().is_some()
     }
 
     pub fn edit(&mut self, action: Action) {
@@ -328,13 +388,12 @@ impl Broadcast {
         });
         self.history.truncate(HISTORY_LIMIT);
         self.draft = Content::new();
-        self.changed = false;
+        self.changed &= self.single.is_some();
     }
 
     pub fn reuse(&mut self, index: usize) {
         if let Some(record) = self.history.get(index) {
-            self.draft = Content::with_text(&record.command);
-            self.tab = Tab::Compose;
+            self.prepare(record.command.clone(), Destination::Current);
         }
     }
 
@@ -509,17 +568,11 @@ impl Broadcast {
         )
     }
 
-    /// Bottom panel. `files` is the number of pending transfers when the file
-    /// manager shares the panel.
-    pub fn panel<'a>(
-        &'a self,
-        targets: &[Target],
-        files: Option<usize>,
-        width: f32,
-        height: f32,
-    ) -> Element<'a, Message> {
+    /// Tabs and window actions of the bottom panel. `files` is the number of
+    /// pending transfers when the file manager shares the panel.
+    pub fn header(&self, files: Option<usize>, width: f32) -> Element<'_, Message> {
         let wide = width >= 640.0;
-        let tab = |label: String, active: bool, message: Message| -> Element<'a, Message> {
+        let tab = |label: String, active: bool, message: Message| -> Element<'_, Message> {
             let text = widget::text::body(label);
             widget::button::custom(if active {
                 text.font(cosmic::font::semibold())
@@ -551,19 +604,38 @@ impl Broadcast {
         }
         header = header
             .push(tab(
-                fl!("broadcast-title"),
-                self.tab == Tab::Compose,
-                Message::ShowTab(Tab::Compose),
+                fl!("commands-title"),
+                self.tab == Tab::Commands,
+                Message::ShowTab(Tab::Commands),
             ))
             .push(tab(
-                if wide {
-                    fl!("broadcast-history")
+                if self.single.is_some() {
+                    fl!("composer-tab")
                 } else {
-                    fl!("broadcast-history-short")
+                    fl!("broadcast-title")
                 },
-                self.tab == Tab::History,
-                Message::ShowTab(Tab::History),
-            ))
+                self.tab == Tab::Compose,
+                Message::ShowTab(Tab::Compose),
+            ));
+        // Five tabs do not fit as text in a narrow panel.
+        header = header
+            .push(if files.is_some() && !wide && self.tab != Tab::History {
+                icon_button(
+                    View::History.icon(),
+                    fl!("broadcast-history"),
+                    Message::ShowTab(Tab::History),
+                )
+            } else {
+                tab(
+                    if wide {
+                        fl!("broadcast-history")
+                    } else {
+                        fl!("broadcast-history-short")
+                    },
+                    self.tab == Tab::History,
+                    Message::ShowTab(Tab::History),
+                )
+            })
             .push(widget::Space::new().width(Length::Fill).height(1))
             .push(icon_button(
                 if self.maximized {
@@ -583,16 +655,16 @@ impl Broadcast {
                 fl!("broadcast-hide"),
                 Message::Hide,
             ));
-        let body = match self.tab {
-            Tab::Compose => self.composer(targets, width, height),
+        header.into()
+    }
+
+    /// Bottom panel content for the composer and the sent commands.
+    /// `targets` are all open terminals, local ones included.
+    pub fn body<'a>(&'a self, targets: &[Target], width: f32, height: f32) -> Element<'a, Message> {
+        match self.tab {
+            Tab::Compose | Tab::Commands => self.composer(targets, width, height),
             Tab::History => self.history_view(),
-        };
-        widget::column::with_capacity(2)
-            .push(header)
-            .push(body)
-            .spacing(6)
-            .height(Length::Fill)
-            .into()
+        }
     }
 
     fn composer<'a>(&'a self, targets: &[Target], width: f32, height: f32) -> Element<'a, Message> {
@@ -605,7 +677,42 @@ impl Broadcast {
         let mut to = widget::row::with_capacity(4)
             .spacing(8)
             .align_y(Alignment::Center);
-        if selection.is_empty() {
+        if let Some(single) = &self.single {
+            // Its own live state, not the one it had when it was picked.
+            let live = selection.first();
+            to = to.push(widget::text::caption_heading(fl!("composer-single")));
+            if live.unwrap_or(single).production {
+                to = to.push(badge());
+            }
+            let target = live.unwrap_or(single);
+            if live.is_some() {
+                to = to.push(widget::text::caption_heading(target.label.clone()));
+            }
+            to = to
+                .push(
+                    widget::container(if live.is_some() {
+                        widget::text::caption(target.details.clone())
+                            .wrapping(Wrapping::None)
+                            .class(cosmic::theme::Text::Color(design::secondary_text()))
+                    } else {
+                        widget::text::caption(fl!(
+                            "composer-single-unavailable",
+                            name = single.label.as_str()
+                        ))
+                        .wrapping(Wrapping::None)
+                        .class(cosmic::theme::Text::Color(design::warning_text()))
+                    })
+                    .width(Length::Fill)
+                    .clip(true),
+                )
+                .push(widget::tooltip(
+                    widget::button::text(fl!("composer-use-broadcast"))
+                        .on_press(Message::UseSelection)
+                        .padding([0, 4]),
+                    widget::text::caption(fl!("composer-use-broadcast-tooltip")),
+                    widget::tooltip::Position::Top,
+                ));
+        } else if selection.is_empty() {
             to = to.push(muted(fl!("broadcast-no-targets")));
         } else {
             to = to.push(widget::text::caption_heading(fl!(
@@ -654,7 +761,7 @@ impl Broadcast {
             .padding([7, 10])
             .height(Length::Fixed(lines * 20.0 + 16.0))
             .key_binding(key_binding);
-        if self.review.is_none() {
+        if !self.reviewing() {
             editor = editor.on_action(Message::Edit);
         }
 
@@ -664,31 +771,32 @@ impl Broadcast {
                     colored(notice.clone(), design::warning_text())
                 } else {
                     muted(if height >= 200.0 {
-                        format!("{} · {}", fl!("broadcast-hint"), fl!("broadcast-context"))
+                        format!(
+                            "{} · {}",
+                            fl!("broadcast-hint"),
+                            if self.single.is_some() {
+                                fl!("composer-context")
+                            } else {
+                                fl!("broadcast-context")
+                            }
+                        )
                     } else {
                         fl!("broadcast-context-short")
                     })
                 }
             }
-            Some(problem) => colored(
-                match problem {
-                    Problem::Empty => String::new(),
-                    Problem::MultiLine => fl!("broadcast-problem-lines"),
-                    Problem::Control => fl!("broadcast-problem-control"),
-                    Problem::Invisible => fl!("broadcast-problem-invisible"),
-                    Problem::TooLong => fl!("broadcast-problem-long"),
-                },
-                design::error_text(),
-            ),
+            Some(problem) => colored(problem.message(), design::error_text()),
         };
-        let mut send = widget::button::suggested(if selection.is_empty() {
+        let mut send = widget::button::suggested(if self.single.is_some() {
+            fl!("composer-send")
+        } else if selection.is_empty() {
             fl!("broadcast-send-none")
-        } else if self.changed {
+        } else if self.needs_review() {
             fl!("broadcast-review")
         } else {
             fl!("broadcast-send", count = selection.len())
         });
-        if problem.is_none() && !selection.is_empty() && self.review.is_none() {
+        if problem.is_none() && !selection.is_empty() && !self.reviewing() {
             send = send.on_press(Message::Submit);
         }
         let mut column = widget::column::with_capacity(4)
@@ -769,6 +877,9 @@ impl Broadcast {
     /// Asked on every send with a production destination; there is no "do not
     /// ask again".
     pub fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some((command, _)) = &self.replacement {
+            return Some(replacement_dialog(command));
+        }
         let review = self.review.as_ref()?;
         let production = review.targets.iter().filter(|t| t.production).count();
         let mut list = widget::column::with_capacity(review.targets.len()).spacing(4);
@@ -849,6 +960,36 @@ impl Broadcast {
                 .into(),
         )
     }
+}
+
+fn replacement_dialog<'a>(command: &str) -> Element<'a, Message> {
+    widget::dialog()
+        .title(fl!("composer-replace-title"))
+        .body(fl!("composer-replace-body"))
+        .control(
+            widget::container(
+                widget::scrollable(
+                    widget::container(
+                        widget::text::monotext(command.to_string())
+                            .size(14)
+                            .wrapping(Wrapping::WordOrGlyph),
+                    )
+                    .padding([0, 12, 0, 0]),
+                )
+                .height(Length::Shrink),
+            )
+            .max_height(140.0)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(design::table_header_style)),
+        )
+        .secondary_action(
+            widget::button::standard(fl!("composer-replace-keep")).on_press(Message::CancelReview),
+        )
+        .primary_action(
+            widget::button::suggested(fl!("composer-replace-confirm")).on_press(Message::Confirm),
+        )
+        .into()
 }
 
 /// Enter alone never sends nor breaks the line; Ctrl+Enter asks to send.
@@ -996,19 +1137,6 @@ mod tests {
     }
 
     #[test]
-    fn only_one_printable_line_is_sendable() {
-        assert_eq!(check("df -h"), None);
-        assert_eq!(check("  "), Some(Problem::Empty));
-        assert_eq!(check("a\nb"), Some(Problem::MultiLine));
-        assert_eq!(check("reboot\r"), Some(Problem::MultiLine));
-        assert_eq!(check("a\u{1b}[A"), Some(Problem::Control));
-        assert_eq!(check("a\tb"), Some(Problem::Control));
-        assert_eq!(check("rm \u{202e}txt"), Some(Problem::Invisible));
-        assert_eq!(check(&"x".repeat(COMMAND_LIMIT)), Some(Problem::TooLong));
-        assert_eq!(check("echo ação"), None);
-    }
-
-    #[test]
     fn pasted_lines_are_kept_and_block_the_send() {
         let targets = [target(1, false)];
         let mut b = Broadcast::default();
@@ -1108,6 +1236,58 @@ mod tests {
         targets[0].state = State::Connecting;
         b.toggle(7, &targets);
         assert!(!b.is_selected(7));
+    }
+
+    #[test]
+    fn a_single_terminal_is_kept_and_never_replaced_by_the_selection() {
+        let mut targets = vec![target(1, false), target(2, false), target(3, true)];
+        let mut b = Broadcast::default();
+        b.toggle(1, &targets);
+        b.prepare("uptime".into(), Destination::Terminal(targets[1].clone()));
+        let send = b.submit(&targets).unwrap();
+        assert_eq!(send.targets, [targets[1].clone()], "not the selection");
+        b.deliver(send, String::new(), |_| Outcome::Queued);
+
+        // Its terminal ended: nothing is sent anywhere until the user chooses.
+        paste(&mut b, "uptime");
+        targets.remove(1);
+        b.retain_connected(|id| targets.iter().any(|t| t.id == id));
+        assert!(b.submit(&targets).is_none());
+        assert_eq!(b.selected(), 1);
+        b.use_selection();
+        assert!(
+            b.submit(&targets).is_none(),
+            "the new destinations are shown"
+        );
+        assert_eq!(b.confirm(&targets).unwrap().targets[0].id, 1);
+
+        // Production asks here too.
+        b.draft = Content::new();
+        b.prepare("uptime".into(), Destination::Terminal(targets[1].clone()));
+        assert!(b.submit(&targets).is_none());
+        assert!(b.reviewing());
+        b.retain_connected(|id| id == 1);
+        assert!(!b.reviewing(), "lost during the confirmation");
+        assert!(b.confirm(&targets).is_none());
+    }
+
+    #[test]
+    fn a_draft_is_replaced_only_after_agreeing() {
+        let targets = [target(1, false)];
+        let mut b = Broadcast::default();
+        b.toggle(1, &targets);
+        paste(&mut b, "my draft");
+        b.prepare("df -h".into(), Destination::Selection);
+        assert!(b.reviewing());
+        assert!(b.submit(&targets).is_none());
+        assert!(b.cancel_review());
+        assert_eq!(b.command(), "my draft");
+        b.prepare("df -h".into(), Destination::Selection);
+        assert!(b.confirm(&targets).is_none(), "replacing sends nothing");
+        assert_eq!(b.command(), "df -h");
+        assert!(!b.reviewing());
+        b.prepare("df -h".into(), Destination::Selection);
+        assert!(!b.reviewing(), "the same text needs no question");
     }
 
     #[test]

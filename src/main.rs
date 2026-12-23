@@ -67,12 +67,14 @@ mod key_bind;
 mod shortcuts;
 
 mod broadcast;
+mod commands;
 mod connections;
 mod design;
 mod host;
 mod identity;
 mod localize;
 mod sessions;
+mod tree_view;
 
 use menu::menu_bar;
 mod menu;
@@ -426,7 +428,7 @@ pub enum Message {
     FocusFollowMouse(bool),
     Key(Modifiers, Physical, Key),
     /// A navigation key no widget captured; the session tree takes it when focused.
-    TreeKey(sessions::panel::Nav, Modifiers, Physical, Key),
+    TreeKey(tree_view::Nav, Modifiers, Physical, Key),
     /// Escape consumed by a focused field (libcosmic's `on_escape` only sees
     /// unused keys).
     FieldEscape,
@@ -497,6 +499,7 @@ pub enum Message {
     SessionsDialogResult(sessions::panel::Purpose, DialogResult),
     BroadcastToggle,
     Broadcast(broadcast::Message),
+    Commands(commands::panel::Message),
     /// A panel or bar text field took focus: terminals release the keyboard.
     FieldFocus,
     SshCloseTab(pane_grid::Pane, segmented_button::Entity),
@@ -643,7 +646,12 @@ pub struct App {
     /// Tunnels and SFTP control connections, by attempt id.
     background: HashMap<u64, BackgroundRun>,
     broadcast: broadcast::Broadcast,
+    commands: commands::panel::CommandsPanel,
 }
+
+/// Identifies a local terminal (stored as tab data), from the same counter as
+/// connection ids. SSH terminals are identified by their connection.
+struct LocalTerminal(u64);
 
 #[derive(Default)]
 struct SshHooks {
@@ -1808,6 +1816,9 @@ impl App {
                                     );
                                     tab_model
                                         .data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
+                                    tab_model
+                                        .data_set(entity, LocalTerminal(self.next_connection_id));
+                                    self.next_connection_id += 1;
                                 }
                                 Err(err) if profile_id_opt.is_some() => {
                                     // Create a tab without a profile if the selected
@@ -2595,6 +2606,9 @@ impl App {
                         nav,
                     )));
                 }
+                if self.commands_tree_focused() {
+                    return self.update_commands(commands::panel::Message::Nav(nav));
+                }
                 return self.update(Message::Key(modifiers, physical, key));
             }
             Message::FieldEscape => {
@@ -2786,6 +2800,7 @@ impl App {
             Message::PaneClicked(pane) => {
                 self.panel_focus = false;
                 self.sessions.blur_tree();
+                self.commands.blur_tree();
                 self.pane_model.set_focus(pane);
                 let title_task = self.update_title(Some(pane));
                 return Task::batch([self.update_focus(), title_task]);
@@ -3035,6 +3050,7 @@ impl App {
             }
             Message::BroadcastToggle => return self.toggle_broadcast(),
             Message::Broadcast(message) => return self.update_broadcast(message),
+            Message::Commands(message) => return self.update_commands(message),
             Message::FieldFocus => {
                 self.panel_focus = true;
                 self.pane_model.unfocus_all_terminals();
@@ -4255,26 +4271,47 @@ impl App {
     }
 
     /// Every SSH terminal, in pane and tab order. Local terminals are not
-    /// destinations.
+    /// broadcast destinations.
     fn broadcast_targets(&self) -> Vec<broadcast::Target> {
+        self.targets(false)
+    }
+
+    /// Every open terminal, for the composer: a single one may be local.
+    fn terminal_targets(&self) -> Vec<broadcast::Target> {
+        self.targets(true)
+    }
+
+    fn targets(&self, local: bool) -> Vec<broadcast::Target> {
         let mut targets: Vec<broadcast::Target> = Vec::new();
         for (pane_index, tabs) in self.pane_model.panes.panes.values().enumerate() {
             for (tab_index, entity) in tabs.iter().enumerate() {
-                let Some(connection) = tabs.data::<connections::Connection>(entity) else {
-                    continue;
-                };
-                targets.push(broadcast::Target {
-                    id: connection.id,
-                    label: connection.name.clone(),
-                    details: fl!(
+                let details = |address: String| {
+                    fl!(
                         "broadcast-target-details",
-                        address = connection.target.display(),
+                        address = address,
                         pane = (pane_index + 1),
                         tab = (tab_index + 1)
-                    ),
-                    production: self.sessions.is_production(&connection.session_id),
-                    state: connection.state,
-                });
+                    )
+                };
+                if let Some(connection) = tabs.data::<connections::Connection>(entity) {
+                    targets.push(broadcast::Target {
+                        id: connection.id,
+                        label: connection.name.clone(),
+                        details: details(connection.target.display()),
+                        production: self.sessions.is_production(&connection.session_id),
+                        state: connection.state,
+                    });
+                } else if local && let Some(terminal) = tabs.data::<LocalTerminal>(entity) {
+                    targets.push(broadcast::Target {
+                        id: terminal.0,
+                        label: fl!("composer-local-terminal"),
+                        details: details(tabs.text(entity).unwrap_or_default().to_string()),
+                        production: tabs
+                            .data::<sessions::OpenedSession>(entity)
+                            .is_some_and(|s| self.sessions.is_production(&s.0)),
+                        state: connections::State::Connected,
+                    });
+                }
             }
         }
         // Terminals of the same session are told apart by a number.
@@ -4296,17 +4333,14 @@ impl App {
 
     /// Terminals that disconnected or reconnected stop being destinations.
     fn sync_broadcast(&mut self) {
-        if self.broadcast.selected() == 0 {
+        if !self.broadcast.has_destinations() {
             return;
         }
         let panes = &self.pane_model.panes;
         self.broadcast.retain_connected(|id| {
-            panes.iter().any(|(_, tabs)| {
-                tabs.iter().any(|entity| {
-                    tabs.data::<connections::Connection>(entity)
-                        .is_some_and(|c| c.id == id && c.state == connections::State::Connected)
-                })
-            })
+            panes
+                .iter()
+                .any(|(_, tabs)| tabs.iter().any(|entity| takes_input(tabs, entity, id)))
         });
     }
 
@@ -4316,12 +4350,7 @@ impl App {
         if self.broadcast.open {
             return self.update_broadcast(broadcast::Message::Hide);
         }
-        self.sessions.set_view(sessions::panel::View::Broadcast);
-        let show = if self.config.show_sessions {
-            Task::none()
-        } else {
-            self.update(Message::ToggleSessions)
-        };
+        let show = self.show_view(sessions::panel::View::Broadcast);
         Task::batch([show, self.update_broadcast(broadcast::Message::Open)])
     }
 
@@ -4374,7 +4403,7 @@ impl App {
                 }
             }
             M::Submit => {
-                let targets = self.broadcast_targets();
+                let targets = self.terminal_targets();
                 match self.broadcast.submit(&targets) {
                     Some(send) => {
                         self.broadcast_deliver(send);
@@ -4387,7 +4416,7 @@ impl App {
                 }
             }
             M::Confirm => {
-                let targets = self.broadcast_targets();
+                let targets = self.terminal_targets();
                 if let Some(send) = self.broadcast.confirm(&targets) {
                     self.broadcast_deliver(send);
                 }
@@ -4395,6 +4424,10 @@ impl App {
             }
             M::CancelReview => {
                 self.broadcast.cancel_review();
+                return self.focus_composer();
+            }
+            M::UseSelection => {
+                self.broadcast.use_selection();
                 return self.focus_composer();
             }
             M::Open => {
@@ -4414,18 +4447,152 @@ impl App {
                 return self.update_focus();
             }
             M::ToggleMaximize => self.broadcast.maximized = !self.broadcast.maximized,
-            M::ShowTab(tab) => self.broadcast.show_tab(tab),
+            M::ShowTab(tab) => {
+                self.broadcast.show_tab(tab);
+                if tab == broadcast::Tab::Commands {
+                    // Its list is in the side panel.
+                    return self.show_view(sessions::panel::View::Commands);
+                }
+            }
             M::ShowFiles(tab) => {
                 self.broadcast.open = false;
                 self.sessions.show_files(tab);
             }
             M::Reuse(index) => {
                 self.broadcast.reuse(index);
-                return self.focus_composer();
+                return self.after_prepare();
             }
             M::ClearHistory => self.broadcast.clear_history(),
         }
         Task::none()
+    }
+
+    /// Shows a side panel view, opening the panel if needed.
+    fn show_view(&mut self, view: sessions::panel::View) -> Task<Message> {
+        self.sessions.set_view(view);
+        if view.key() != self.config.panel_view {
+            let key = view.key().to_string();
+            self.save_config("panel_view", |config, handler| {
+                config.set_panel_view(handler, key)
+            });
+        }
+        if self.config.show_sessions {
+            Task::none()
+        } else {
+            self.update(Message::ToggleSessions)
+        }
+    }
+
+    /// Saves one setting; a failure only loses the preference.
+    fn save_config(
+        &mut self,
+        name: &str,
+        set: impl FnOnce(&mut Config, &cosmic_config::Config) -> Result<bool, cosmic_config::Error>,
+    ) {
+        if let Some(handler) = &self.config_handler
+            && let Err(error) = set(&mut self.config, handler)
+        {
+            log::warn!("failed to save config {name:?}: {error}");
+        }
+    }
+
+    /// Remembers which command folders and sections are open.
+    fn save_commands_tree(&mut self) {
+        let (expanded, collapsed) = self.commands.tree_state();
+        if expanded != self.config.expanded_command_folders {
+            self.save_config("expanded_command_folders", |config, handler| {
+                config.set_expanded_command_folders(handler, expanded)
+            });
+        }
+        if collapsed != self.config.collapsed_command_sections {
+            self.save_config("collapsed_command_sections", |config, handler| {
+                config.set_collapsed_command_sections(handler, collapsed)
+            });
+        }
+    }
+
+    /// The composer was filled: it takes the keyboard, or the question about
+    /// replacing the draft does.
+    fn after_prepare(&mut self) -> Task<Message> {
+        self.broadcast.open = true;
+        if self.broadcast.reviewing() {
+            self.pane_model.unfocus_all_terminals();
+            return Task::none();
+        }
+        self.focus_composer()
+    }
+
+    /// The terminal the user is working in.
+    fn active_target(&self) -> Option<broadcast::Target> {
+        let tabs = self.pane_model.active()?;
+        let entity = tabs.active();
+        let id = match tabs.data::<connections::Connection>(entity) {
+            Some(connection) => connection.id,
+            None => tabs.data::<LocalTerminal>(entity)?.0,
+        };
+        self.terminal_targets().into_iter().find(|t| t.id == id)
+    }
+
+    fn commands_tree_focused(&self) -> bool {
+        self.config.show_sessions
+            && self.sessions.current_view() == sessions::panel::View::Commands
+            && self.commands.tree_focused()
+    }
+
+    fn update_commands(&mut self, message: commands::panel::Message) -> Task<Message> {
+        use commands::panel::{CommandsPanel, Message as M, Request};
+        match message {
+            M::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(
+                    action.map(Message::Commands),
+                ));
+            }
+            M::FieldFocus => {
+                self.commands.blur_tree();
+                return self.update(Message::FieldFocus);
+            }
+            _ => {}
+        }
+        let was_busy = self.commands.is_busy();
+        let had_tree = self.commands.tree_focused();
+        // A click in the editor's command field gives it the keyboard.
+        let clicked = matches!(message, M::Command(widget::text_editor::Action::Click(_)));
+        let (task, request) = self.commands.update(message);
+        let mut tasks = vec![task];
+        self.save_commands_tree();
+        if !was_busy && self.commands.is_busy() {
+            self.pane_model.unfocus_all_terminals();
+            tasks.push(widget::text_input::focus(CommandsPanel::first_field()));
+        } else if was_busy && !self.commands.is_busy() {
+            self.panel_focus = false;
+            self.pane_model.update_terminal_focus();
+            tasks.push(self.update_focus());
+        }
+        if clicked || (!had_tree && self.commands.tree_focused()) {
+            tasks.push(self.update(Message::FieldFocus));
+        }
+        match request {
+            None => {}
+            Some(Request::ShowDetails) => {
+                self.broadcast.open = true;
+                self.broadcast.show_tab(broadcast::Tab::Commands);
+            }
+            Some(Request::PrepareTerminal(command)) => {
+                if let Some(target) = self.active_target() {
+                    self.broadcast
+                        .prepare(command, broadcast::Destination::Terminal(target));
+                    tasks.push(self.after_prepare());
+                }
+            }
+            Some(Request::PrepareBroadcast(command)) => {
+                self.broadcast
+                    .prepare(command, broadcast::Destination::Selection);
+                // Its destinations are chosen in the side panel.
+                tasks.push(self.show_view(sessions::panel::View::Broadcast));
+                tasks.push(self.after_prepare());
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// Writes a reviewed command through each terminal's own input queue. The
@@ -4436,12 +4603,9 @@ impl App {
         self.broadcast.deliver(send, local_time(), |target| {
             for (_, tabs) in panes.iter() {
                 for entity in tabs.iter() {
-                    let live = tabs
-                        .data::<connections::Connection>(entity)
-                        .is_some_and(|c| {
-                            c.id == target.id && c.state == connections::State::Connected
-                        });
-                    if live && let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity) {
+                    if takes_input(tabs, entity, target.id)
+                        && let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity)
+                    {
                         return if terminal.lock().unwrap().try_input(bytes.clone()) {
                             broadcast::Outcome::Queued
                         } else {
@@ -4459,6 +4623,7 @@ impl App {
     fn modal_open(&self) -> bool {
         self.exit_prompt.is_some()
             || self.broadcast.reviewing()
+            || self.commands.is_busy()
             || self.sessions.is_busy()
             || self.shortcut_conflict.is_some()
     }
@@ -5094,6 +5259,10 @@ impl Application for App {
             &flags.config.collapsed_sections,
         );
         sessions.set_width(f32::from(flags.config.panel_width));
+        let commands = commands::panel::CommandsPanel::new(
+            &flags.config.expanded_command_folders,
+            &flags.config.collapsed_command_sections,
+        );
         let sessions_load = if flags.config.show_sessions {
             sessions.ensure_loaded()
         } else {
@@ -5284,6 +5453,7 @@ impl Application for App {
             next_connection_id: 1,
             background: HashMap::new(),
             broadcast: broadcast::Broadcast::default(),
+            commands,
         };
 
         app.set_curr_font_weights_and_stretches();
@@ -5307,11 +5477,20 @@ impl Application for App {
         if self.broadcast.reviewing() {
             return self.update_broadcast(broadcast::Message::CancelReview);
         }
+        if self.commands.cancel_pending() {
+            if !self.commands.is_busy() {
+                self.panel_focus = false;
+                self.pane_model.update_terminal_focus();
+                return self.update_focus();
+            }
+            return Task::none();
+        }
         if self.sessions.cancel_sftp_form() {
             return Task::none();
         }
-        if self.sessions.tree_focused() {
+        if self.sessions.tree_focused() || self.commands_tree_focused() {
             self.sessions.blur_tree();
+            self.commands.blur_tree();
             self.panel_focus = false;
             self.pane_model.update_terminal_focus();
             return self.update_focus();
@@ -5371,6 +5550,13 @@ impl Application for App {
         let task = self.update_message(message);
         self.sync_connection_icons();
         self.sync_broadcast();
+        if !self.commands.started()
+            && self.config.show_sessions
+            && self.sessions.current_view() == sessions::panel::View::Commands
+        {
+            let load = self.commands.start(self.sessions.store().clone());
+            return Task::batch([task, load]);
+        }
         task
     }
 
@@ -5427,6 +5613,9 @@ impl Application for App {
         }
         if let Some(dialog) = self.broadcast.dialog() {
             return Some(dialog.map(Message::Broadcast));
+        }
+        if let Some(dialog) = self.commands.dialog() {
+            return Some(dialog.map(Message::Commands));
         }
         let Some(conflict) = self.shortcut_conflict.as_ref() else {
             return self
@@ -5737,19 +5926,29 @@ impl Application for App {
                 let pending = self
                     .files_bottom_available()
                     .then(|| self.sessions.sftp_activity().map_or(0, |(_, n)| n));
-                Some(
+                let height = if maximized {
+                    self.central_height()
+                } else {
+                    self.files_height()
+                };
+                let body = if self.broadcast.tab() == broadcast::Tab::Commands {
+                    self.commands.details(width, height).map(Message::Commands)
+                } else {
                     self.broadcast
-                        .panel(
-                            &self.broadcast_targets(),
-                            pending,
-                            width,
-                            if maximized {
-                                self.central_height()
-                            } else {
-                                self.files_height()
-                            },
+                        .body(&self.terminal_targets(), width, height)
+                        .map(Message::Broadcast)
+                };
+                Some(
+                    widget::column::with_capacity(2)
+                        .push(
+                            self.broadcast
+                                .header(pending, width)
+                                .map(Message::Broadcast),
                         )
-                        .map(Message::Broadcast),
+                        .push(body)
+                        .spacing(6)
+                        .height(Length::Fill)
+                        .into(),
                 )
             } else {
                 self.sessions
@@ -5787,29 +5986,25 @@ impl Application for App {
                 .min(max);
             content = content
                 .push(
-                    widget::container(
-                        if self.sessions.current_view() == sessions::panel::View::Broadcast {
-                            let spacing = self.core().system_theme().cosmic().spacing;
-                            widget::container(
-                                self.broadcast
-                                    .sidebar(
-                                        &self.broadcast_targets(),
-                                        width,
-                                        self.core.main_window_id(),
-                                    )
-                                    .map(Message::Broadcast),
+                    widget::container(match self.sessions.current_view() {
+                        sessions::panel::View::Broadcast => self
+                            .broadcast
+                            .sidebar(&self.broadcast_targets(), width, self.core.main_window_id())
+                            .map(Message::Broadcast)
+                            .apply(side_view),
+                        sessions::panel::View::Commands => self
+                            .commands
+                            .view(width, self.core.main_window_id())
+                            .map(Message::Commands)
+                            .apply(side_view),
+                        _ => self
+                            .sessions
+                            .view(
+                                self.core.main_window_id(),
+                                sftp_docked || self.files_bottom(),
                             )
-                            .padding([spacing.space_xs, spacing.space_xs, 0, spacing.space_xs])
-                            .into()
-                        } else {
-                            self.sessions
-                                .view(
-                                    self.core.main_window_id(),
-                                    sftp_docked || self.files_bottom(),
-                                )
-                                .map(Message::Sessions)
-                        },
-                    )
+                            .map(Message::Sessions),
+                    })
                     .width(Length::Fixed(width))
                     .height(Length::Fill)
                     .class(cosmic::theme::Container::custom(design::side_panel_style)),
@@ -5882,14 +6077,14 @@ impl Application for App {
                     }
                     let nav = match &key {
                         _ if status == event::Status::Captured || !modifiers.is_empty() => None,
-                        Key::Named(Named::ArrowUp) => Some(sessions::panel::Nav::Up),
-                        Key::Named(Named::ArrowDown) => Some(sessions::panel::Nav::Down),
-                        Key::Named(Named::ArrowLeft) => Some(sessions::panel::Nav::Left),
-                        Key::Named(Named::ArrowRight) => Some(sessions::panel::Nav::Right),
-                        Key::Named(Named::Home) => Some(sessions::panel::Nav::Home),
-                        Key::Named(Named::End) => Some(sessions::panel::Nav::End),
-                        Key::Named(Named::Enter) => Some(sessions::panel::Nav::Enter),
-                        Key::Named(Named::F2) => Some(sessions::panel::Nav::Rename),
+                        Key::Named(Named::ArrowUp) => Some(tree_view::Nav::Up),
+                        Key::Named(Named::ArrowDown) => Some(tree_view::Nav::Down),
+                        Key::Named(Named::ArrowLeft) => Some(tree_view::Nav::Left),
+                        Key::Named(Named::ArrowRight) => Some(tree_view::Nav::Right),
+                        Key::Named(Named::Home) => Some(tree_view::Nav::Home),
+                        Key::Named(Named::End) => Some(tree_view::Nav::End),
+                        Key::Named(Named::Enter) => Some(tree_view::Nav::Enter),
+                        Key::Named(Named::F2) => Some(tree_view::Nav::Rename),
                         _ => None,
                     };
                     Some(match nav {
@@ -5970,6 +6165,28 @@ impl Application for App {
             },
         ])
     }
+}
+
+/// Whether this tab is terminal `id` and can receive input now.
+fn takes_input(
+    tabs: &segmented_button::SingleSelectModel,
+    entity: segmented_button::Entity,
+    id: u64,
+) -> bool {
+    match tabs.data::<connections::Connection>(entity) {
+        Some(c) => c.id == id && c.state == connections::State::Connected,
+        None => tabs
+            .data::<LocalTerminal>(entity)
+            .is_some_and(|t| t.0 == id),
+    }
+}
+
+/// Padding of a side panel view drawn by the application.
+fn side_view(view: Element<'_, Message>) -> Element<'_, Message> {
+    let spacing = cosmic::theme::active().cosmic().spacing;
+    widget::container(view)
+        .padding([spacing.space_xs, spacing.space_xs, 0, spacing.space_xs])
+        .into()
 }
 
 /// Unfocuses the widgets with the given ids, leaving every other focus alone.

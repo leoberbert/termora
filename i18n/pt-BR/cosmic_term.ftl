@@ -366,10 +366,6 @@ broadcast-targets = { $count ->
 broadcast-production-count = { $count } PROD
 broadcast-placeholder = Digite um comando...
 broadcast-hint = Ctrl+Enter para enviar
-broadcast-problem-lines = O broadcast envia uma linha por vez. Remova as quebras de linha.
-broadcast-problem-control = O texto contém caracteres de controle ou tabulações. Remova-os para enviar.
-broadcast-problem-invisible = O texto contém caracteres invisíveis que mudam sua leitura. Remova-os para enviar.
-broadcast-problem-long = O comando excede o limite de 4095 bytes de uma linha de terminal.
 broadcast-send-none = Enviar comando
 broadcast-send = { $count ->
     [one] Enviar para 1 terminal
@@ -566,3 +562,79 @@ sftp-items = { $count ->
 files-position = Gerenciador de arquivos à direita
 files-position-description = Lista compacta ao lado do terminal em vez da tabela abaixo dele
 sftp-items-filtered = { $count } de { $total } itens
+
+commands-title = Comandos
+commands-new = Novo comando
+commands-new-folder = Nova pasta
+commands-search = Buscar comandos...
+commands-all = TODOS OS COMANDOS
+commands-no-match = Nenhum comando encontrado
+commands-prepare-terminal = Preparar para terminal
+commands-prepare-broadcast = Preparar broadcast
+commands-copy = Copiar comando
+commands-copy-short = Copiar
+commands-edit-short = Editar
+commands-favorite = Adicionar aos favoritos
+commands-move = Mover para…
+commands-move-title = Mover comando
+commands-move-confirm = Mover
+commands-none-selected = Selecione um comando na barra lateral.
+commands-root = Sem pasta
+commands-edit-title = Editar comando
+commands-command = Comando
+commands-command-placeholder = Uma linha, como seria digitada no terminal
+commands-storage-note = Salvar não executa o comando. A biblioteca fica neste computador e não é um cofre: não inclua senhas, tokens ou outras credenciais.
+commands-problem-name = O nome aceita até { $limit } caracteres.
+commands-problem-description = A descrição aceita até { $limit } caracteres.
+commands-problem-taken = Já existe um item com este nome nesta pasta.
+commands-gone = O comando não existe mais.
+commands-delete-title = Excluir comando?
+commands-delete-body = “{ $name }” será removido da biblioteca. Esta ação não pode ser desfeita.
+commands-delete-folder-title = Excluir pasta?
+commands-empty-title = Nenhum comando salvo
+commands-empty-body = Guarde os comandos que você usa com frequência. Eles são revisados no compositor antes de qualquer envio.
+commands-add-examples = Adicionar exemplos
+commands-add-examples-tooltip = Cria três pastas com comandos de consulta. Revise antes de usar: a saída pode conter dados sensíveis.
+commands-example-linux = Diagnóstico Linux
+commands-example-uptime = Uptime do servidor
+commands-example-disk = Espaço em disco
+commands-example-memory = Uso de memória
+commands-example-hostname = Identificar servidor
+commands-example-processes = Processos ativos
+commands-example-pods = Listar pods
+commands-example-nodes = Listar nodes
+commands-example-network = Rede
+commands-example-addresses = Endereços de rede
+commands-example-ports = Portas em escuta
+command-problem-empty = Digite um comando.
+command-problem-lines = Só é aceita uma linha por vez. Remova as quebras de linha.
+command-problem-control = O texto contém caracteres de controle ou tabulações. Remova-os para continuar.
+command-problem-invisible = O texto contém caracteres invisíveis que mudam sua leitura. Remova-os para continuar.
+command-problem-long = O comando excede o limite de 4095 bytes de uma linha de terminal.
+composer-single = Destino:
+composer-single-unavailable = { $name } não está disponível. Nada será enviado.
+composer-local-terminal = Terminal local
+composer-use-broadcast = Usar broadcast
+composer-use-broadcast-tooltip = Envia para os terminais selecionados na visão Broadcast
+composer-replace-title = Substituir o rascunho?
+composer-replace-body = O compositor já tem um comando que não foi enviado. Ele será trocado por:
+composer-replace-keep = Manter rascunho
+composer-replace-confirm = Substituir
+commands-count = { $count ->
+    [0] nenhum comando
+    [one] 1 comando
+   *[other] { $count } comandos
+}
+commands-folder-count = { $count ->
+    [0] nenhuma pasta
+    [one] 1 pasta
+   *[other] { $count } pastas
+}
+commands-delete-folder-body = { $count ->
+    [0] A pasta “{ $name }” será excluída. Esta ação não pode ser desfeita.
+    [one] A pasta “{ $name }” e 1 comando dentro dela serão excluídos. Esta ação não pode ser desfeita.
+   *[other] A pasta “{ $name }” e { $count } comandos dentro dela serão excluídos. Esta ação não pode ser desfeita.
+}
+composer-send = Enviar para este terminal
+composer-context = Verifique se o terminal está pronto para receber comandos.
+composer-tab = Enviar comando
