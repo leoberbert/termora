@@ -911,7 +911,7 @@ import-skipped = { $count ->
     [one] { $count } ignorada
    *[other] { $count } ignoradas
 }
-import-select-shown = Selecionar todas
+import-select-shown = Selecionar todos os resultados
 import-more = … e mais { $count }; use a busca para encontrá-las.
 import-selected = { $count ->
     [one] { $count } selecionada
@@ -956,3 +956,5 @@ import-pattern = é um padrão, não um servidor
 import-match = estes blocos não são importados
 import-include = arquivos incluídos não são lidos
 import-no-host = sem endereço de servidor
+paste-cut = Só o início está visível. O texto tem { $chars } caracteres.
+paste-show-all = Mostrar tudo

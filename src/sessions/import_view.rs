@@ -31,6 +31,8 @@ pub enum ImportMessage {
     ShowSkipped(bool),
     Confirm,
     Written(Result<ImportSummary, String>),
+    /// Not written: the sessions changed meanwhile, as this shows.
+    Changed(Box<Review>),
     /// Goes to the folder that was created.
     Reveal,
     /// The search field took the focus.
@@ -142,6 +144,8 @@ impl Review {
             }
             item.duplicate = duplicate;
         }
+        // What is new comes first.
+        self.items.sort_by_key(|item| item.duplicate);
         changed
     }
 
@@ -289,10 +293,17 @@ impl Review {
             if more > 0 {
                 list = list.push(caption(fl!("import-more", count = more)));
             }
+            // What else the dialog holds: its buttons must stay in the window.
+            let mut around = 400.0;
+            if self.show_skipped && !self.skipped.is_empty() {
+                around += 120.0;
+            }
+            if self.error.is_some() {
+                around += 60.0;
+            }
             control = control.push(
                 widget::scrollable(list.padding([0, 14, 0, 0]))
-                    // Room for the rest of the dialog around it.
-                    .height(Length::Fixed((max_height - 400.0).clamp(110.0, 340.0))),
+                    .height(Length::Fixed((max_height - around).clamp(60.0, 340.0))),
             );
         }
         control = control.push_maybe(skipped_view(&self.skipped, self.show_skipped));
@@ -526,11 +537,11 @@ mod tests {
         assert_eq!(r.skipped.len(), 2);
         r.compare(&having("web", "10.0.0.1"));
         let selected: Vec<bool> = r.items.iter().map(|i| i.selected).collect();
-        assert_eq!(selected, [false, true, true]);
+        assert_eq!(selected, [true, true, false], "new ones first");
         // Without everything, empty folders stay behind.
         assert!(r.chosen().unwrap().folders.is_empty());
         // The user may want it twice.
-        r.update(&ImportMessage::Toggle(0, true));
+        r.update(&ImportMessage::Toggle(2, true));
         assert!(!r.compare(&having("web", "10.0.0.1")));
         let all = r.chosen().unwrap();
         assert_eq!((all.sessions.len(), all.folders.len()), (3, 1));

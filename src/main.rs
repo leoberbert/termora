@@ -493,6 +493,7 @@ pub enum Message {
     PasteGo,
     PasteCancel,
     PasteFocus,
+    PasteShowAll,
     PasteAsk(bool),
     PasteConfirm(bool),
     Sessions(sessions::panel::SessionsMessage),
@@ -807,17 +808,32 @@ struct PastePrompt {
     production: bool,
     text: String,
     keep_asking: bool,
+    /// The whole text is on screen, not just its start.
+    all: bool,
 }
 
-/// What a paste shows before it is sent: its first lines, with control
-/// characters made visible.
-fn paste_preview(text: &str) -> (usize, String) {
-    const SHOWN: usize = 200;
+/// A paste as it is shown before it is sent, with control characters made
+/// visible.
+struct PastePreview {
+    lines: usize,
+    text: String,
+    /// The end is missing.
+    cut: bool,
+}
+
+/// Only the start of a long text, unless `all` of it is asked for.
+fn paste_preview(text: &str, all: bool) -> PastePreview {
+    const LINES: usize = 200;
+    const BYTES: usize = 16 * 1024;
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let count = text.lines().count();
     let mut preview = String::new();
-    for line in text.lines().take(SHOWN) {
-        for c in line.chars().take(500) {
+    let mut cut = false;
+    'lines: for (index, line) in text.lines().enumerate() {
+        for c in line.chars() {
+            if !all && (index >= LINES || preview.len() >= BYTES) {
+                cut = true;
+                break 'lines;
+            }
             match c {
                 '\t' => preview.push_str("    "),
                 c if c.is_control() => preview.extend(c.escape_default()),
@@ -826,10 +842,11 @@ fn paste_preview(text: &str) -> (usize, String) {
         }
         preview.push('\n');
     }
-    if count > SHOWN {
-        preview.push('…');
+    PastePreview {
+        lines: text.lines().count(),
+        text: preview,
+        cut,
     }
-    (count, preview)
 }
 
 /// Closing this tab would interrupt something.
@@ -3427,6 +3444,7 @@ impl App {
                             production,
                             text: value,
                             keep_asking: true,
+                            all: false,
                         });
                         self.pane_model.unfocus_all_terminals();
                         // Enter must be harmless: once the dialog gave the focus
@@ -3464,6 +3482,11 @@ impl App {
             Message::PasteFocus => {
                 if self.paste_prompt.is_some() {
                     return widget::button::focus(PASTE_CANCEL_ID.clone());
+                }
+            }
+            Message::PasteShowAll => {
+                if let Some(prompt) = &mut self.paste_prompt {
+                    prompt.all = true;
                 }
             }
             Message::PasteCancel => {
@@ -5314,7 +5337,7 @@ impl App {
             ));
         }
         if let Some(prompt) = &self.paste_prompt {
-            let (count, preview) = paste_preview(&prompt.text);
+            let preview = paste_preview(&prompt.text, prompt.all);
             let mut place = widget::row::with_capacity(2)
                 .push(widget::text::heading(prompt.name.clone()))
                 .spacing(8)
@@ -5329,7 +5352,9 @@ impl App {
                 .push(place)
                 .push(
                     widget::container(widget::scrollable(
-                        widget::text::monotext(preview).width(Length::Fill),
+                        widget::text::monotext(preview.text)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
                     ))
                     .max_height(260.0)
                     .padding([6, 10])
@@ -5337,6 +5362,17 @@ impl App {
                     .class(cosmic::theme::Container::Card),
                 )
                 .spacing(10);
+            if preview.cut {
+                control = control
+                    .push(widget::text::body(fl!(
+                        "paste-cut",
+                        chars = prompt.text.chars().count()
+                    )))
+                    .push(
+                        widget::button::standard(fl!("paste-show-all"))
+                            .on_press(Message::PasteShowAll),
+                    );
+            }
             if prompt.production {
                 control = control.push(
                     widget::text::body(fl!("paste-production"))
@@ -5353,7 +5389,7 @@ impl App {
             return Some((
                 "paste",
                 widget::dialog()
-                    .title(fl!("paste-title", count = count))
+                    .title(fl!("paste-title", count = preview.lines))
                     .control(control)
                     .secondary_action(
                         widget::button::standard(fl!("cancel"))
@@ -5361,7 +5397,10 @@ impl App {
                             .id(PASTE_CANCEL_ID.clone()),
                     )
                     .primary_action(
-                        widget::button::suggested(fl!("paste")).on_press(Message::PasteGo),
+                        // On production nothing goes unseen.
+                        widget::button::suggested(fl!("paste")).on_press_maybe(
+                            (!preview.cut || !prompt.production).then_some(Message::PasteGo),
+                        ),
                     )
                     .into(),
             ));
@@ -6107,10 +6146,21 @@ impl App {
             })
             .collect();
         for (pane, entity, production) in tabs {
-            self.name_tab(pane, entity);
-            if production && let Some(tab) = self.tab_id(pane, entity) {
-                self.sessions.mark_production(tab);
+            if production {
+                // From now on, even if the session is changed back.
+                if let Some(connection) = self
+                    .pane_model
+                    .panes
+                    .get_mut(pane)
+                    .and_then(|tabs| tabs.data_mut::<connections::Connection>(entity))
+                {
+                    connection.production = true;
+                }
+                if let Some(tab) = self.tab_id(pane, entity) {
+                    self.sessions.mark_production(tab);
+                }
             }
+            self.name_tab(pane, entity);
         }
         self.show_title(self.pane_model.focused())
     }
@@ -8074,12 +8124,26 @@ mod tests {
     #[test]
     fn pasted_text_is_shown_as_it_is() {
         use super::paste_preview;
-        assert_eq!(paste_preview("a\r\nb\rc\n"), (3, "a\nb\nc\n".into()));
-        assert_eq!(paste_preview("ls\n").0, 1);
-        assert_eq!(paste_preview("a\x1b[2Jb\t|\n").1, "a\\u{1b}[2Jb    |\n");
-        let (count, preview) = paste_preview(&"x\n".repeat(1000));
-        assert_eq!(count, 1000);
-        assert!(preview.ends_with('…') && preview.len() < 1000);
+        let shown = paste_preview("a\r\nb\rc\n", false);
+        assert_eq!((shown.lines, shown.text.as_str()), (3, "a\nb\nc\n"));
+        assert!(!shown.cut);
+        assert_eq!(
+            paste_preview("a\x1b[2Jb\t|\n", false).text,
+            "a\\u{1b}[2Jb    |\n"
+        );
+    }
+
+    #[test]
+    fn a_paste_tells_what_it_leaves_out_and_can_show_it() {
+        use super::paste_preview;
+        // One line too many, and a command far to the right.
+        for text in ["x\n".repeat(201), format!("{}; rm x\n", "a".repeat(20_000))] {
+            assert!(paste_preview(&text, false).cut);
+            let whole = paste_preview(&text, true);
+            assert!(!whole.cut && whole.text == text);
+        }
+        assert!(!paste_preview(&"x\n".repeat(200), false).cut);
+        assert!(!paste_preview(&format!("{}\n", "a".repeat(600)), false).cut);
     }
 
     #[test]

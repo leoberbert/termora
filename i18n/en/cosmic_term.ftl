@@ -875,7 +875,7 @@ import-skipped = { $count ->
     [one] { $count } skipped
    *[other] { $count } skipped
 }
-import-select-shown = Select all
+import-select-shown = Select all results
 import-more = … and { $count } more; use the search to find them.
 import-selected = { $count ->
     [one] { $count } selected
@@ -920,3 +920,5 @@ import-pattern = a pattern, not a server
 import-match = these blocks are not imported
 import-include = included files are not read
 import-no-host = no server address
+paste-cut = Only the start is shown. The text has { $chars } characters.
+paste-show-all = Show everything

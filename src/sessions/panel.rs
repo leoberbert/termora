@@ -1413,24 +1413,32 @@ impl SessionsPanel {
     fn update_import(&mut self, message: ImportMessage) -> Task<cosmic::Action<Message>> {
         match (&mut self.mode, message) {
             (Mode::Importing(review), ImportMessage::Confirm) => {
-                // The sessions may have changed while this was open.
-                if review.compare(&self.catalog) {
-                    review.error = Some(fl!("import-changed"));
-                    return Task::none();
-                }
                 let Some(plan) = review.chosen().filter(|_| !review.writing) else {
                     return Task::none();
                 };
                 review.writing = true;
                 review.error = None;
-                let source = review.source.clone();
-                let work = self
-                    .store()
-                    .run(move |c| store::import_plan(c, &source, &plan));
+                let mut check = review.clone();
+                let work = self.store().run(move |c| {
+                    // Another window may have changed the sessions.
+                    if check.compare(&store::load_catalog(c)?) {
+                        check.writing = false;
+                        check.error = Some(fl!("import-changed"));
+                        return Ok(Err(check));
+                    }
+                    store::import_plan(c, &check.source, &plan).map(Ok)
+                });
                 cosmic::task::future(async move {
-                    let result = work.await.map_err(|e| e.to_string());
-                    to_app(SessionsMessage::Import(ImportMessage::Written(result)))
+                    to_app(SessionsMessage::Import(match work.await {
+                        Ok(Ok(summary)) => ImportMessage::Written(Ok(summary)),
+                        Ok(Err(review)) => ImportMessage::Changed(review),
+                        Err(error) => ImportMessage::Written(Err(error.to_string())),
+                    }))
                 })
+            }
+            (Mode::Importing(review), ImportMessage::Changed(now)) => {
+                *review = now;
+                self.reload()
             }
             (Mode::Importing(review), ImportMessage::Written(result)) => {
                 review.writing = false;
@@ -1584,6 +1592,8 @@ impl SessionsPanel {
     pub fn cancel_pending(&mut self) -> bool {
         match &mut self.mode {
             Mode::Browse => return false,
+            // It cannot be taken back halfway.
+            Mode::Importing(review) if review.writing => return true,
             // Inner questions and forms close first.
             Mode::Editing(editor) if editor.confirm_stop => {
                 editor.confirm_stop = false;
@@ -3899,8 +3909,9 @@ impl SessionsPanel {
                         .width(Length::Fixed(620.0))
                         .primary_action(review.confirm().map(SessionsMessage::Import))
                         .secondary_action(
-                            widget::button::standard(fl!("cancel"))
-                                .on_press(SessionsMessage::Cancel),
+                            widget::button::standard(fl!("cancel")).on_press_maybe(
+                                (!review.writing).then_some(SessionsMessage::Cancel),
+                            ),
                         )
                         .into(),
                 )

@@ -82,7 +82,7 @@
 - Gerenciador de arquivos por aba: cada aba tem o seu, com servidor, pasta, seleção e transferências próprios. Trocar de aba mostra o dela, ou nenhum se não foi aberto ali; ocultar vale só para aquela aba. "Arquivos (SFTP)" no menu de uma sessão usa a aba conectada a ela ou abre uma. Com painéis divididos, o gerenciador fica visível enquanto a aba dele estiver na tela.
 - Fechar uma aba com conexão SSH ativa, transferências ou um programa em execução num terminal local pede confirmação; fechar a janela também. Um shell local parado fecha direto. Sair do shell remoto com `exit` não interrompe as transferências da aba.
 - Importar e exportar: a tela lista as origens em linhas claras, e nada é gravado antes de uma prévia com as sessões novas, as que já existem (desmarcadas) e as que não podem ser importadas, com o motivo. O resultado leva à pasta criada. Exportar diz o que o backup contém e preserva o arquivo anterior se a gravação falhar.
-- Colar mais de uma linha pede confirmação e mostra o texto; pode ser desligado nas preferências, exceto em produção.
+- Colar mais de uma linha pede confirmação e mostra o texto (o que for muito longo, só depois de "Mostrar tudo", obrigatório em produção); pode ser desligado nas preferências, exceto em produção.
 - Produção: uma conexão aberta em produção continua marcada e protegida mesmo que a sessão seja reclassificada; as abas copiadas dela também.
 - Gerenciador de arquivos: não reconecta a um servidor diferente do da aba, e o limite de transferências simultâneas vale para todas as abas juntas.
 - Log da sessão: substituir um arquivo o torna legível só pelo dono; links, dispositivos e pipes são recusados.
