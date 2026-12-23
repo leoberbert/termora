@@ -137,7 +137,7 @@ Os testes de SSH, túneis e SFTP usam um `sshd` local sem privilégios, nunca `~
 
 ## Créditos
 
-O Termora deriva do [COSMIC Terminal](https://github.com/pop-os/cosmic-term), da System76, construído sobre o [alacritty\_terminal](https://docs.rs/alacritty_terminal) do projeto [Alacritty](https://github.com/alacritty/alacritty), com renderização bidirecional e ligaduras via [cosmic-text](https://github.com/pop-os/cosmic-text). O recurso `wgpu`, ativo por padrão, usa a GPU com `glyphon` e `wgpu`; se não estiver disponível, a renderização cai para `softbuffer` e `tiny-skia`. Histórico e atribuições: [docs/UPSTREAM.md](docs/UPSTREAM.md).
+O Termora é baseado no **COSMIC Terminal** e mantém dele o motor do terminal, as abas e as divisões. A emulação vem do [alacritty\_terminal](https://docs.rs/alacritty_terminal), do projeto [Alacritty](https://github.com/alacritty/alacritty), com renderização bidirecional e ligaduras via `cosmic-text`. O recurso `wgpu`, ativo por padrão, usa a GPU com `glyphon` e `wgpu`; se não estiver disponível, a renderização cai para `softbuffer` e `tiny-skia`. Histórico e atribuições: [docs/UPSTREAM.md](docs/UPSTREAM.md).
 
 Esquemas de cores podem ser importados em `Exibir → Esquemas de cores...`; há modelos na pasta [color-schemes](color-schemes).
 

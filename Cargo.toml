@@ -1,7 +1,7 @@
 [package]
 name = "termora"
 version = "1.0.0-rc.1"
-authors = ["Jeremy Soller <jeremy@system76.com>"]
+authors = ["Leonardo Berbert <leo4berbert@gmail.com>"]
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.93"
