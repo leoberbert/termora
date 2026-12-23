@@ -1,24 +1,150 @@
+<div align="center">
+
+<img src="res/icons/hicolor/256x256/apps/io.github.leoberbert.Termora.svg" alt="Termora" width="180">
+
 # Termora
 
-Terminal para Linux voltado a quem trabalha com muitos servidores: sessões SSH em pastas, gerenciador de arquivos SFTP por aba, túneis, broadcast com revisão e senhas só no chaveiro do sistema. Usa o OpenSSH instalado e importa sessões do OpenSSH, Zashterminal e SecureCRT. Deriva do COSMIC Terminal e pode conviver com ele.
+### Your terminal. Reimagined.
+**O terminal Linux para quem vive conectado em muitos servidores.**
 
-Versão atual: 1.0.0-rc.1, candidata à 1.0. Pacotes: [Arch/CachyOS e Flatpak](docs/PACKAGING.md).
+[![Rust Checks](https://github.com/leoberbert/termora/actions/workflows/rust-checks.yml/badge.svg)](https://github.com/leoberbert/termora/actions/workflows/rust-checks.yml)
+![Rust](https://img.shields.io/badge/Rust-2024-FF454E?logo=rust&logoColor=white&labelColor=11151D)
+![Wayland](https://img.shields.io/badge/Wayland%20%7C%20X11-native-A4AFBF?labelColor=11151D)
+![Linux](https://img.shields.io/badge/Linux-only-A4AFBF?logo=linux&logoColor=white&labelColor=11151D)
+![License](https://img.shields.io/badge/License-GPL--3.0--only-76E4D0?labelColor=11151D)
 
-- [Roadmap](ROADMAP.md) e [matriz de funcionalidades](docs/FEATURE_MATRIX.md)
-- [Arquitetura](docs/ARCHITECTURE.md) e [plano do gerenciador de sessões](docs/SESSIONS.md)
-- [Compilar e testar](docs/DEVELOPMENT.md) e [baseline original](docs/PERFORMANCE.md)
-- [Segurança](docs/SECURITY.md), [direção visual](docs/DESIGN_SYSTEM.md) e [mudanças](CHANGELOG.md)
-- [Histórico e atribuições](docs/UPSTREAM.md) e [licença GPL-3.0-only](LICENSE)
+<sub>OpenSSH do sistema · Senhas só no chaveiro · Sem conta · Sem telemetria · Sem Electron</sub>
 
-## COSMIC Terminal (base original)
+</div>
 
-COSMIC terminal emulator, built using [alacritty\_terminal](https://docs.rs/alacritty_terminal) that is provided by the [alacritty](https://github.com/alacritty/alacritty) project. `cosmic-term` provides bidirectional rendering and ligatures with a custom renderer based on [cosmic-text](https://github.com/pop-os/cosmic-text).
+---
 
-The `wgpu` feature, enabled by default, supports GPU rendering using `glyphon`
-and `wgpu`. If `wgpu` is not enabled or fails to initialize, then rendering falls
-back to using `softbuffer` and `tiny-skia`.
+Dezenas de servidores, um terminal por janela, senhas num arquivo de texto e um broadcast que manda o comando para onde não devia. O Termora junta tudo num lugar só, sem abrir mão da segurança.
 
-## Color Schemes
+**Termora** organiza suas sessões SSH em pastas, abre um gerenciador de arquivos SFTP por aba, cuida dos túneis e faz broadcast com revisão. A conexão é sempre do OpenSSH instalado: `known_hosts`, agente e `~/.ssh/config` continuam sob seu controle.
 
-Custom color schemes can be imported from the `View -> Color schemes...` menu item.
-You can find templates for color schemes in the [color-schemes](color-schemes) folder.
+> [!NOTE]
+> **v1.0.0-rc.1, candidata à 1.0.** Pacote Arch/CachyOS homologado; Flatpak, `.deb` e `.rpm` são gerados pelo workflow de release. Pendências da versão estável no [roadmap](ROADMAP.md).
+
+## Destaques
+
+|  |  |
+| --- | --- |
+| 🗂️ **Sessões organizadas** | Pastas e subpastas, favoritos, recentes, tags e pesquisa instantânea. Uma pasta abre todas as suas sessões de uma vez. |
+| 🔐 **SSH de verdade** | Usa o cliente OpenSSH do sistema. Host keys, agente, jump hosts e `~/.ssh/config` continuam com ele. |
+| 🔑 **Senhas no chaveiro** | Segredos só no Secret Service do sistema, nunca no banco, em argv ou em log. |
+| 📁 **SFTP por aba** | Gerenciador de arquivos sob o terminal: navegar, renomear, permissões, upload, download, fila e cancelamento. |
+| 🚇 **Túneis `-L` `-R` `-D`** | Por sessão, com prontidão confirmada pelo OpenSSH, loopback por padrão e aviso quando expostos à rede. |
+| 📡 **Broadcast com revisão** | Destinos escolhidos um a um, e confirmação a cada envio quando há servidor de produção. |
+| 📥 **Importação** | `~/.ssh/config`, Zash Terminal e SecureCRT, sempre numa pasta nova e sem senhas. |
+| 📊 **Status do host** | CPU, memória, disco e distribuição do servidor da aba ativa, pela própria conexão. |
+
+## Uso
+
+| Atalho | Ação |
+| --- | --- |
+| `Ctrl+Shift+B` | Mostrar ou ocultar o painel de sessões |
+| `Ctrl+Shift+Y` | Abrir o broadcast |
+| `Ctrl+Enter` | Enviar o comando do broadcast |
+| `F2` | Renomear a sessão selecionada na árvore |
+
+Uma sessão abre em nova aba. Na barra de atividades estão Sessões, Arquivos, Túneis, Workspaces, Histórico, Comandos salvos, Importar/exportar e Configurações.
+
+### Produção
+
+Marque uma sessão ou pasta como produção (tag ou nome com `prod`) e o Termora passa a protegê-la:
+
+| Situação | O que acontece |
+| --- | --- |
+| Broadcast com destino de produção | Confirmação a cada envio, com o texto e a lista exata de destinos |
+| Colar mais de uma linha | Confirmação antes de enviar |
+| Abas e árvore | Prefixo `PROD ·` e marcador visível, sem depender só de cor |
+
+> [!WARNING]
+> No broadcast, "Enfileirado" quer dizer aceito pela fila de entrada do terminal, não executado. Confira o resultado em cada servidor.
+
+<details>
+<summary><b>Onde ficam os dados</b></summary>
+
+| Item | Local |
+| --- | --- |
+| Sessões, histórico e comandos salvos | `~/.local/share/io.github.leoberbert.Termora/sessions.db` (SQLite, 0600) |
+| Senhas e passphrases | Chaveiro do sistema (Secret Service) |
+| Exportações e backups | JSON sem segredos, permissão 0600 |
+
+O Termora não lê nem altera os dados do COSMIC Terminal; os dois podem rodar ao mesmo tempo.
+
+</details>
+
+## Compatibilidade
+
+| Formato | Status |
+| --- | --- |
+| **Arch / CachyOS** | ✅ `PKGBUILD` homologado em contêiner limpo e exercitado em Wayland (niri) |
+| **Flatpak** | ⚠️ Gerado pelo workflow; shells, `ssh` e `sftp` rodam no host. Limites em [empacotamento](docs/PACKAGING.md#flatpak) |
+| **Debian 13+ / Ubuntu 24.04+** | ⚠️ `.deb` gerado pelo workflow |
+| **Fedora** | ⚠️ `.rpm` gerado pelo workflow |
+| AUR / Flathub | 🚧 planejado, ainda não publicado |
+| macOS / Windows | ❌ fora do escopo |
+
+Wayland e X11 são suportados. Leitor de tela ainda não funciona, porque a libcosmic não expõe a árvore de acessibilidade ([validação](docs/validation/05-release-validation.md)).
+
+## Como a senha chega ao SSH
+
+```mermaid
+flowchart LR
+    A[Abrir sessão] --> B[ssh do sistema no PTY]
+    B --> C{Pede senha?}
+    C -- não --> G[Conectado]
+    C -- sim --> D[askpass do Termora]
+    D --> E{Token de uso único e uid conferem?}
+    E -- não --> X[Recusa]
+    E -- sim --> F[Lê o chaveiro e entrega uma vez]
+    F --> G
+```
+
+A senha nunca passa por argv, banco ou log. Chave de host desconhecida pede confirmação; chave alterada é recusada sem tocar no `known_hosts`. Modelo completo e limites: [docs/SECURITY.md](docs/SECURITY.md).
+
+## Instalação
+
+```bash
+git clone https://github.com/leoberbert/termora
+cd termora
+just build-release
+sudo just install
+```
+
+Requer Linux e Rust **1.93+**. Dependências de sistema, pacotes `.deb`, `.rpm`, Arch e Flatpak: **[docs/PACKAGING.md](docs/PACKAGING.md)**. Para rodar sem instalar: `cargo run --locked --release -- --no-daemon`.
+
+## Desenvolvimento
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
+```
+
+Os testes de SSH, túneis e SFTP usam um `sshd` local sem privilégios, nunca `~/.ssh`, o chaveiro pessoal ou servidores reais. Leia [AGENTS.md](AGENTS.md), a [arquitetura](docs/ARCHITECTURE.md), o [guia de desenvolvimento](docs/DEVELOPMENT.md) e o [roadmap](ROADMAP.md) antes de contribuir.
+
+<details>
+<summary><b>Documentação</b></summary>
+
+- [Matriz de funcionalidades](docs/FEATURE_MATRIX.md) e [plano de sessões](docs/SESSIONS.md)
+- [Direção visual](docs/DESIGN_SYSTEM.md) e [desempenho](docs/PERFORMANCE.md)
+- [Decisões de arquitetura](docs/adr/) e [mudanças](CHANGELOG.md)
+
+</details>
+
+## Créditos
+
+O Termora deriva do [COSMIC Terminal](https://github.com/pop-os/cosmic-term), da System76, construído sobre o [alacritty\_terminal](https://docs.rs/alacritty_terminal) do projeto [Alacritty](https://github.com/alacritty/alacritty), com renderização bidirecional e ligaduras via [cosmic-text](https://github.com/pop-os/cosmic-text). O recurso `wgpu`, ativo por padrão, usa a GPU com `glyphon` e `wgpu`; se não estiver disponível, a renderização cai para `softbuffer` e `tiny-skia`. Histórico e atribuições: [docs/UPSTREAM.md](docs/UPSTREAM.md).
+
+Esquemas de cores podem ser importados em `Exibir → Esquemas de cores...`; há modelos na pasta [color-schemes](color-schemes).
+
+---
+
+<div align="center">
+
+GPL-3.0-only · Feito por [Leonardo Berbert](https://github.com/leoberbert)
+
+</div>
