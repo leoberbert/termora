@@ -11,6 +11,7 @@
 //! commands ([`crate::commands`]) only fills the draft.
 
 use crate::{
+    access::{Kind, access},
     commands::{Problem, check},
     connections::State,
     design, fl,
@@ -91,6 +92,8 @@ pub enum Message {
     /// Bring a terminal to the front.
     Locate(u64),
     Surface(cosmic::surface::Action<Message>),
+    /// The context menu of a row, asked for with the keyboard.
+    Actions(Option<widget::Id>, Vec<(String, Message)>),
     Filter(String),
     FieldFocus,
     Edit(Action),
@@ -570,6 +573,7 @@ impl Broadcast {
         );
         with_menu(
             row.into(),
+            false,
             vec![Some((
                 "edit-find-symbolic",
                 fl!("broadcast-locate"),
@@ -577,6 +581,7 @@ impl Broadcast {
             ))],
             window_id,
             Message::Surface,
+            Message::Actions,
         )
     }
 
@@ -821,11 +826,14 @@ impl Broadcast {
         let mut left = widget::column::with_capacity(2).push(hint).spacing(4);
         if recording {
             left = left.push(widget::tooltip(
-                widget::checkbox(self.unrecorded)
-                    .label(fl!("composer-unrecorded"))
-                    .size(14)
-                    .text_size(12)
-                    .on_toggle(Message::Unrecorded),
+                access(
+                    widget::checkbox(self.unrecorded)
+                        .label(fl!("composer-unrecorded"))
+                        .size(14)
+                        .text_size(12)
+                        .on_toggle(Message::Unrecorded),
+                    Kind::Click,
+                ),
                 widget::text::caption(fl!("composer-unrecorded-tooltip")),
                 widget::tooltip::Position::Top,
             ));

@@ -169,6 +169,19 @@ pub const ACTIVITY_BAR_WIDTH: f32 = 44.0;
 /// Grab area of the side panel's resize handle.
 pub const RESIZE_HANDLE_WIDTH: f32 = 6.0;
 
+/// The same ring libcosmic draws around its own focused buttons. A style
+/// without it leaves keyboard users unable to tell where they are.
+fn focus_ring(focused: bool, t: &cosmic::Theme) -> button::Style {
+    let mut style = button::Style::new();
+    if focused {
+        style.outline_width = 1.0;
+        style.outline_color = t.cosmic().accent.base.into();
+        style.border_width = 2.0;
+        style.border_color = Color::TRANSPARENT;
+    }
+    style
+}
+
 /// Rows of the session tree and other side panel lists: flat, a subtle
 /// hover, and a selection that does not depend on color alone (bold text is
 /// added by the caller).
@@ -179,7 +192,7 @@ pub fn list_row(selected: bool) -> theme::Button {
 /// Rows of the file table: like [`list_row`], plus a faint tone on every
 /// other row (`striped`) so long rows stay readable across columns.
 pub fn table_row(selected: bool, striped: bool) -> theme::Button {
-    let style = move |hovered: bool, pressed: bool, t: &cosmic::Theme| {
+    let style = move |focused: bool, hovered: bool, pressed: bool, t: &cosmic::Theme| {
         let c = t.cosmic();
         let container = c.primary(t.transparent);
         let background = if selected {
@@ -198,20 +211,20 @@ pub fn table_row(selected: bool, striped: bool) -> theme::Button {
             border_radius: c.corner_radii.radius_s.into(),
             text_color: Some(container.on.into()),
             icon_color: Some(container.on.into()),
-            ..button::Style::new()
+            ..focus_ring(focused, t)
         }
     };
     theme::Button::Custom {
-        active: Box::new(move |_, t| style(false, false, t)),
-        disabled: Box::new(move |t| style(false, false, t)),
-        hovered: Box::new(move |_, t| style(true, false, t)),
-        pressed: Box::new(move |_, t| style(true, true, t)),
+        active: Box::new(move |f, t| style(f, false, false, t)),
+        disabled: Box::new(move |t| style(false, false, false, t)),
+        hovered: Box::new(move |f, t| style(f, true, false, t)),
+        pressed: Box::new(move |f, t| style(f, true, true, t)),
     }
 }
 
 /// Confirms something that needs attention but destroys nothing.
 pub fn warning_button() -> theme::Button {
-    let style = |hovered: bool, t: &cosmic::Theme| {
+    let style = |focused: bool, hovered: bool, t: &cosmic::Theme| {
         let c = t.cosmic();
         let component = &c.warning_button;
         button::Style {
@@ -225,20 +238,20 @@ pub fn warning_button() -> theme::Button {
             ),
             border_radius: c.corner_radii.radius_s.into(),
             text_color: Some(component.on.into()),
-            ..button::Style::new()
+            ..focus_ring(focused, t)
         }
     };
     theme::Button::Custom {
-        active: Box::new(move |_, t| style(false, t)),
-        disabled: Box::new(move |t| style(false, t)),
-        hovered: Box::new(move |_, t| style(true, t)),
-        pressed: Box::new(move |_, t| style(true, t)),
+        active: Box::new(move |f, t| style(f, false, t)),
+        disabled: Box::new(move |t| style(false, false, t)),
+        hovered: Box::new(move |f, t| style(f, true, t)),
+        pressed: Box::new(move |f, t| style(f, true, t)),
     }
 }
 
 /// Activity bar buttons: muted icons, the active one in the accent color.
 pub fn activity_button(active: bool) -> theme::Button {
-    let style = move |hovered: bool, t: &cosmic::Theme| {
+    let style = move |focused: bool, hovered: bool, t: &cosmic::Theme| {
         let c = t.cosmic();
         let on = Color::from(c.background(t.transparent).on);
         let icon = if active {
@@ -254,14 +267,14 @@ pub fn activity_button(active: bool) -> theme::Button {
             border_radius: c.corner_radii.radius_s.into(),
             icon_color: Some(icon),
             text_color: Some(icon),
-            ..button::Style::new()
+            ..focus_ring(focused, t)
         }
     };
     theme::Button::Custom {
-        active: Box::new(move |_, t| style(false, t)),
-        disabled: Box::new(move |t| style(false, t)),
-        hovered: Box::new(move |_, t| style(true, t)),
-        pressed: Box::new(move |_, t| style(true, t)),
+        active: Box::new(move |f, t| style(f, false, t)),
+        disabled: Box::new(move |t| style(false, false, t)),
+        hovered: Box::new(move |f, t| style(f, true, t)),
+        pressed: Box::new(move |f, t| style(f, true, t)),
     }
 }
 

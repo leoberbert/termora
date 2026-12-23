@@ -7,6 +7,7 @@
 
 use super::{Entry, Filter, Outcome, Place, Retention, store};
 use crate::{
+    access::{self},
     design, fl,
     sessions::store::{Store, StoreError},
     tree_view::{
@@ -56,6 +57,8 @@ pub enum Message {
     Nav(Nav),
     Scrolled(cosmic::iced::widget::scrollable::Viewport),
     Surface(cosmic::surface::Action<Message>),
+    /// The context menu of a row, asked for with the keyboard.
+    Actions(Option<widget::Id>, Vec<(String, Message)>),
     /// Turn recording on.
     Enable,
     Copy(i64),
@@ -318,7 +321,7 @@ impl HistoryPanel {
                 self.viewport = (viewport.absolute_offset().y, viewport.bounds().height);
             }
             // Handled by the application.
-            Message::FieldFocus | Message::Surface(_) => {}
+            Message::FieldFocus | Message::Surface(_) | Message::Actions(..) => {}
             Message::Enable => return (Task::none(), Some(Request::Enable)),
             Message::Copy(id) => {
                 if let Some(entry) = self.entry(id) {
@@ -435,9 +438,8 @@ impl HistoryPanel {
         let outcomes: Vec<String> = std::iter::once(fl!("history-filter-outcome"))
             .chain(Outcome::ALL.map(outcome_label))
             .collect();
-        let places = widget::dropdown(places, place, Message::Place).width(Length::Fill);
-        let outcomes =
-            widget::dropdown(outcomes, Some(outcome), Message::Outcome).width(Length::Fill);
+        let places = access::dropdown(places, place, Length::Fill, Message::Place);
+        let outcomes = access::dropdown(outcomes, Some(outcome), Length::Fill, Message::Outcome);
         // Side by side the labels do not fit the narrowest panels.
         let filters: Element<'_, Message> = if width < 230.0 {
             widget::column::with_capacity(2)
@@ -627,7 +629,14 @@ impl HistoryPanel {
                 Message::AskDelete(id),
             )),
         ];
-        with_menu(row.into(), menu, window_id, Message::Surface)
+        with_menu(
+            row.into(),
+            false,
+            menu,
+            window_id,
+            Message::Surface,
+            Message::Actions,
+        )
     }
 
     /// Bottom panel: the selected entry, or the most recent ones.

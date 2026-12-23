@@ -155,6 +155,8 @@ move-tab-right = Mover a aba para a direita
 
 ## Sessions
 save = Salvar
+focus-panel = Alternar o foco do teclado entre terminal e painel
+row-actions = Ações
 toggle-sessions = Mostrar/ocultar painel de sessões
 sessions-title = Sessões
 sessions-create-session = Nova sessão
@@ -791,6 +793,7 @@ sftp-download-dir-missing = A pasta de downloads { $path } não existe. Escolha 
 shortcut-context-composer = No compositor de comandos
 shortcut-context-global = Em todo o aplicativo
 shortcut-context-lists = Nas listas
+shortcut-fixed-actions = Ações do item selecionado
 shortcut-fixed-cancel = Cancelar ou fechar
 shortcut-fixed-files = Mostrar arquivos SFTP
 shortcut-fixed-move = Mover a seleção

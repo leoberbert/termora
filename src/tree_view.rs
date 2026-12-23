@@ -3,7 +3,7 @@
 //! Rows, sections and keyboard steps shared by the side panel trees
 //! (sessions and saved commands).
 
-use crate::design;
+use crate::{access::with_menu_key, design};
 use cosmic::{
     Element,
     iced::{Alignment, Length, widget::text::Wrapping, window},
@@ -205,6 +205,7 @@ pub fn item<'a, M: Clone + 'static>(
     on_press: M,
     menu: Vec<MenuEntry<M>>,
     surface: fn(cosmic::surface::Action<M>) -> M,
+    actions: fn(Option<widget::Id>, Vec<(String, M)>) -> M,
 ) -> Element<'a, M> {
     let spacing = cosmic::theme::active().cosmic().spacing;
     let button = widget::button::custom(content)
@@ -228,7 +229,14 @@ pub fn item<'a, M: Clone + 'static>(
         .into(),
         None => button.into(),
     };
-    with_menu(button, menu, style.window_id, surface)
+    with_menu(
+        button,
+        style.selected,
+        menu,
+        style.window_id,
+        surface,
+        actions,
+    )
 }
 
 /// Icon, label and message; `None` is a separator.
@@ -237,10 +245,17 @@ pub type MenuEntry<M> = Option<(&'static str, String, M)>;
 /// `content` with a right-click menu; `None` entries are separators.
 pub fn with_menu<'a, M: Clone + 'static>(
     content: Element<'a, M>,
+    highlighted: bool,
     menu: Vec<MenuEntry<M>>,
     window_id: Option<window::Id>,
     surface: fn(cosmic::surface::Action<M>) -> M,
+    actions: fn(Option<widget::Id>, Vec<(String, M)>) -> M,
 ) -> Element<'a, M> {
+    let by_key: Vec<_> = menu
+        .iter()
+        .flatten()
+        .map(|(_, label, message)| (label.clone(), message.clone()))
+        .collect();
     let last = menu.len().saturating_sub(1);
     let items = menu
         .into_iter()
@@ -270,7 +285,10 @@ pub fn with_menu<'a, M: Clone + 'static>(
     if let Some(window_id) = window_id {
         context = context.window_id(window_id);
     }
-    context.into()
+    with_menu_key(highlighted, context, move |row| {
+        actions(row, by_key.clone())
+    })
+    .into()
 }
 
 pub fn muted_icon<'a, M: 'static>(name: &'static str) -> Element<'a, M> {

@@ -91,6 +91,7 @@ pub enum KeyBindAction {
     TabMoveRight,
     ToggleBroadcast,
     ToggleFullscreen,
+    FocusPanel,
     ToggleSessions,
     WindowClose,
     WindowNew,
@@ -135,6 +136,7 @@ impl KeyBindAction {
             Self::TabMoveRight => Some(Action::TabMoveRight),
             Self::ToggleFullscreen => Some(Action::ToggleFullscreen),
             Self::ToggleBroadcast => Some(Action::ToggleBroadcast),
+            Self::FocusPanel => Some(Action::FocusPanel),
             Self::ToggleSessions => Some(Action::ToggleSessions),
             Self::WindowClose => Some(Action::WindowClose),
             Self::WindowNew => Some(Action::WindowNew),
@@ -300,6 +302,7 @@ pub fn action_label(action: KeyBindAction) -> String {
         KeyBindAction::TabMoveRight => fl!("move-tab-right"),
         KeyBindAction::ToggleFullscreen => fl!("toggle-fullscreen"),
         KeyBindAction::ToggleBroadcast => fl!("toggle-broadcast"),
+        KeyBindAction::FocusPanel => fl!("focus-panel"),
         KeyBindAction::ToggleSessions => fl!("toggle-sessions"),
         KeyBindAction::WindowClose => fl!("close-window"),
         KeyBindAction::WindowNew => fl!("new-window"),
@@ -365,6 +368,7 @@ pub fn shortcut_groups() -> Vec<ShortcutGroup> {
             KeyBindAction::WindowNew,
             KeyBindAction::WindowClose,
             KeyBindAction::ToggleFullscreen,
+            KeyBindAction::FocusPanel,
             KeyBindAction::ToggleSessions,
             KeyBindAction::ToggleBroadcast,
             KeyBindAction::Settings,
@@ -441,6 +445,12 @@ pub fn fixed_shortcuts() -> Vec<FixedShortcut> {
         ),
         fixed(fl!("shortcut-fixed-open"), lists(), &[], &["Enter"]),
         fixed(fl!("shortcut-fixed-rename"), lists(), &[], &["F2"]),
+        fixed(
+            fl!("shortcut-fixed-actions"),
+            lists(),
+            &[ModifierName::Shift],
+            &["F10"],
+        ),
         fixed(
             fl!("shortcut-fixed-move"),
             lists(),
@@ -572,6 +582,7 @@ fn fallback_shortcuts() -> Shortcuts {
     bind!([Ctrl, Shift], "W", TabClose);
     bind!([Ctrl], ",", Settings);
     bind!([], "F11", ToggleFullscreen);
+    bind!([Ctrl, Shift], "G", FocusPanel);
     bind!([Ctrl, Shift], "B", ToggleSessions);
     bind!([Ctrl, Shift], "Y", ToggleBroadcast);
 

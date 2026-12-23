@@ -61,6 +61,7 @@ use icon_cache::IconCache;
 mod icon_cache;
 
 use key_bind::key_binds;
+mod access;
 mod key_bind;
 mod keyring;
 
@@ -86,6 +87,7 @@ mod terminal;
 
 use terminal_box::terminal_box;
 
+use crate::access::{Kind, access};
 use crate::dnd::DndDrop;
 use crate::menu::MenuState;
 mod terminal_box;
@@ -319,6 +321,7 @@ pub enum Action {
     TabMoveLeft,
     TabMoveRight,
     ToggleFullscreen,
+    FocusPanel,
     ToggleSessions,
     ToggleBroadcast,
     WindowClose,
@@ -378,6 +381,7 @@ impl Action {
             Self::TabMoveLeft => Message::TabMoveLeft,
             Self::TabMoveRight => Message::TabMoveRight,
             Self::ToggleFullscreen => Message::ToggleFullscreen,
+            Self::FocusPanel => Message::FocusPanel,
             Self::ToggleSessions => Message::ToggleSessions,
             Self::ToggleBroadcast => Message::BroadcastToggle,
             Self::WindowClose => Message::WindowClose,
@@ -463,6 +467,12 @@ pub enum Message {
     PastePrimary(Option<segmented_button::Entity>),
     PasteValue(Option<segmented_button::Entity>, String),
     Sessions(sessions::panel::SessionsMessage),
+    KeyboardNav(cosmic::keyboard_nav::Action),
+    /// Moves the keyboard between the terminal and the rest of the window.
+    FocusPanel,
+    RowActions(Option<widget::Id>, Vec<(String, Message)>),
+    RowAction(usize),
+    RowActionsClose,
     ToggleSessions,
     /// Activity bar: show a side panel view (or hide the panel if it is shown).
     Activity(sessions::panel::View),
@@ -695,6 +705,10 @@ pub struct App {
     /// the same place.
     settings_scroll: f32,
     restore_prompt: Option<settings::Restore>,
+    /// Context menu of a panel row, opened with the keyboard.
+    row_actions: Option<Vec<(String, Message)>>,
+    /// The row it was opened from, which gets the keyboard back.
+    row_focus: Option<widget::Id>,
     /// Connections waiting for the keyring.
     keyring_waits: Vec<keyring::Wait>,
     keyring_notice: Option<keyring::Notice>,
@@ -1458,9 +1472,10 @@ impl App {
                         .add(
                             //TODO: rename to color-scheme-dark?
                             widget::settings::item::builder(fl!("syntax-dark")).control(
-                                widget::dropdown::popup_dropdown(
+                                access::dropdown(
                                     &self.theme_names_dark,
                                     dark_selected,
+                                    Length::Shrink,
                                     move |theme_i| {
                                         Message::ProfileSyntaxTheme(
                                             profile_id,
@@ -1468,18 +1483,16 @@ impl App {
                                             theme_i,
                                         )
                                     },
-                                    self.core.main_window_id().unwrap_or(window::Id::RESERVED),
-                                    Message::Surface,
-                                    |a| a,
                                 ),
                             ),
                         )
                         .add(
                             //TODO: rename to color-scheme-light?
                             widget::settings::item::builder(fl!("syntax-light")).control(
-                                widget::dropdown(
+                                access::dropdown(
                                     &self.theme_names_light,
                                     light_selected,
+                                    Length::Shrink,
                                     move |theme_i| {
                                         Message::ProfileSyntaxTheme(
                                             profile_id,
@@ -1492,10 +1505,10 @@ impl App {
                         )
                         .add(
                             widget::settings::item::builder(fl!("make-default")).control(
-                                widget::toggler(
+                                access::toggler(
                                     self.get_default_profile().is_some_and(|p| p == profile_id),
-                                )
-                                .on_toggle(move |t| Message::UpdateDefaultProfile((t, profile_id))),
+                                    move |t| Message::UpdateDefaultProfile((t, profile_id)),
+                                ),
                             ),
                         )
                         .add(
@@ -1507,9 +1520,10 @@ impl App {
                                 .spacing(space_xxxs)
                                 .into(),
                                 widget::space::horizontal().into(),
-                                widget::toggler(profile.drain_on_exit)
-                                    .on_toggle(move |t| Message::ProfileHold(profile_id, t))
-                                    .into(),
+                                access::toggler(profile.drain_on_exit, move |t| {
+                                    Message::ProfileHold(profile_id, t)
+                                })
+                                .into(),
                             ])
                             .align_y(Alignment::Center)
                             .padding([0, space_s]),
@@ -1718,7 +1732,9 @@ impl App {
             let button = widget::button::custom(widget::icon::from_name(icon).size(20))
                 .on_press(message)
                 .padding(8)
-                .class(design::activity_button(selected));
+                .class(design::activity_button(selected))
+                .id(activity_id(icon));
+            let button = button;
             widget::row::with_capacity(2)
                 .push(indicator)
                 .push(widget::tooltip(
@@ -3089,8 +3105,7 @@ impl App {
                     tasks.push(self.update(Message::FieldFocus));
                     tasks.push(widget::text_input::focus(self.sessions.first_field()));
                 } else if was_busy && !self.sessions.is_busy() && requests.is_empty() {
-                    self.keyboard_to_terminal();
-                    tasks.push(self.update_focus());
+                    tasks.push(self.leave_dialog());
                 }
                 if reload && self.commands.started() {
                     let store = self.sessions.store().clone();
@@ -3664,6 +3679,39 @@ impl App {
                 config_set!(download_dir, dir);
                 return self.apply_transfer_settings();
             }
+            Message::RowActions(row, actions) => {
+                // A focused row wins over the highlighted one.
+                if row.is_some() || self.row_actions.is_none() {
+                    self.row_actions = Some(actions);
+                    self.row_focus = row;
+                }
+            }
+            Message::RowAction(index) => {
+                let action = self
+                    .row_actions
+                    .take()
+                    .and_then(|mut actions| (index < actions.len()).then(|| actions.remove(index)));
+                if let Some((_, message)) = action {
+                    return self.update(message);
+                }
+            }
+            Message::RowActionsClose => self.row_actions = None,
+            Message::KeyboardNav(action) => {
+                use cosmic::keyboard_nav::Action;
+                return match action {
+                    Action::FocusNext | Action::FocusPrevious => {
+                        let step = access::TabStep::new(
+                            self.terminal_ids.values().cloned().collect(),
+                            action == Action::FocusPrevious,
+                        );
+                        iced::runtime::task::effect(iced::runtime::Action::widget(step))
+                    }
+                    Action::Escape => self.on_escape(),
+                    Action::Search => self.on_search(),
+                    Action::Fullscreen => self.core.toggle_maximize(None),
+                };
+            }
+            Message::FocusPanel => return self.focus_panel(),
             Message::AskRestore(what) => self.restore_prompt = Some(what),
             Message::RestoreCancel => {
                 self.restore_prompt = None;
@@ -4265,6 +4313,7 @@ impl App {
                     action.map(Message::Broadcast),
                 ));
             }
+            M::Actions(row, actions) => return row_actions(row, actions, Message::Broadcast),
             M::Filter(filter) => self.broadcast.set_filter(filter),
             M::FieldFocus => return self.update(Message::FieldFocus),
             M::Edit(action) => {
@@ -4441,6 +4490,7 @@ impl App {
                     action.map(Message::Commands),
                 ));
             }
+            M::Actions(row, actions) => return row_actions(row, actions, Message::Commands),
             M::FieldFocus => {
                 self.commands.blur_tree();
                 return self.update(Message::FieldFocus);
@@ -4459,8 +4509,7 @@ impl App {
             tasks.push(self.update(Message::FieldFocus));
             tasks.push(widget::text_input::focus(CommandsPanel::first_field()));
         } else if was_busy && !self.commands.is_busy() {
-            self.keyboard_to_terminal();
-            tasks.push(self.update_focus());
+            tasks.push(self.leave_dialog());
         }
         if clicked || (!had_tree && self.commands.tree_focused()) {
             tasks.push(self.update(Message::FieldFocus));
@@ -4555,6 +4604,7 @@ impl App {
                     action.map(Message::History),
                 ));
             }
+            M::Actions(row, actions) => return row_actions(row, actions, Message::History),
             M::FieldFocus => {
                 self.history.blur();
                 return self.update(Message::FieldFocus);
@@ -4568,8 +4618,7 @@ impl App {
         if !was_asking && self.history.asking() {
             self.pane_model.unfocus_all_terminals();
         } else if was_asking && !self.history.asking() {
-            self.keyboard_to_terminal();
-            tasks.push(self.update_focus());
+            tasks.push(self.leave_dialog());
         }
         if !had_focus && self.history.focused() {
             tasks.push(self.update(Message::FieldFocus));
@@ -4600,6 +4649,145 @@ impl App {
 
     /// A dialog owns the keyboard: neither the terminals nor the application
     /// shortcuts may react to it.
+    /// The dialog on top, with a name that tells it from the one it replaces.
+    fn current_dialog(&self) -> Option<(&'static str, Element<'_, Message>)> {
+        if self.exit_prompt.is_some() {
+            let mut body = Vec::with_capacity(2);
+            if self.sessions.tunnels_running() {
+                body.push(fl!("exit-tunnels-body"));
+            }
+            let transfers = self.sessions.sftp_activity().map_or(0, |(_, n)| n);
+            if transfers > 0 {
+                body.push(fl!("exit-transfers-body", count = transfers));
+            }
+            return Some((
+                "exit",
+                widget::dialog()
+                    .title(fl!("exit-tunnels-title"))
+                    .body(body.join("\n\n"))
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::ExitCancel),
+                    )
+                    .primary_action(
+                        widget::button::destructive(fl!("exit-tunnels-confirm"))
+                            .on_press(Message::ExitConfirm),
+                    )
+                    .into(),
+            ));
+        }
+        if let Some(prompt) = &self.reconnect_prompt {
+            return Some((
+                "reconnect",
+                widget::dialog()
+                    .title(fl!("reconnect-changed-title"))
+                    .body(fl!(
+                        "reconnect-changed-body",
+                        from = prompt.from.as_str(),
+                        to = prompt.to.as_str()
+                    ))
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::ReconnectCancel),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("reconnect-changed-confirm"))
+                            .on_press(Message::ReconnectConfirm),
+                    )
+                    .into(),
+            ));
+        }
+        if let Some(actions) = &self.row_actions {
+            let mut list = widget::column::with_capacity(actions.len()).spacing(4);
+            for (index, (label, _)) in actions.iter().enumerate() {
+                list = list.push(
+                    widget::button::custom(widget::text::body(label.clone()))
+                        .on_press(Message::RowAction(index))
+                        .padding([6, 12])
+                        .width(Length::Fill)
+                        .class(design::list_row(false)),
+                );
+            }
+            return Some((
+                "actions",
+                widget::dialog()
+                    .title(fl!("row-actions"))
+                    .control(list)
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::RowActionsClose),
+                    )
+                    .into(),
+            ));
+        }
+        if let Some(notice) = &self.keyring_notice {
+            return Some(("keyring", self.keyring_dialog(notice)));
+        }
+        if let Some(dialog) = self.broadcast.dialog() {
+            return Some(("broadcast", dialog.map(Message::Broadcast)));
+        }
+        if let Some(dialog) = self.commands.dialog() {
+            return Some((self.commands.dialog_name(), dialog.map(Message::Commands)));
+        }
+        if let Some(dialog) = self.history.dialog() {
+            return Some(("history", dialog.map(Message::History)));
+        }
+        if let Some(what) = self.restore_prompt {
+            return Some(("restore", self.restore_dialog(what)));
+        }
+        let Some(conflict) = self.shortcut_conflict.as_ref() else {
+            if self.settings_open {
+                return Some(("settings", self.settings_dialog()));
+            }
+            return self
+                .sessions
+                .dialog(self.window_height)
+                .map(|dialog| (self.sessions.dialog_name(), dialog.map(Message::Sessions)));
+        };
+        let binding = shortcuts::binding_display(&conflict.binding);
+        let existing = shortcuts::action_label(conflict.existing_action);
+        let new_action = shortcuts::action_label(conflict.new_action);
+        let body = fl!(
+            "shortcut-replace-body",
+            binding = binding.as_str(),
+            existing = existing.as_str(),
+            new_action = new_action.as_str()
+        );
+
+        Some((
+            "shortcut",
+            widget::dialog()
+                .title(fl!("shortcut-replace-title"))
+                .body(body)
+                .primary_action(
+                    widget::button::suggested(fl!("replace"))
+                        .on_press(Message::ShortcutConflictReplace),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel"))
+                        .on_press(Message::ShortcutConflictCancel),
+                )
+                .into(),
+        ))
+    }
+
+    /// Tab never leaves the terminal, so this is the way out of it and back.
+    fn focus_panel(&mut self) -> Task<Message> {
+        if self.modal_open() || self.context_open() {
+            return Task::none();
+        }
+        if self.panel_focus {
+            self.keyboard_to_terminal();
+            return self.update_focus();
+        }
+        let show = if self.config.show_sessions {
+            Task::none()
+        } else {
+            self.update(Message::ToggleSessions)
+        };
+        let unfocus = self.update(Message::FieldFocus);
+        show.chain(unfocus).chain(widget::button::focus(activity_id(
+            self.sessions.current_view().icon(),
+        )))
+    }
+
     fn modal_open(&self) -> bool {
         self.prompt_open()
             || self.commands.is_busy()
@@ -4616,6 +4804,7 @@ impl App {
             || self.keyring_notice.is_some()
             || self.shortcut_conflict.is_some()
             || self.restore_prompt.is_some()
+            || self.row_actions.is_some()
     }
 
     fn handle_panel_request(&mut self, request: sessions::panel::Request) -> Task<Message> {
@@ -5038,10 +5227,23 @@ impl App {
         self.sessions_tree_focused() || self.commands_tree_focused() || self.history_focused()
     }
 
+    /// Gives the keyboard back once a dialog closed: to the row whose actions
+    /// opened it, otherwise to the terminal.
+    fn leave_dialog(&mut self) -> Task<Message> {
+        if let Some(row) = self.row_focus.take().filter(|_| self.config.show_sessions) {
+            return self
+                .update(Message::FieldFocus)
+                .chain(widget::button::focus(row));
+        }
+        self.keyboard_to_terminal();
+        self.update_focus()
+    }
+
     /// The focused pane's terminal gets the keyboard back: no field or list
     /// claims it any more.
     fn keyboard_to_terminal(&mut self) {
         self.panel_focus = false;
+        self.row_focus = None;
         self.sessions.blur_tree();
         self.commands.blur_tree();
         self.history.blur();
@@ -5415,6 +5617,8 @@ impl Application for App {
 
     /// Creates the application, and optionally emits command on initialize.
     fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        // Tab is handled here, see [`access::TabStep`].
+        core.set_keyboard_nav(false);
         core.window.content_container = false;
         core.window.show_headerbar = flags.config.show_headerbar;
         // The sessions panel is opt-in; the choice is remembered.
@@ -5627,6 +5831,8 @@ impl Application for App {
             settings_scroll_id: widget::Id::unique(),
             settings_scroll: 0.0,
             restore_prompt: None,
+            row_actions: None,
+            row_focus: None,
             keyring_waits: Vec::new(),
             keyring_notice: None,
             shortcut_error: None,
@@ -5653,8 +5859,15 @@ impl Application for App {
 
     //TODO: currently the first escape unfocuses, and the second calls this function
     fn on_escape(&mut self) -> Task<Message> {
+        // Escape comes from any window, and the file picker closes itself.
+        if self.dialog_opt.is_some() {
+            return Task::none();
+        }
         if self.exit_prompt.is_some() {
             return self.update(Message::ExitCancel);
+        }
+        if self.row_actions.take().is_some() {
+            return Task::none();
         }
         if self.reconnect_prompt.is_some() {
             return self.update(Message::ReconnectCancel);
@@ -5666,8 +5879,7 @@ impl Application for App {
             return self.update_broadcast(broadcast::Message::CancelReview);
         }
         if self.history.cancel() {
-            self.keyboard_to_terminal();
-            return self.update_focus();
+            return self.leave_dialog();
         }
         if self.shortcut_conflict.take().is_some() || self.restore_prompt.take().is_some() {
             return self.settings_scroll_to(self.settings_scroll);
@@ -5684,8 +5896,7 @@ impl Application for App {
         }
         if self.commands.cancel_pending() {
             if !self.commands.is_busy() {
-                self.keyboard_to_terminal();
-                return self.update_focus();
+                return self.leave_dialog();
             }
             return Task::none();
         }
@@ -5704,8 +5915,7 @@ impl Application for App {
                 // Only the discard question changed; the editor stays.
                 return Task::none();
             }
-            self.keyboard_to_terminal();
-            return self.update_focus();
+            return self.leave_dialog();
         }
         if self.core.show_context() {
             return self.close_context();
@@ -5758,96 +5968,8 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        if self.exit_prompt.is_some() {
-            let mut body = Vec::with_capacity(2);
-            if self.sessions.tunnels_running() {
-                body.push(fl!("exit-tunnels-body"));
-            }
-            let transfers = self.sessions.sftp_activity().map_or(0, |(_, n)| n);
-            if transfers > 0 {
-                body.push(fl!("exit-transfers-body", count = transfers));
-            }
-            return Some(
-                widget::dialog()
-                    .title(fl!("exit-tunnels-title"))
-                    .body(body.join("\n\n"))
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::ExitCancel),
-                    )
-                    .primary_action(
-                        widget::button::destructive(fl!("exit-tunnels-confirm"))
-                            .on_press(Message::ExitConfirm),
-                    )
-                    .into(),
-            );
-        }
-        if let Some(prompt) = &self.reconnect_prompt {
-            return Some(
-                widget::dialog()
-                    .title(fl!("reconnect-changed-title"))
-                    .body(fl!(
-                        "reconnect-changed-body",
-                        from = prompt.from.as_str(),
-                        to = prompt.to.as_str()
-                    ))
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::ReconnectCancel),
-                    )
-                    .primary_action(
-                        widget::button::suggested(fl!("reconnect-changed-confirm"))
-                            .on_press(Message::ReconnectConfirm),
-                    )
-                    .into(),
-            );
-        }
-        if let Some(notice) = &self.keyring_notice {
-            return Some(self.keyring_dialog(notice));
-        }
-        if let Some(dialog) = self.broadcast.dialog() {
-            return Some(dialog.map(Message::Broadcast));
-        }
-        if let Some(dialog) = self.commands.dialog() {
-            return Some(dialog.map(Message::Commands));
-        }
-        if let Some(dialog) = self.history.dialog() {
-            return Some(dialog.map(Message::History));
-        }
-        if let Some(what) = self.restore_prompt {
-            return Some(self.restore_dialog(what));
-        }
-        let Some(conflict) = self.shortcut_conflict.as_ref() else {
-            if self.settings_open {
-                return Some(self.settings_dialog());
-            }
-            return self
-                .sessions
-                .dialog(self.window_height)
-                .map(|dialog| dialog.map(Message::Sessions));
-        };
-        let binding = shortcuts::binding_display(&conflict.binding);
-        let existing = shortcuts::action_label(conflict.existing_action);
-        let new_action = shortcuts::action_label(conflict.new_action);
-        let body = fl!(
-            "shortcut-replace-body",
-            binding = binding.as_str(),
-            existing = existing.as_str(),
-            new_action = new_action.as_str()
-        );
-
-        Some(
-            widget::dialog()
-                .title(fl!("shortcut-replace-title"))
-                .body(body)
-                .primary_action(
-                    widget::button::suggested(fl!("replace"))
-                        .on_press(Message::ShortcutConflictReplace),
-                )
-                .secondary_action(
-                    widget::button::standard(fl!("cancel"))
-                        .on_press(Message::ShortcutConflictCancel),
-                )
-                .into(),
-        )
+        let (name, dialog) = self.current_dialog()?;
+        Some(access(dialog, Kind::Dialog(name)).into())
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -6296,6 +6418,7 @@ impl Application for App {
         struct ConnectionEventSubscription;
 
         Subscription::batch([
+            cosmic::keyboard_nav::subscription().map(Message::KeyboardNav),
             event::listen_with(|event, status, window_id| {
                 let message = match event {
                     Event::Keyboard(KeyEvent::KeyPressed {
@@ -6500,6 +6623,25 @@ fn pane_border(cosmic: &cosmic_theme::Theme, transparent: bool, show: bool) -> i
     } else {
         iced::Border::default()
     }
+}
+
+/// Asks the application to show the actions of a panel row in a dialog.
+fn row_actions<M: 'static>(
+    row: Option<widget::Id>,
+    actions: Vec<(String, M)>,
+    to_app: fn(M) -> Message,
+) -> Task<Message> {
+    let actions = actions
+        .into_iter()
+        .map(|(label, message)| (label, to_app(message)))
+        .collect();
+    cosmic::task::message(cosmic::Action::App(Message::RowActions(row, actions)))
+}
+
+/// An activity bar button, told apart by its icon. Fixed ids: one that moved
+/// with the selection would stay with the button that had it first.
+fn activity_id(icon: &'static str) -> widget::Id {
+    widget::Id::new(icon)
 }
 
 /// An icon-only button with its name as a tooltip.

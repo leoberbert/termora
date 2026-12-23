@@ -63,3 +63,9 @@
   - Corrigido: uma queda deixava a fila prosseguir por outra conexão; respostas atrasadas de um servidor podiam aparecer no gerenciador de outro; um nome de arquivo com quebra de linha podia executar comandos; renomear podia substituir um arquivo criado depois da listagem.
   - Túneis: um jump host definido em `~/.ssh/config` não faz mais o túnel aparecer ativo antes da hora. Mensagens próprias para chave de host desconhecida, chave alterada e falha do servidor intermediário.
   - Corrigido: atalhos digitados no seletor de arquivos agiam na janela do Termora.
+- Homologação 05C, Wayland e teclado (ver [validação](docs/validation/05-release-validation.md)).
+  - Todo controle dos painéis e das Configurações pode ser alcançado com Tab e mostra o foco, com a lista rolando até ele; interruptores respondem a Espaço e Enter, listas suspensas às setas.
+  - Ctrl+Shift+G alterna o teclado entre o terminal e o painel (configurável). Shift+F10 ou a tecla Menu mostra as ações da linha selecionada.
+  - Diálogos abrem com o foco dentro deles; exclusões e envios para produção começam em Cancelar. Ao fechar, o foco volta para a linha de origem.
+  - Corrigido: Esc no seletor de arquivos também fechava as Configurações.
+  - Leitores de tela ainda não funcionam: depende de uma mudança na libcosmic ([#1569](https://github.com/pop-os/libcosmic/issues/1569)).

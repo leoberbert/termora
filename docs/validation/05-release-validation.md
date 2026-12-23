@@ -151,6 +151,88 @@ Perfis de 100 ms e 300 ms sem perda: túnel ativo em 0,9 s e 2,5 s, já responde
 
 130 testes unitários e 11 de ponta a ponta aprovados (6 e 2 novos); `cargo fmt --check` e `cargo clippy -D warnings` limpos.
 
-## 05C e 05D
+## 05C — Wayland, teclado, leitor de tela e desempenho
 
-NOT RUN.
+### Ambientes Wayland
+
+O Termora rodou sem `DISPLAY`. Entrada de teclado e mouse injetada na VM ou no display do compositor.
+
+| Ambiente | Alcance |
+|---|---|
+| GNOME Shell 50.1, Ubuntu 26.04 (VM) | Sessão gráfica completa |
+| KWin 6.6.7 | Só o compositor, aninhado; não é uma sessão Plasma |
+| niri 26.04, CachyOS | O compositor usado na sessão do sistema prioritário, aninhado e isolado; versão final do código |
+| cosmic-comp 1.12.0 | Só o compositor, em contêiner e sem XWayland; não é uma sessão COSMIC |
+
+| ID | niri (CachyOS) | GNOME | KWin | COSMIC |
+|---|---|---|---|---|
+| C01 Abrir e fechar | PASS | PASS | PASS | PASS |
+| C02 Foco em abas e divisões | PASS | PASS | PASS | PASS |
+| C03 Redimensionar | PASS, com SSH aberto | PASS (por mudança de resolução) | NOT RUN | NOT RUN |
+| C04 Maximizar e restaurar | PASS (só maximizar) | PASS | PASS (só maximizar) | PASS |
+| C05 Copiar e colar | PASS (entre aplicativos) | PASS | NOT RUN | NOT RUN |
+| C06 Seletor: abrir e cancelar | PASS | PASS | PASS | PASS |
+| C06 Seletor: escolher um arquivo | PASS (envio SFTP, hash igual) | NOT RUN | NOT RUN | NOT RUN |
+| C07 Diálogos sem vazar teclas | PASS | PASS | PASS | PASS |
+| C08 Alternar aplicativos | PASS | NOT RUN | NOT RUN | NOT RUN |
+| C09 Escala 100, 125, 150 e 200% | PASS | PASS | NOT RUN | NOT RUN |
+| C10 800×600 | PASS | PASS | NOT RUN | NOT RUN |
+| C11 Troca de tema com SSH aberto | PASS | PASS | NOT RUN | NOT RUN |
+| C12 Menus de contexto | PASS | PASS | NOT RUN | PASS |
+
+Hyprland: NOT RUN. X11 é o display dos demais testes desta validação.
+
+### Teclado
+
+| Cenário | Resultado | Evidência |
+|---|---|---|
+| Foco visível | PASS | Botões, linhas, listas e interruptores nos temas Graphite, Obsidian, Carbon e Paper |
+| Sair do terminal e voltar | PASS | Ctrl+Shift+G |
+| Ações de uma linha | PASS | Shift+F10 abre as mesmas ações do menu de contexto |
+| Confirmação sensível | PASS | O foco começa em Cancelar; Enter não exclui nem envia |
+| Confirmação de produção | PASS | Um segundo Ctrl+Enter não a contorna |
+| Tab entre os painéis | PASS | Alcança o painel lateral e o inferior; no terminal, Tab continua sendo do shell |
+| Rolagem até o foco | PASS | A lista acompanha uma linha fora da área visível |
+| Foco depois de fechar | PASS | Volta à linha que abriu o diálogo, ou ao terminal |
+
+A ordem do Tab e a rolagem até o foco vieram depois da rodada em GNOME, KWin e COSMIC; foram conferidas no niri.
+
+### Leitor de tela (C13–C21): BLOCKED
+
+Não aprovado. Com o Orca 50.2 ativo no Ubuntu 26.04 e a acessibilidade da libcosmic ligada, o Termora aparece como uma janela vazia: a libcosmic monta os nós, mas não os envia ao sistema (`a11y_nodes` não é chamada fora dos widgets, inclusive na versão atual do iced da System76). Além disso, o at-spi2-core 2.62 removeu a propriedade que ela usa para saber que há um leitor de tela. Relatado em [libcosmic #1569](https://github.com/pop-os/libcosmic/issues/1569). Resolver exige mudança na libcosmic. O recurso continua desligado, porque hoje não traz benefício.
+
+### Desempenho
+
+Ver [medições](../PERFORMANCE.md).
+
+| ID | Resultado |
+|---|---|
+| C22, C23 Abertura | PASS, sem separar partida fria e quente |
+| C24 Um terminal ocioso | PASS |
+| C25, C28 20 SSH, cinco ciclos | PASS |
+| C26 50 terminais locais | PASS |
+| C27 Saída contínua por 10 min | PASS |
+| C31 Histórico de 1, 10 e 100 mil linhas | PASS |
+| C32 1.000 sessões | PASS |
+| C34 Repouso por 30 min | PASS |
+| C29 Quatro transferências SFTP | PASS: 4 × 400 MiB em 5,5 s, com tráfego no túnel; hashes iguais |
+| C30 Túnel com tráfego contínuo por 10 min | PASS: 944 downloads de 200 MB, nenhuma falha |
+| C33 1.000 comandos no histórico | PASS |
+
+### Defeitos encontrados e corrigidos
+
+1. O foco do teclado não aparecia em linhas de lista nem na barra de atividades.
+2. Interruptores, listas suspensas, caixas de seleção, opções e o controle de opacidade não recebiam foco.
+3. Não havia como sair do terminal sem o mouse, nem abrir as ações de uma linha.
+4. Um diálogo abria sem foco, e Enter podia acionar o controle atrás dele.
+5. O Tab parava no terminal, e o painel inferior ficava fora de alcance.
+6. Esc no seletor de arquivos também fechava as Configurações.
+7. O Tab levava o foco a uma linha fora da área visível sem rolar a lista.
+
+### Verificação automatizada
+
+133 testes unitários e 11 de ponta a ponta aprovados; `cargo fmt --check` e `cargo clippy -D warnings` limpos.
+
+## 05D
+
+NOT RUN. Prioridade: CachyOS/Arch com pacote nativo e Flatpak para as demais distribuições. Regressão em outras distribuições antes de cada versão, não a cada etapa.

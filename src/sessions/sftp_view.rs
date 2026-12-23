@@ -15,7 +15,8 @@ use crate::{
         sftp::{self, Entry},
         ssh::SshTarget,
     },
-    fl,
+    fl, row_actions,
+    tree_view::with_menu,
 };
 use cosmic::{
     Element, Task,
@@ -96,6 +97,8 @@ pub enum SftpMessage {
     ShowBroadcast,
     Close,
     Surface(cosmic::surface::Action<SftpMessage>),
+    /// The context menu of a row, asked for with the keyboard.
+    Actions(Option<widget::Id>, Vec<(String, SftpMessage)>),
 }
 
 impl SftpMessage {
@@ -1175,6 +1178,9 @@ impl SftpView {
                 self.stop_all();
                 return (Task::none(), Some(SftpRequest::Close));
             }
+            SftpMessage::Actions(row, actions) => row_actions(row, actions, |m| {
+                Message::Sessions(super::panel::SessionsMessage::Sftp(m))
+            }),
             SftpMessage::Surface(action) => cosmic::task::message(cosmic::Action::Surface(
                 action.map(|m| Message::Sessions(super::panel::SessionsMessage::Sftp(m))),
             )),
@@ -2036,33 +2042,14 @@ impl SftpView {
             fl!("sessions-delete"),
             SftpMessage::AskDelete(name),
         )));
-        let items = menu
-            .into_iter()
-            .map(|entry| match entry {
-                Some((icon, label, message)) => widget::menu::Tree::new(Element::from(
-                    widget::menu::menu_button(vec![
-                        widget::icon::from_name(icon)
-                            .size(16)
-                            .icon()
-                            .opacity(0.7)
-                            .into(),
-                        widget::Space::new().width(8).height(1).into(),
-                        widget::text(label).into(),
-                    ])
-                    .on_press(message),
-                )),
-                None => {
-                    widget::menu::Tree::new(Element::from(widget::divider::horizontal::light()))
-                }
-            })
-            .collect();
-        let mut context = widget::context_menu(button, Some(items))
-            .item_width(widget::menu::ItemWidth::Uniform(220))
-            .on_surface_action(SftpMessage::Surface);
-        if let Some(window_id) = window_id {
-            context = context.window_id(window_id);
-        }
-        context.into()
+        with_menu(
+            button,
+            false,
+            menu,
+            window_id,
+            SftpMessage::Surface,
+            SftpMessage::Actions,
+        )
     }
 
     /// Rename, new folder, permissions or delete confirmation, as a card

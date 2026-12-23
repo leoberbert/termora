@@ -9,12 +9,13 @@ use super::{
 };
 use crate::{
     Message,
+    access::{self, Kind as Control, access},
     connections::{
         credentials,
         ssh::{AuthMethod, SshTarget},
         tunnels::{self, Kind, Tunnel},
     },
-    fl,
+    fl, row_actions,
     tree_view::{
         self, Cursor, DOUBLE_CLICK, MenuEntry, Nav, RowStyle, SECTION_ALL, SECTION_FAVORITES,
         SECTION_RECENT, Step, chevron, empty_state, icon_action, muted_color, muted_icon,
@@ -258,6 +259,8 @@ pub enum SessionsMessage {
     AskDelete(Target),
     ConfirmDelete,
     Surface(cosmic::surface::Action<SessionsMessage>),
+    /// The context menu of a row, asked for with the keyboard.
+    Actions(Option<widget::Id>, Vec<(String, SessionsMessage)>),
     /// A panel text field took focus; the app unfocuses the terminal so it
     /// stops receiving keystrokes.
     InputFocus,
@@ -1250,6 +1253,17 @@ impl SessionsPanel {
             || self.sftp.as_ref().is_some_and(SftpView::confirming_delete)
     }
 
+    /// Tells apart dialogs that take each other's place.
+    pub fn dialog_name(&self) -> &'static str {
+        match &self.mode {
+            Mode::Editing(editor) if editor.confirm_stop => "session-stop",
+            Mode::Editing(editor) if editor.confirm_discard => "session-discard",
+            Mode::Editing(editor) if editor.tunnel_form.is_some() => "session-tunnel",
+            Mode::Editing(_) => "session-editor",
+            _ => "session",
+        }
+    }
+
     /// Focus target when an editor opens.
     pub fn first_field(&self) -> widget::Id {
         Field::Name.id()
@@ -2001,6 +2015,7 @@ impl SessionsPanel {
                 return (task, stops);
             }
             SessionsMessage::InputFocus => Task::none(),
+            SessionsMessage::Actions(row, actions) => row_actions(row, actions, to_app),
             SessionsMessage::Surface(action) => {
                 cosmic::task::message(cosmic::Action::Surface(action.map(to_app)))
             }
@@ -2645,9 +2660,11 @@ impl SessionsPanel {
         let mut group = widget::column::with_capacity(tunnels.len() + 4)
             .push(with_menu(
                 head.into(),
+                false,
                 menu,
                 window_id,
                 SessionsMessage::Surface,
+                SessionsMessage::Actions,
             ))
             .push(state_row)
             .spacing(4);
@@ -2770,10 +2787,12 @@ impl SessionsPanel {
             .map_or(0, |i| i + 1);
         let mut column = widget::column::with_capacity(5)
             .push(search)
-            .push(
-                widget::dropdown(outcomes, Some(selected), SessionsMessage::HistoryOutcome)
-                    .width(Length::Fill),
-            )
+            .push(access::dropdown(
+                outcomes,
+                Some(selected),
+                Length::Fill,
+                SessionsMessage::HistoryOutcome,
+            ))
             .spacing(8);
         if self.history.filtering() {
             column = column.push(
@@ -3448,6 +3467,7 @@ impl SessionsPanel {
             on_press,
             menu,
             SessionsMessage::Surface,
+            SessionsMessage::Actions,
         )
     }
 }
@@ -3523,25 +3543,21 @@ impl SessionsPanel {
                 .push(widget::text::caption(label))
                 .spacing(6);
             for (index, option) in options.into_iter().enumerate() {
-                column = column.push(widget::radio(
-                    widget::text::body(option),
-                    index,
-                    Some(selected),
-                    on,
+                column = column.push(access(
+                    widget::radio(widget::text::body(option), index, Some(selected), on),
+                    Control::Click,
                 ));
             }
             column.into()
         };
         let folder = widget::column::with_capacity(2)
             .push(widget::text::caption(fl!("sessions-folder")))
-            .push(
-                widget::dropdown(
-                    editor.parent_labels.clone(),
-                    Some(editor.parent),
-                    SessionsMessage::ParentChoice,
-                )
-                .width(Length::Fill),
-            )
+            .push(access::dropdown(
+                editor.parent_labels.clone(),
+                Some(editor.parent),
+                Length::Fill,
+                SessionsMessage::ParentChoice,
+            ))
             .spacing(4);
 
         let mut rows: Vec<Element<'a, SessionsMessage>> = Vec::with_capacity(12);
@@ -3636,11 +3652,14 @@ impl SessionsPanel {
                                 (SecretAction::Replace, fl!("editor-secret-replace")),
                                 (SecretAction::Remove, fl!("editor-secret-remove")),
                             ] {
-                                secret = secret.push(widget::radio(
-                                    widget::text::body(text),
-                                    action,
-                                    Some(editor.secret_action),
-                                    SessionsMessage::SecretChoice,
+                                secret = secret.push(access(
+                                    widget::radio(
+                                        widget::text::body(text),
+                                        action,
+                                        Some(editor.secret_action),
+                                        SessionsMessage::SecretChoice,
+                                    ),
+                                    Control::Click,
                                 ));
                             }
                         }
@@ -3693,10 +3712,13 @@ impl SessionsPanel {
                 Page::Organization => {
                     rows.push(field(fl!("editor-tags"), &editor.tags, Field::Tags));
                     rows.push(
-                        widget::checkbox(editor.favorite)
-                            .label(fl!("editor-favorite"))
-                            .on_toggle(SessionsMessage::Favorite)
-                            .into(),
+                        access(
+                            widget::checkbox(editor.favorite)
+                                .label(fl!("editor-favorite"))
+                                .on_toggle(SessionsMessage::Favorite),
+                            Control::Click,
+                        )
+                        .into(),
                     );
                 }
             }
@@ -4371,11 +4393,14 @@ fn tunnel_form_view<'a>(
     };
     let mut kinds = widget::row::with_capacity(3).spacing(16);
     for kind in [Kind::Local, Kind::Remote, Kind::Dynamic] {
-        kinds = kinds.push(widget::radio(
-            widget::text::body(kind_label(kind)),
-            kind,
-            Some(form.kind),
-            SessionsMessage::TunnelKind,
+        kinds = kinds.push(access(
+            widget::radio(
+                widget::text::body(kind_label(kind)),
+                kind,
+                Some(form.kind),
+                SessionsMessage::TunnelKind,
+            ),
+            Control::Click,
         ));
     }
     let section = |text: String| -> Element<'static, SessionsMessage> {

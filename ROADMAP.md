@@ -20,5 +20,5 @@ Fase 1 implementada: identidade, namespaces e coexistência verificados. Fase 2 
 
 Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMANCE.md)). Configurações, personalização e consistência visual também feitas. Chaveiro, isolamento de credenciais, SFTP, túneis e rede instável validados (ver [validação](docs/validation/05-release-validation.md)). Antes de publicar uma versão estável falta validar no aplicativo em execução:
 
-- Fluxos principais em Wayland nativo (a consolidação foi testada num display X virtual).
-- Navegação completa por teclado e leitor de tela.
+- Leitor de tela: bloqueado pela libcosmic, que não envia a árvore de acessibilidade ao sistema (ver [validação](docs/validation/05-release-validation.md)). Wayland nativo e teclado estão validados.
+- Pacote nativo no CachyOS/Arch e Flatpak para as demais distribuições, nesta prioridade. Regressão em outras distribuições antes de cada versão, não a cada etapa.

@@ -301,6 +301,32 @@ Display virtual, barramento isolado, ordem alternada, n=6; máquina em uso (carg
 
 Leitura: diferenças dentro da dispersão; patamar mínimo de RSS 233 e 239 MiB. RSS e CPU oscilaram nos dois programas por carga externa; a medição controlada fica para a 05C. Rebuild release incremental 45–65 s; 130 testes unitários em 0,3 s; 11 de ponta a ponta em 3,2 s. Binário: 70,4 MB.
 
+## Homologação 05C — Wayland, teclado e carga
+
+Display virtual (`Xvfb`, OpenGL em software), barramento isolado, CachyOS, máquina em uso leve. "04B" é o commit `0d3217d` recompilado na mesma máquina. Ordem alternada, n=10. Mediana [mín.–máx.]. Medido antes do último ajuste da ordem do Tab.
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term | 564 [523–595] | 252,2 [233–278] | 4,0 [0–16] | 281 [247–297] |
+| 04B | 587 [541–610] | 238,0 [238–270] | 0 [0–10] | 277 [246–295] |
+| 05C | 576 [543–647] | 249,1 [238–271] | 1,5 [0–12] | 267 [252–303] |
+
+Abertura −1,8% e lote −3,5% em relação à 04B, dentro da dispersão. A mediana de RSS alterna entre dois patamares nos três programas; depois de 20 s em repouso, lado a lado, a 04B tem 237,9 MiB e a 05C 238,1 MiB.
+
+| Carga | RSS (MiB) | Descritores | Threads | Observação |
+|---|---:|---:|---:|---|
+| 1 aba local | 235,2 | 36 | 55 | |
+| + 20 SSH ociosas | 304,6 | 157 | 76 | CPU 0% em 20 s |
+| Cinco ciclos de abrir e fechar 20 SSH | 240,1 → 241,4 | 37 | 56 | nenhum `ssh` restante |
+| 50 terminais locais | 407,6 | 331 | 105 | CPU 0% em 10 s |
+| 1.014 sessões salvas | 236,2 | 36 | 55 | busca de 8 letras: 0,9 s de CPU no total |
+| Saída contínua, 10 min | 509,1 → 509,7 | 33 | 54 | histórico cheio desde o início; nenhum processo restante |
+| Túnel, 10 min, 944 downloads de 200 MB, com 4 envios SFTP simultâneos | 258,9 → 281,7 | 46 → 47 | 59 | inclui o gerenciador de arquivos aberto; nenhum `ssh` nem porta restantes |
+| 1.000 comandos no histórico | 248,0 | 44 | 56 | busca de 8 letras: 2,5 s de CPU no total |
+| Repouso, 30 min | 238,1 → 238,1 | 33 | 54 | CPU média 0,03% (04B: 0%); medido antes da ordem do Tab |
+
+Histórico de rolagem cheio: 244,6 MiB com 1.000 linhas, 271,1 com 10.000 e 579,3 com 100.000 (padrão). Rebuild release incremental 46–61 s; 133 testes unitários em 0,3 s; 11 de ponta a ponta em 3,0 s. Binário: 70,7 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

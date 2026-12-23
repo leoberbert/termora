@@ -261,9 +261,10 @@ impl App {
             widget::settings::section()
                 .title(fl!("settings-interface"))
                 .add(
-                    widget::settings::item::builder(fl!("theme")).control(widget::dropdown(
+                    widget::settings::item::builder(fl!("theme")).control(access::dropdown(
                         &self.app_themes,
                         Some(theme),
+                        Length::Shrink,
                         |index| {
                             Message::AppTheme(
                                 AppTheme::ALL
@@ -277,13 +278,14 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("density"))
                         .description(fl!("density-description"))
-                        .control(widget::dropdown(
+                        .control(access::dropdown(
                             &self.densities,
                             Some(match self.config.density {
                                 Density::Compact => 0,
                                 Density::Standard => 1,
                                 Density::Spacious => 2,
                             }),
+                            Length::Shrink,
                             |index| {
                                 Message::UiDensity(match index {
                                     0 => Density::Compact,
@@ -296,22 +298,27 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("show-headerbar"))
                         .description(fl!("show-header-description"))
-                        .toggler(self.config.show_headerbar, Message::ShowHeaderBar),
+                        .control(access::toggler(
+                            self.config.show_headerbar,
+                            Message::ShowHeaderBar,
+                        )),
                 )
                 .into(),
             widget::settings::section()
                 .title(fl!("settings-terminal-colors"))
                 .add(
-                    widget::settings::item::builder(fl!("syntax-dark")).control(widget::dropdown(
+                    widget::settings::item::builder(fl!("syntax-dark")).control(access::dropdown(
                         &self.theme_names_dark,
                         dark,
+                        Length::Shrink,
                         |index| Message::SyntaxTheme(ColorSchemeKind::Dark, index),
                     )),
                 )
                 .add(
-                    widget::settings::item::builder(fl!("syntax-light")).control(widget::dropdown(
+                    widget::settings::item::builder(fl!("syntax-light")).control(access::dropdown(
                         &self.theme_names_light,
                         light,
+                        Length::Shrink,
                         |index| Message::SyntaxTheme(ColorSchemeKind::Light, index),
                     )),
                 )
@@ -342,50 +349,63 @@ impl App {
             .add(
                 widget::settings::item::builder(fl!("settings-scrollback"))
                     .description(fl!("settings-scrollback-description"))
-                    .control(widget::dropdown(
+                    .control(access::dropdown(
                         config::SCROLLBACK
                             .map(|lines| fl!("settings-scrollback-value", lines = grouped(lines)))
                             .to_vec(),
                         config::SCROLLBACK
                             .iter()
                             .position(|lines| *lines == self.config.scrollback),
+                        Length::Shrink,
                         Message::Scrollback,
                     )),
             )
             .add(
                 widget::settings::item::builder(fl!("tab-new-inherit-working-directory"))
                     .description(fl!("tab-new-inherit-working-directory-description"))
-                    .toggler(
+                    .control(access::toggler(
                         self.config.tab_new_inherit_working_directory,
                         Message::TabNewInheritWorkingDirectory,
-                    ),
+                    )),
             )
             .add_maybe((!self.core.system_theme().transparent).then(|| {
                 widget::settings::item::builder(fl!("opacity"))
                     .description(format!("{}%", self.config.opacity))
-                    .control(
+                    .control(access(
                         widget::slider(0..=100, self.config.opacity, Message::Opacity)
                             .width(Length::Fixed(160.0)),
-                    )
+                        Kind::Slider,
+                    ))
             }));
         vec![
             widget::settings::section()
                 .title(fl!("font"))
                 .add(
-                    widget::settings::item::builder(fl!("default-font")).control(widget::dropdown(
+                    widget::settings::item::builder(fl!("default-font")).control(access::dropdown(
                         &self.font_names,
                         font,
+                        Length::Shrink,
                         Message::DefaultFont,
                     )),
                 )
                 .add(
                     widget::settings::item::builder(fl!("default-font-size")).control(
-                        widget::dropdown(&self.font_size_names, size, Message::DefaultFontSize),
+                        access::dropdown(
+                            &self.font_size_names,
+                            size,
+                            Length::Shrink,
+                            Message::DefaultFontSize,
+                        ),
                     ),
                 )
                 .add(
                     widget::settings::item::builder(fl!("default-zoom-step")).control(
-                        widget::dropdown(&self.zoom_step_names, zoom, Message::DefaultZoomStep),
+                        access::dropdown(
+                            &self.zoom_step_names,
+                            zoom,
+                            Length::Shrink,
+                            Message::DefaultZoomStep,
+                        ),
                     ),
                 )
                 .into(),
@@ -395,11 +415,15 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("focus-follow-mouse"))
                         .description(fl!("settings-focus-follow-description"))
-                        .toggler(self.config.focus_follow_mouse, Message::FocusFollowMouse),
+                        .control(access::toggler(
+                            self.config.focus_follow_mouse,
+                            Message::FocusFollowMouse,
+                        )),
                 )
                 .add(
-                    widget::settings::item::builder(fl!("show-pane-borders"))
-                        .toggler(self.config.show_pane_borders, Message::ShowPaneBorders),
+                    widget::settings::item::builder(fl!("show-pane-borders")).control(
+                        access::toggler(self.config.show_pane_borders, Message::ShowPaneBorders),
+                    ),
                 )
                 .into(),
         ]
@@ -412,13 +436,14 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("settings-tunnel-timeout"))
                         .description(fl!("settings-tunnel-timeout-description"))
-                        .control(widget::dropdown(
+                        .control(access::dropdown(
                             config::TUNNEL_TIMEOUT
                                 .map(|s| fl!("settings-seconds", seconds = s))
                                 .to_vec(),
                             config::TUNNEL_TIMEOUT
                                 .iter()
                                 .position(|s| *s == self.config.tunnel_timeout),
+                            Length::Shrink,
                             Message::TunnelTimeout,
                         )),
                 )
@@ -483,7 +508,10 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("files-position"))
                         .description(fl!("files-position-description"))
-                        .toggler(self.config.files_right, Message::FilesRight),
+                        .control(access::toggler(
+                            self.config.files_right,
+                            Message::FilesRight,
+                        )),
                 )
                 .into(),
             widget::settings::section()
@@ -492,11 +520,12 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("settings-parallel"))
                         .description(fl!("settings-parallel-description"))
-                        .control(widget::dropdown(
+                        .control(access::dropdown(
                             config::SFTP_PARALLEL.map(|n| n.to_string()).to_vec(),
                             config::SFTP_PARALLEL
                                 .iter()
                                 .position(|n| *n == self.config.sftp_parallel),
+                            Length::Shrink,
                             Message::SftpParallel,
                         )),
                 )
@@ -672,28 +701,33 @@ impl App {
                 .add(
                     widget::settings::item::builder(fl!("settings-history-record"))
                         .description(fl!("settings-history-record-description"))
-                        .toggler(self.config.command_history, Message::CommandHistory),
+                        .control(access::toggler(
+                            self.config.command_history,
+                            Message::CommandHistory,
+                        )),
                 )
                 .add(
                     widget::settings::item::builder(fl!("settings-history-days"))
                         .description(fl!("settings-history-days-description"))
-                        .control(widget::dropdown(
+                        .control(access::dropdown(
                             config::HISTORY_DAYS
                                 .map(|days| fl!("settings-history-days-value", days = days))
                                 .to_vec(),
                             config::HISTORY_DAYS
                                 .iter()
                                 .position(|d| *d == self.config.command_history_days),
+                            Length::Shrink,
                             Message::CommandHistoryDays,
                         )),
                 )
                 .add(
                     widget::settings::item::builder(fl!("settings-history-entries")).control(
-                        widget::dropdown(
+                        access::dropdown(
                             config::HISTORY_ENTRIES.map(|n| n.to_string()).to_vec(),
                             config::HISTORY_ENTRIES
                                 .iter()
                                 .position(|n| *n == self.config.command_history_entries),
+                            Length::Shrink,
                             Message::CommandHistoryEntries,
                         ),
                     ),
@@ -730,43 +764,48 @@ impl App {
                 .title(fl!("advanced-font-settings"))
                 .add(
                     widget::settings::item::builder(fl!("default-font-stretch")).control(
-                        widget::dropdown(
+                        access::dropdown(
                             &self.curr_font_stretch_names,
                             stretch,
+                            Length::Shrink,
                             Message::DefaultFontStretch,
                         ),
                     ),
                 )
                 .add(
                     widget::settings::item::builder(fl!("default-font-weight")).control(
-                        widget::dropdown(
+                        access::dropdown(
                             &self.curr_font_weight_names,
                             weight(self.config.font_weight),
+                            Length::Shrink,
                             Message::DefaultFontWeight,
                         ),
                     ),
                 )
                 .add(
                     widget::settings::item::builder(fl!("default-dim-font-weight")).control(
-                        widget::dropdown(
+                        access::dropdown(
                             &self.curr_font_weight_names,
                             weight(self.config.dim_font_weight),
+                            Length::Shrink,
                             Message::DefaultDimFontWeight,
                         ),
                     ),
                 )
                 .add(
                     widget::settings::item::builder(fl!("default-bold-font-weight")).control(
-                        widget::dropdown(
+                        access::dropdown(
                             &self.curr_font_weight_names,
                             weight(self.config.bold_font_weight),
+                            Length::Shrink,
                             Message::DefaultBoldFontWeight,
                         ),
                     ),
                 )
                 .add(
-                    widget::settings::item::builder(fl!("use-bright-bold"))
-                        .toggler(self.config.use_bright_bold, Message::UseBrightBold),
+                    widget::settings::item::builder(fl!("use-bright-bold")).control(
+                        access::toggler(self.config.use_bright_bold, Message::UseBrightBold),
+                    ),
                 )
                 .into(),
             widget::settings::section()

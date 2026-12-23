@@ -149,6 +149,8 @@ password-input-description = Description
 
 ## Sessions
 save = Save
+focus-panel = Switch keyboard focus between terminal and panel
+row-actions = Actions
 toggle-sessions = Show/hide sessions panel
 sessions-title = Sessions
 sessions-create-session = New session
@@ -755,6 +757,7 @@ sftp-download-dir-missing = The download folder { $path } does not exist. Choose
 shortcut-context-composer = In the command composer
 shortcut-context-global = In the whole application
 shortcut-context-lists = In lists
+shortcut-fixed-actions = Actions of the selected item
 shortcut-fixed-cancel = Cancel or close
 shortcut-fixed-files = Show SFTP files
 shortcut-fixed-move = Move the selection

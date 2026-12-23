@@ -7,6 +7,7 @@
 
 use super::{CommandDraft, DESCRIPTION_LIMIT, Library, NAME_LIMIT, check, store};
 use crate::{
+    access::{self, Kind, access},
     design, fl,
     sessions::{
         Row, folder_path, folder_subtree, name_order,
@@ -54,6 +55,8 @@ pub enum Message {
     Nav(Nav),
     Scrolled(cosmic::iced::widget::scrollable::Viewport),
     Surface(cosmic::surface::Action<Message>),
+    /// The context menu of a row, asked for with the keyboard.
+    Actions(Option<widget::Id>, Vec<(String, Message)>),
     New(Option<String>),
     /// New command with the text filled in.
     NewFrom(String),
@@ -204,6 +207,15 @@ impl CommandsPanel {
     /// Whether a dialog is open.
     pub fn is_busy(&self) -> bool {
         !matches!(self.mode, Mode::Browse)
+    }
+
+    /// Tells apart dialogs that take each other's place.
+    pub fn dialog_name(&self) -> &'static str {
+        match &self.mode {
+            Mode::Editing(editor) if editor.confirm_discard => "command-discard",
+            Mode::Editing(_) => "command-editor",
+            _ => "command",
+        }
     }
 
     pub fn first_field() -> widget::Id {
@@ -432,7 +444,7 @@ impl CommandsPanel {
                 Task::none()
             }
             // Handled by the application.
-            Message::FieldFocus | Message::Surface(_) => Task::none(),
+            Message::FieldFocus | Message::Surface(_) | Message::Actions(..) => Task::none(),
             Message::ToggleFolder(id) => {
                 self.tree_focus = true;
                 self.cursor = Some(Cursor {
@@ -988,6 +1000,7 @@ impl CommandsPanel {
             Message::ToggleFolder(id),
             menu,
             Message::Surface,
+            Message::Actions,
         )
     }
 
@@ -1094,6 +1107,7 @@ impl CommandsPanel {
             Message::Select(section, id),
             menu,
             Message::Surface,
+            Message::Actions,
         )
     }
 
@@ -1313,11 +1327,12 @@ impl CommandsPanel {
         column = column.push(parent_field(&editor.parents));
         if !editor.folder {
             column = column
-                .push(
+                .push(access(
                     widget::checkbox(editor.favorite)
                         .label(fl!("commands-favorite"))
                         .on_toggle(Message::Favorite),
-                )
+                    Kind::Click,
+                ))
                 .push(muted(fl!("commands-storage-note")));
         }
         let error = editor.error.clone().or_else(|| problem.clone().flatten());
@@ -1393,12 +1408,12 @@ fn labelled<'a>(label: String, field: Element<'a, Message>) -> Element<'a, Messa
 fn parent_field<'a>(parents: &Parents) -> Element<'a, Message> {
     labelled(
         fl!("sessions-folder"),
-        widget::dropdown(
+        access::dropdown(
             parents.labels.clone(),
             Some(parents.chosen),
+            Length::Fill,
             Message::Parent,
         )
-        .width(Length::Fill)
         .into(),
     )
 }
