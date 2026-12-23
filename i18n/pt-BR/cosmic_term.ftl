@@ -320,10 +320,10 @@ sftp-mkdir-label = Nome da pasta
 sftp-chmod-label = Modo de “{ $name }” (atual { $mode }), ex.: 644
 sftp-invalid-name = Informe um nome sem “/”
 sftp-invalid-mode = Informe um modo octal como 644 ou 0755
-sftp-queued = na fila
-sftp-uploading = enviando { $size }
-sftp-done = concluído
-sftp-cancelled = cancelado
+sftp-queued = Na fila
+sftp-uploading = Enviando… { $size }
+sftp-done = Concluído
+sftp-cancelled = Transferência cancelada.
 sftp-clear = Limpar concluídos
 broadcast-title = Broadcast
 broadcast-connected = { $count ->
@@ -710,7 +710,7 @@ sftp-pick-stale = Nada foi transferido: a pasta ou o servidor mudou durante a es
 exit-transfers-body = { $count ->
     [one] Há uma transferência de arquivo
    *[other] Há { $count } transferências de arquivos
-} em andamento. Sair agora cancela o que falta e pode deixar arquivos incompletos no servidor.
+} em andamento. Sair agora cancela o que falta e pode deixar arquivos temporários incompletos no destino.
 sessions-db-error = Não foi possível abrir suas sessões
 sessions-db-hint = O arquivo não foi alterado. Os terminais continuam funcionando; novas sessões só podem ser salvas quando ele abrir.
 reconnect-changed-title = Conectar a outro destino?
@@ -817,3 +817,18 @@ keyring-not-connected = A nova conexão não foi iniciada: { $names }. Nenhuma s
 keyring-not-saved = A última alteração de senha não foi salva.
 passwords-empty = Nenhuma senha salva.
 passwords-empty-description = As senhas são armazenadas no chaveiro do sistema.
+
+# Resilience
+sftp-connection-lost = A conexão SFTP foi encerrada.
+sftp-reconnect = Reconectar
+sftp-dropped = A conexão foi encerrada durante a transferência.
+sftp-residue = Um arquivo temporário pode ter permanecido no destino.
+sftp-cancelling = Cancelando…
+sftp-retry = Tentar novamente
+sftp-source-missing = O arquivo local não existe mais.
+sftp-destination-taken = O servidor não aceitou o nome final; talvez já exista um arquivo com ele. Nada foi substituído.
+sftp-unusable-name = “{ $name }” contém caracteres que o SFTP não aceita.
+tunnel-error-host-key-new = A identidade do servidor SSH ainda não é conhecida. Verifique-a antes de tentar novamente.
+tunnel-error-host-key-changed = A chave de identificação do servidor SSH foi alterada. Verifique a identidade do servidor antes de tentar novamente.
+tunnel-error-jump = Não foi possível estabelecer a conexão por meio do servidor intermediário.
+sftp-not-started = Não iniciada: a conexão foi encerrada.

@@ -18,10 +18,7 @@ Fase 1 implementada: identidade, namespaces e coexistência verificados. Fase 2 
 
 ## Consolidação e bloqueios da versão estável
 
-Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMANCE.md)). Configurações, personalização e consistência visual também feitas. Chaveiro e isolamento de credenciais validados (ver [validação](docs/validation/05-release-validation.md)). Antes de publicar uma versão estável falta validar no aplicativo em execução:
+Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMANCE.md)). Configurações, personalização e consistência visual também feitas. Chaveiro, isolamento de credenciais, SFTP, túneis e rede instável validados (ver [validação](docs/validation/05-release-validation.md)). Antes de publicar uma versão estável falta validar no aplicativo em execução:
 
-- Seletor de arquivos do SFTP com troca de sessão e de pasta; cancelamento de envio e download.
-- Túnel cancelado e reiniciado em seguida; host key alterada; jump hosts pela interface.
 - Fluxos principais em Wayland nativo (a consolidação foi testada num display X virtual).
-- Rede instável: perda de conectividade e latência alta durante transferências e túneis.
 - Navegação completa por teclado e leitor de tela.

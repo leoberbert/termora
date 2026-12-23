@@ -293,6 +293,17 @@ fn busy_address(details: &str) -> Option<String> {
 /// diagnostics. Unknown output gets a generic text: no cause is guessed.
 pub fn summary(details: &str) -> String {
     let has = |needle: &str| details.contains(needle);
+    // Whichever server of the chain it was: this comes first.
+    if has("IDENTIFICATION HAS CHANGED") || has("has changed and you have requested") {
+        return crate::fl!("tunnel-error-host-key-changed");
+    }
+    if has("host key is known") {
+        return crate::fl!("tunnel-error-host-key-new");
+    }
+    // The connection meant to carry this one ended.
+    if has("stdio forwarding failed") || has("UNKNOWN port") {
+        return crate::fl!("tunnel-error-jump");
+    }
     if has("Address already in use") {
         return match busy_address(details) {
             Some(address) => crate::fl!("tunnel-error-port-busy-at", address = address),
@@ -312,10 +323,7 @@ pub fn summary(details: &str) -> String {
         crate::fl!("tunnel-error-timeout")
     } else if has("Could not resolve hostname") {
         crate::fl!("tunnel-error-resolve")
-    } else if has("Host key verification failed")
-        || has("IDENTIFICATION HAS CHANGED")
-        || has("host key is known")
-    {
+    } else if has("Host key verification failed") {
         crate::fl!("tunnel-error-host-key")
     } else {
         crate::fl!("tunnel-error-unknown")

@@ -674,7 +674,7 @@ sftp-pick-stale = Nothing was transferred: the folder or server changed while fi
 exit-transfers-body = { $count ->
     [one] A file transfer is
    *[other] { $count } file transfers are
-} still running. Quitting now cancels what is left and may leave incomplete files on the server.
+} still running. Quitting now cancels what is left and may leave incomplete temporary files at the destination.
 sessions-db-error = Could not open your sessions
 sessions-db-hint = The file was not changed. Terminals keep working; new sessions cannot be saved until it opens.
 reconnect-changed-title = Connect to a different destination?
@@ -781,3 +781,18 @@ keyring-not-connected = The new connection was not started: { $names }. No passw
 keyring-not-saved = The last password change was not saved.
 passwords-empty = No saved password.
 passwords-empty-description = Passwords are stored in the system keyring.
+
+# Resilience
+sftp-connection-lost = The SFTP connection ended.
+sftp-reconnect = Reconnect
+sftp-dropped = The connection ended during the transfer.
+sftp-residue = A temporary file may remain on the server.
+sftp-cancelling = Cancelling…
+sftp-retry = Try again
+sftp-source-missing = The local file no longer exists.
+sftp-destination-taken = The server did not accept the final name; a file with it may already exist. Nothing was replaced.
+sftp-unusable-name = “{ $name }” has characters that SFTP cannot handle.
+tunnel-error-host-key-new = The identity of the SSH server is not known yet. Verify it before trying again.
+tunnel-error-host-key-changed = The identification key of the SSH server changed. Verify the server's identity before trying again.
+tunnel-error-jump = The connection through the intermediate server could not be made.
+sftp-not-started = Not started: the connection ended.

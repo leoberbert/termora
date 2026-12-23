@@ -489,9 +489,12 @@ pub enum Message {
     FilesRight(bool),
     PanelDragEnd,
     PanelWidthReset,
-    WindowSize(window::Id, f32, f32),
-    /// The window manager asks to close a window.
-    CloseRequested(window::Id),
+    /// Input of one of the windows. The file picker's is not for this one:
+    /// typing there must not reach the shortcuts here.
+    InWindow(window::Id, Box<Message>),
+    WindowSize(f32, f32),
+    /// The window manager asks to close the window.
+    CloseRequested,
     /// The main window is gone.
     Exit,
     /// The keyring lookup for an SSH launch finished.
@@ -2804,18 +2807,22 @@ impl App {
                     }
                 }
             }
-            // The file picker is a window of its own.
-            Message::WindowSize(id, width, height) => {
-                if self.core.main_window_id() == Some(id) {
-                    self.window_height = height;
-                    self.window_width = width;
+            Message::InWindow(id, message) => {
+                let picker = self.dialog_opt.as_ref().map(|d| d.window_id());
+                let main = self.core.main_window_id();
+                let own = match *message {
+                    Message::WindowSize(..) | Message::CloseRequested => main == Some(id),
+                    _ => picker != Some(id),
+                };
+                if own {
+                    return self.update(*message);
                 }
             }
-            Message::CloseRequested(id) => {
-                if self.core.main_window_id() == Some(id) {
-                    return self.update(Message::AskExit(false));
-                }
+            Message::WindowSize(width, height) => {
+                self.window_height = height;
+                self.window_width = width;
             }
+            Message::CloseRequested => return self.update(Message::AskExit(false)),
             Message::Exit => return iced::exit(),
             Message::PanelWidthReset => {
                 self.panel_drag = None;
@@ -2942,9 +2949,7 @@ impl App {
                     }
                     if let Some(control) = &run.sftp {
                         let _ = fs::remove_file(control);
-                        if self.sessions.sftp_session() == Some(run.session_id.as_str())
-                            && !run.stopping
-                        {
+                        if self.sessions.sftp_uses(control) && !run.stopping {
                             self.sessions.sftp_failed(message);
                         }
                     } else {
@@ -2994,9 +2999,9 @@ impl App {
                 }
                 // Tunnel groups wait for `Ready`: authentication alone does
                 // not mean the forwardings are set up.
-                if run.sftp.is_some()
+                if let Some(control) = &run.sftp
                     && !run.stopping
-                    && self.sessions.sftp_session() == Some(run.session_id.as_str())
+                    && self.sessions.sftp_uses(control)
                 {
                     return self.sessions.sftp_connected();
                 }
@@ -3986,11 +3991,6 @@ impl App {
                         .iter()
                         .filter(|t| t.kind == connections::tunnels::Kind::Remote)
                         .count(),
-                    target
-                        .proxy_jump
-                        .split(',')
-                        .filter(|j| !j.trim().is_empty())
-                        .count(),
                 ))
             }
             BackgroundLaunch::Sftp { .. } => None,
@@ -4027,8 +4027,8 @@ impl App {
                             }
                         }
                     }
-                    // No hook means no way to observe readiness: try right away.
-                    let ready = hooks.token.is_none();
+                    // No hook reports readiness: the control socket does.
+                    let socket = control.clone().filter(|_| hooks.token.is_none());
                     self.background.insert(
                         id,
                         BackgroundRun {
@@ -4040,8 +4040,16 @@ impl App {
                             timed_out: false,
                         },
                     );
-                    if ready {
-                        return self.sessions.sftp_connected();
+                    if let Some(socket) = socket {
+                        return cosmic::task::future(async move {
+                            for _ in 0..600 {
+                                if socket.exists() {
+                                    break;
+                                }
+                                connections::background::after(Duration::from_millis(100)).await;
+                            }
+                            Message::ConnectionEvent(connections::broker::Event::Established(id))
+                        });
                     }
                 } else {
                     self.background.insert(
@@ -6288,49 +6296,55 @@ impl Application for App {
         struct ConnectionEventSubscription;
 
         Subscription::batch([
-            event::listen_with(|event, status, window_id| match event {
-                Event::Keyboard(KeyEvent::KeyPressed {
-                    key,
-                    physical_key,
-                    modifiers,
-                    ..
-                }) => {
-                    // Keys no widget (terminal, field) used may drive the
-                    // session tree when it has focus.
-                    // A field takes Escape for itself; dialogs still close on it.
-                    if key == Key::Named(Named::Escape) && status == event::Status::Captured {
-                        return Some(Message::FieldEscape);
+            event::listen_with(|event, status, window_id| {
+                let message = match event {
+                    Event::Keyboard(KeyEvent::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    }) => {
+                        // Keys no widget (terminal, field) used may drive the
+                        // session tree when it has focus.
+                        // A field takes Escape for itself; dialogs still close on it.
+                        if key == Key::Named(Named::Escape) && status == event::Status::Captured {
+                            return Some(Message::InWindow(
+                                window_id,
+                                Box::new(Message::FieldEscape),
+                            ));
+                        }
+                        let nav = match &key {
+                            _ if status == event::Status::Captured || !modifiers.is_empty() => None,
+                            Key::Named(Named::ArrowUp) => Some(tree_view::Nav::Up),
+                            Key::Named(Named::ArrowDown) => Some(tree_view::Nav::Down),
+                            Key::Named(Named::ArrowLeft) => Some(tree_view::Nav::Left),
+                            Key::Named(Named::ArrowRight) => Some(tree_view::Nav::Right),
+                            Key::Named(Named::Home) => Some(tree_view::Nav::Home),
+                            Key::Named(Named::End) => Some(tree_view::Nav::End),
+                            Key::Named(Named::Enter) => Some(tree_view::Nav::Enter),
+                            Key::Named(Named::F2) => Some(tree_view::Nav::Rename),
+                            _ => None,
+                        };
+                        Some(match nav {
+                            Some(nav) => Message::TreeKey(nav, modifiers, physical_key, key),
+                            None => Message::Key(modifiers, physical_key, key),
+                        })
                     }
-                    let nav = match &key {
-                        _ if status == event::Status::Captured || !modifiers.is_empty() => None,
-                        Key::Named(Named::ArrowUp) => Some(tree_view::Nav::Up),
-                        Key::Named(Named::ArrowDown) => Some(tree_view::Nav::Down),
-                        Key::Named(Named::ArrowLeft) => Some(tree_view::Nav::Left),
-                        Key::Named(Named::ArrowRight) => Some(tree_view::Nav::Right),
-                        Key::Named(Named::Home) => Some(tree_view::Nav::Home),
-                        Key::Named(Named::End) => Some(tree_view::Nav::End),
-                        Key::Named(Named::Enter) => Some(tree_view::Nav::Enter),
-                        Key::Named(Named::F2) => Some(tree_view::Nav::Rename),
-                        _ => None,
-                    };
-                    Some(match nav {
-                        Some(nav) => Message::TreeKey(nav, modifiers, physical_key, key),
-                        None => Message::Key(modifiers, physical_key, key),
-                    })
-                }
-                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
-                    Some(Message::Modifiers(modifiers))
-                }
-                Event::Mouse(MouseEvent::ButtonReleased(MouseButton::Left)) => {
-                    Some(Message::CopyPrimary(None))
-                }
-                Event::Window(iced::window::Event::Resized(size)) => {
-                    Some(Message::WindowSize(window_id, size.width, size.height))
-                }
-                Event::Window(iced::window::Event::CloseRequested) => {
-                    Some(Message::CloseRequested(window_id))
-                }
-                _ => None,
+                    Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
+                        Some(Message::Modifiers(modifiers))
+                    }
+                    Event::Mouse(MouseEvent::ButtonReleased(MouseButton::Left)) => {
+                        Some(Message::CopyPrimary(None))
+                    }
+                    Event::Window(iced::window::Event::Resized(size)) => {
+                        Some(Message::WindowSize(size.width, size.height))
+                    }
+                    Event::Window(iced::window::Event::CloseRequested) => {
+                        Some(Message::CloseRequested)
+                    }
+                    _ => None,
+                };
+                message.map(|m| Message::InWindow(window_id, Box::new(m)))
             }),
             Subscription::run_with(TypeId::of::<TerminalEventSubscription>(), |_| {
                 stream::channel(

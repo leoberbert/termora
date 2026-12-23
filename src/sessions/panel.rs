@@ -1007,11 +1007,12 @@ impl SessionsPanel {
 
     /// Shows the SFTP browser for a session whose control connection is starting.
     pub fn open_sftp(&mut self, mut view: SftpView) {
-        if let Some(old) = &mut self.sftp {
+        if let Some(mut old) = self.sftp.take() {
             old.stop_all();
+            view.replace(old);
         }
         view.set_production(self.is_production(&view.session_id));
-        // Nothing is queued yet, so there is nothing to start.
+        // Not connected yet, so there is nothing to start.
         let _ = view.set_settings(self.transfers.clone());
         self.sftp = Some(view);
         self.sftp_hidden = false;
@@ -1094,6 +1095,11 @@ impl SessionsPanel {
 
     pub fn sftp_session(&self) -> Option<&str> {
         self.sftp.as_ref().map(|v| v.session_id.as_str())
+    }
+
+    /// Whether the browser uses the connection behind this control socket.
+    pub fn sftp_uses(&self, control: &std::path::Path) -> bool {
+        self.sftp.as_ref().is_some_and(|v| v.control() == control)
     }
 
     pub fn sftp_connected(&mut self) -> Task<cosmic::Action<Message>> {
@@ -1563,6 +1569,10 @@ impl SessionsPanel {
                         self.files_maximized = !self.files_maximized;
                         Vec::new()
                     }
+                    Some(SftpRequest::Reconnect) => {
+                        let id = view.session_id.clone();
+                        return self.update(SessionsMessage::OpenSftp(id));
+                    }
                     Some(SftpRequest::Close) => {
                         let id = view.session_id.clone();
                         self.sftp = None;
@@ -1662,7 +1672,10 @@ impl SessionsPanel {
                         (None, _) => None,
                     };
                     if task.is_none() && !paths.is_empty() {
-                        self.error = Some(fl!("sftp-pick-stale"));
+                        match &mut self.sftp {
+                            Some(view) => view.report(fl!("sftp-pick-stale")),
+                            None => self.error = Some(fl!("sftp-pick-stale")),
+                        }
                     }
                     task.unwrap_or_else(Task::none)
                 }
@@ -2351,12 +2364,21 @@ impl SessionsPanel {
         );
         if changing > 0 {
             summary = format!(
-                "{summary} · {}",
+                "{} · {summary}",
                 fl!("tunnels-summary-changing", count = changing)
             );
         }
-        column = column
-            .push(widget::text::caption(summary).class(cosmic::theme::Text::Color(muted_color())));
+        // Always one line: the list below must not move while a group starts,
+        // or the button to cancel it slips from under the pointer.
+        column = column.push(
+            widget::container(
+                widget::text::caption(summary)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::theme::Text::Color(muted_color())),
+            )
+            .width(Length::Fill)
+            .clip(true),
+        );
         let mut search = widget::search_input(fl!("tunnels-search"), &self.tunnel_filter)
             .on_input(SessionsMessage::TunnelFilter)
             .on_focus(SessionsMessage::InputFocus);

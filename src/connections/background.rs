@@ -20,22 +20,24 @@ use std::{
 /// Follows `ssh -v` output of a tunnel group until every forwarding is set
 /// up. Local and dynamic listeners are bound before the client enters its
 /// session loop; remote ones are confirmed by the server afterwards.
-/// Each jump host runs its own `ssh -v` on the same stderr and enters its
-/// loop first, so the final one is the `hops`-th.
+/// Each jump host, whether the session or `~/.ssh/config` asks for it, is an
+/// `ssh -v` on the same stderr: it announces the connection it carries and
+/// enters its loop before the destination does.
 #[derive(Debug)]
 pub struct Readiness {
     remote: usize,
-    hops: usize,
+    /// Jump hosts that announced themselves.
+    jumps: usize,
     entered: usize,
     replies: bool,
     reported: bool,
 }
 
 impl Readiness {
-    pub fn new(remote_forwards: usize, jump_hosts: usize) -> Self {
+    pub fn new(remote_forwards: usize) -> Self {
         Self {
             remote: remote_forwards,
-            hops: jump_hosts + 1,
+            jumps: 0,
             entered: 0,
             replies: false,
             reported: false,
@@ -44,19 +46,26 @@ impl Readiness {
 
     /// Feeds one stderr line; true exactly once, when all forwards are up.
     pub fn feed(&mut self, line: &str) -> bool {
+        if line.contains("channel_connect_stdio_fwd") {
+            self.jumps += 1;
+        }
         if line.contains("Entering interactive session") {
             self.entered += 1;
         }
         if line.contains("forwarding_success: all expected forwarding replies received") {
             self.replies = true;
         }
-        if !self.reported && self.entered >= self.hops && (self.remote == 0 || self.replies) {
+        if !self.reported && self.entered > self.jumps && (self.remote == 0 || self.replies) {
             self.reported = true;
             return true;
         }
         false
     }
 }
+
+/// Diagnostics kept. A failure at a jump host is followed by what it causes
+/// in the rest of the chain; the first lines tell why.
+const TAIL: usize = 6;
 
 /// Lines worth showing the user: OpenSSH errors and warnings, not the
 /// `-v` trace or the transfer statistics printed on exit.
@@ -114,7 +123,7 @@ pub fn spawn(
     thread::Builder::new()
         .name("termora-ssh-bg".into())
         .spawn(move || {
-            let mut tail: VecDeque<String> = VecDeque::with_capacity(4);
+            let mut tail: VecDeque<String> = VecDeque::with_capacity(TAIL);
             if let Some(stderr) = stderr {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     let line: String = line.trim().chars().take(300).collect();
@@ -129,7 +138,7 @@ pub fn spawn(
                     if !diagnostic(&line) {
                         continue;
                     }
-                    if tail.len() == 3 {
+                    if tail.len() == TAIL {
                         tail.pop_front();
                     }
                     tail.push_back(line);
@@ -187,7 +196,7 @@ mod tests {
     fn exit_and_stderr_tail_are_reported_without_a_terminal() {
         let (tx, mut rx) = mpsc::unbounded();
         // Prints TTY (changing the tail) if a controlling terminal were reachable.
-        let script = "for i in 1 2 3 4; do echo line$i >&2; done; if (: </dev/tty) 2>/dev/null; then echo TTY >&2; fi; exit 3";
+        let script = "for i in 1 2 3 4 5 6 7; do echo line$i >&2; done; if (: </dev/tty) 2>/dev/null; then echo TTY >&2; fi; exit 3";
         spawn(
             5,
             "sh",
@@ -208,7 +217,7 @@ mod tests {
             Event::Exited {
                 id: 5,
                 success: false,
-                message: "line2\nline3\nline4".into()
+                message: "line2\nline3\nline4\nline5\nline6\nline7".into()
             }
         );
     }
@@ -217,20 +226,21 @@ mod tests {
     fn readiness_waits_for_remote_replies() {
         let session = "debug1: Entering interactive session.";
         let replies = "debug1: forwarding_success: all expected forwarding replies received";
-        let mut local = Readiness::new(0, 0);
+        let mut local = Readiness::new(0);
         assert!(!local.feed("debug1: Local forwarding listening on 127.0.0.1 port 8080."));
         assert!(local.feed(session));
         assert!(!local.feed(session), "reported once");
 
-        let mut remote = Readiness::new(1, 0);
+        let mut remote = Readiness::new(1);
         assert!(!remote.feed(session));
         assert!(remote.feed(replies));
         // Through a jump host, its own session comes first.
-        let mut jumped = Readiness::new(0, 1);
+        let mut jumped = Readiness::new(0);
+        assert!(!jumped.feed("debug1: channel_connect_stdio_fwd: 10.0.0.1:22"));
         assert!(!jumped.feed(session));
         assert!(jumped.feed(session));
         // A failure reply ends the process instead (ExitOnForwardFailure).
-        let mut failed = Readiness::new(1, 0);
+        let mut failed = Readiness::new(1);
         assert!(!failed.feed(session));
         assert!(!failed.feed("debug1: remote forward failure for: listen 127.0.0.1:22"));
     }

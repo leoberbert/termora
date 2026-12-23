@@ -59,6 +59,13 @@ fn http_get(mut stream: TcpStream) -> String {
     response
 }
 
+fn download(dest: &std::path::Path) -> sftp::Download {
+    sftp::Download {
+        part: dest.with_file_name(sftp::part_name()),
+        dest: dest.to_path_buf(),
+    }
+}
+
 /// Retries until the forwarded port answers.
 fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(10);
@@ -113,7 +120,7 @@ fn e2e_tunnels_forward_and_stop() {
         &tunnel_args(&target, &tunnels),
         &HashMap::new(),
         tx,
-        Some(background::Readiness::new(1, 0)),
+        Some(background::Readiness::new(1)),
     )
     .unwrap();
 
@@ -163,7 +170,7 @@ fn e2e_tunnel_conflict_fails_instead_of_half_working() {
         &tunnel_args(&target, &tunnels),
         &HashMap::new(),
         tx,
-        Some(background::Readiness::new(0, 0)),
+        Some(background::Readiness::new(0)),
     )
     .unwrap();
     // Never reported ready: the first event is the exit.
@@ -201,7 +208,7 @@ fn e2e_remote_forward_refused_is_reported() {
         &tunnel_args(&target, &tunnels),
         &HashMap::new(),
         tx,
-        Some(background::Readiness::new(1, 0)),
+        Some(background::Readiness::new(1)),
     )
     .unwrap();
     let event = eventually(|| rx.try_recv().ok());
@@ -252,7 +259,7 @@ fn e2e_jump_host_ready_means_the_destination_and_stop_ends_the_chain() {
         &args,
         &HashMap::new(),
         tx,
-        Some(background::Readiness::new(0, 1)),
+        Some(background::Readiness::new(0)),
     )
     .unwrap();
     assert_eq!(next_event(&mut rx), Event::Ready(5));
@@ -285,7 +292,7 @@ fn e2e_rejected_login_is_reported_as_an_authentication_failure() {
         &tunnel_args(&target, &tunnels),
         &env,
         tx,
-        Some(background::Readiness::new(0, 0)),
+        Some(background::Readiness::new(0)),
     )
     .unwrap();
     let Event::Exited { message, .. } = next_event(&mut rx) else {
@@ -317,7 +324,7 @@ fn e2e_unknown_host_key_is_reported_and_not_accepted() {
         &args,
         &HashMap::new(),
         tx,
-        Some(background::Readiness::new(0, 0)),
+        Some(background::Readiness::new(0)),
     )
     .unwrap();
     let Event::Exited { message, .. } = next_event(&mut rx) else {
@@ -325,7 +332,104 @@ fn e2e_unknown_host_key_is_reported_and_not_accepted() {
     };
     assert_eq!(
         super::tunnels::summary(&message),
-        crate::fl!("tunnel-error-host-key"),
+        crate::fl!("tunnel-error-host-key-new"),
+        "{message}"
+    );
+}
+
+/// Runs a dynamic tunnel to `target` with `config` as the OpenSSH
+/// configuration and returns its first event.
+fn first_event(name: &str, config: &str, target: &SshTarget) -> (Event, u32) {
+    let path = std::env::temp_dir().join(format!("termora-e2e-{name}-{}", std::process::id()));
+    std::fs::write(&path, config).unwrap();
+    let tunnels = Tunnel::parse_list(&format!("D {}", free_port())).unwrap();
+    let mut args = vec!["-F".to_string(), path.display().to_string()];
+    args.extend(tunnel_args(target, &tunnels));
+    let (tx, mut rx) = mpsc::unbounded();
+    let pid = background::spawn(
+        9,
+        "/usr/bin/ssh",
+        &args,
+        &HashMap::new(),
+        tx,
+        Some(background::Readiness::new(0)),
+    )
+    .unwrap();
+    let event = next_event(&mut rx);
+    let _ = std::fs::remove_file(path);
+    (event, pid)
+}
+
+#[test]
+#[ignore]
+fn e2e_a_changed_host_key_stops_the_destination_and_the_jump_host() {
+    let Some((dir, target)) = setup() else { return };
+    let base = std::fs::read_to_string(dir.join("ssh_config")).unwrap();
+    // Another key, recorded for the server.
+    let known = std::env::temp_dir().join(format!("termora-e2e-known-{}", std::process::id()));
+    let other =
+        std::fs::read_to_string(dir.join("id").canonicalize().unwrap().with_extension("pub"));
+    let key = other.unwrap();
+    let key: Vec<_> = key.split_whitespace().take(2).collect();
+    std::fs::write(&known, format!("[127.0.0.1]:22222 {}\n", key.join(" "))).unwrap();
+    let before = std::fs::read(&known).unwrap();
+    let wrong = format!(
+        "Host 127.0.0.1\n  UserKnownHostsFile {}\n  StrictHostKeyChecking yes\n{base}\n",
+        known.display()
+    );
+    let expect = |event: Event| {
+        let Event::Exited { message, .. } = event else {
+            panic!("never ready with a changed key")
+        };
+        assert_eq!(
+            super::tunnels::summary(&message),
+            crate::fl!("tunnel-error-host-key-changed"),
+            "{message}"
+        );
+    };
+    expect(first_event("changed", &wrong, &target).0);
+    // The jump host is the one with the changed key.
+    let jump = SshTarget {
+        host: "localhost".into(),
+        proxy_jump: "127.0.0.1:22222".into(),
+        ..target
+    };
+    expect(first_event("changed-jump", &wrong, &jump).0);
+    assert_eq!(
+        std::fs::read(&known).unwrap(),
+        before,
+        "nothing is accepted"
+    );
+    let _ = std::fs::remove_file(known);
+}
+
+#[test]
+#[ignore]
+fn e2e_a_jump_host_from_the_ssh_config_is_not_taken_for_the_destination() {
+    let Some((dir, target)) = setup() else { return };
+    let base = std::fs::read_to_string(dir.join("ssh_config")).unwrap();
+    let config = |port: u16| {
+        format!(
+            "Host destination\n  HostName localhost\n  Port {port}\n  \
+             HostKeyAlias [127.0.0.1]:22222\n  ProxyJump 127.0.0.1:22222\n{base}\n"
+        )
+    };
+    let through = SshTarget {
+        host: "destination".into(),
+        port: None,
+        ..target
+    };
+    let (event, pid) = first_event("jump", &config(22222), &through);
+    assert_eq!(event, Event::Ready(9));
+    background::stop(pid);
+    // The jump host answers, the destination does not: never ready.
+    let (event, _) = first_event("jump-down", &config(1), &through);
+    let Event::Exited { message, .. } = event else {
+        panic!("ready without a destination")
+    };
+    assert_eq!(
+        super::tunnels::summary(&message),
+        crate::fl!("tunnel-error-jump"),
         "{message}"
     );
 }
@@ -392,7 +496,7 @@ fn e2e_ipv6_loopback_forward() {
         &tunnel_args(&target, &tunnels),
         &HashMap::new(),
         tx,
-        Some(background::Readiness::new(0, 0)),
+        Some(background::Readiness::new(0)),
     )
     .unwrap();
     assert_eq!(next_event(&mut rx), Event::Ready(7));
@@ -471,66 +575,77 @@ fn e2e_sftp_browse_edit_and_transfer() {
 
     // Download and upload through quoted paths, as the browser does.
     let local = std::env::temp_dir().join(format!("termora-e2e-get-{}", std::process::id()));
-    let transfer = sftp::start_transfer(
-        args.clone(),
-        format!(
+    let get = |remote: &str| {
+        let file = download(&local);
+        let command = format!(
             "get {} {}\n",
-            sftp::quote(&renamed),
-            sftp::quote(&local.to_string_lossy())
-        ),
-        Some(local.clone()),
-    )
-    .unwrap();
-    block_on(transfer.done).unwrap().unwrap();
+            sftp::quote(remote),
+            sftp::quote(&file.part.to_string_lossy())
+        );
+        sftp::start_transfer(args.clone(), command, Some(file)).unwrap()
+    };
+    // Slow enough to be stopped half way.
+    let put = |remote_path: &str, slow: bool| {
+        let part = sftp::join(&remote, &sftp::part_name());
+        let mut args = args.clone();
+        if slow {
+            args.splice(0..0, ["-l".to_string(), "40000".into()]);
+        }
+        let command = sftp::upload_commands(&local.to_string_lossy(), &part, remote_path);
+        (
+            sftp::start_transfer(args, command, None).unwrap(),
+            std::path::PathBuf::from(part),
+        )
+    };
+    block_on(get(&renamed).done).unwrap().unwrap();
     assert_eq!(std::fs::read_to_string(&local).unwrap(), "hello");
     let up = sftp::join(&remote, "uploaded copy.txt");
-    let transfer = sftp::start_transfer(
-        args.clone(),
-        format!(
-            "put {} {}\n",
-            sftp::quote(&local.to_string_lossy()),
-            sftp::quote(&up)
-        ),
-        None,
-    )
-    .unwrap();
+    let (transfer, part) = put(&up, false);
     block_on(transfer.done).unwrap().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(dir.join("remote/uploaded copy.txt")).unwrap(),
-        "hello"
+    assert_eq!(std::fs::read_to_string(&up).unwrap(), "hello");
+    assert!(!part.exists());
+    // An existing destination is refused by the server and stays as it was.
+    std::fs::write(&up, "keep").unwrap();
+    let (transfer, part) = put(&up, false);
+    let error = block_on(transfer.done).unwrap().unwrap_err();
+    assert!(
+        error.contains("rename") && error.contains("Failure"),
+        "{error}"
     );
+    assert_eq!(std::fs::read_to_string(&up).unwrap(), "keep");
+    run(format!("rm {}\n", sftp::quote(&part.to_string_lossy()))).unwrap();
+    std::fs::remove_file(&local).unwrap();
 
-    // Large download: measure throughput, then cancel another one mid-way.
+    // Large download: same content, throughput, then another one cancelled.
     let big = sftp::join(&remote, "big.bin");
-    let size = std::fs::metadata(dir.join("remote/big.bin")).unwrap().len();
+    let content: Vec<u8> = (0..64u32 * 1024 * 1024 / 4)
+        .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    std::fs::write(&big, &content).unwrap();
     let timed = Instant::now();
-    let transfer = sftp::start_transfer(
-        args.clone(),
-        format!(
-            "get {} {}\n",
-            sftp::quote(&big),
-            sftp::quote(&local.to_string_lossy())
-        ),
-        Some(local.clone()),
-    )
-    .unwrap();
-    block_on(transfer.done).unwrap().unwrap();
+    block_on(get(&big).done).unwrap().unwrap();
     let elapsed = timed.elapsed();
     println!(
-        "download of {size} bytes: {elapsed:?} ({:.0} MiB/s)",
-        size as f64 / 1048576.0 / elapsed.as_secs_f64()
+        "download of {} bytes: {elapsed:?} ({:.0} MiB/s)",
+        content.len(),
+        content.len() as f64 / 1048576.0 / elapsed.as_secs_f64()
     );
-    assert_eq!(std::fs::metadata(&local).unwrap().len(), size);
-    let transfer = sftp::start_transfer(
-        args.clone(),
-        format!(
-            "get {} {}\n",
-            sftp::quote(&big),
-            sftp::quote(&local.to_string_lossy())
-        ),
-        Some(local.clone()),
-    )
-    .unwrap();
+    assert!(std::fs::read(&local).unwrap() == content, "same content");
+    let copy = sftp::join(&remote, "big copy.bin");
+    let (transfer, _) = put(&copy, false);
+    block_on(transfer.done).unwrap().unwrap();
+    assert!(std::fs::read(&copy).unwrap() == content, "same content");
+    std::fs::remove_file(&copy).unwrap();
+
+    // Cancelled half way: nothing under the final name.
+    let (transfer, part) = put(&copy, true);
+    eventually(|| part.exists().then_some(()));
+    background::stop(transfer.pid);
+    assert!(block_on(transfer.done).unwrap().is_err());
+    assert!(!std::path::Path::new(&copy).exists());
+    run(format!("rm {}\n", sftp::quote(&part.to_string_lossy()))).unwrap();
+    std::fs::remove_file(&local).unwrap();
+    let transfer = get(&big);
     std::thread::sleep(Duration::from_millis(30));
     background::stop(transfer.pid);
     assert!(
@@ -553,8 +668,20 @@ fn e2e_sftp_browse_edit_and_transfer() {
         "decoy"
     );
     std::fs::remove_file(dir.join("remote/a bXc.txt")).unwrap();
-    let _ = std::fs::remove_file(&local);
+    // The connection drops during an upload: an error, no file under the
+    // final name, and no other connection is made to go on.
+    std::fs::write(&local, &content).unwrap();
+    let (transfer, part) = put(&copy, true);
+    eventually(|| part.exists().then_some(()));
     background::stop(pid);
+    let error = block_on(transfer.done).unwrap().unwrap_err();
+    assert!(sftp::connection_lost(&error), "{error}");
+    assert!(!std::path::Path::new(&copy).exists());
+    eventually(|| (!control.exists()).then_some(()));
+    let error = block_on(sftp::run(args.clone(), "pwd\n".into())).unwrap_err();
+    assert!(sftp::connection_lost(&error), "{error}");
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(&local);
     assert!(matches!(
         eventually(|| rx.try_recv().ok()),
         Event::Exited { id: 3, .. }

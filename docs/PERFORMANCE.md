@@ -290,6 +290,17 @@ Display virtual, ordem alternada, n=6, carga média ~2–3. Mediana [mín.–má
 
 O termora rodou no barramento D-Bus isolado da homologação, sem os portais do desktop: a abertura mais rápida vem disso, não de uma melhoria. RSS +2,3 MiB em relação ao patamar anterior, com a mesma ressalva. Lote PTY dentro da dispersão. Rebuild release incremental 45–57 s; 124 testes unitários em 0,3 s; 9 de ponta a ponta em 1,8 s. Binário: 70,3 MB.
 
+## Homologação 05B — SFTP, túneis e rede
+
+Display virtual, barramento isolado, ordem alternada, n=6; máquina em uso (carga média ~3–4). Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term | 597 [520–671] | 268,2 [233–322] | 11,2 [0–40] | 259 [239–280] |
+| termora | 618 [577–709] | 273,8 [239–295] | 12,5 [0–24] | 259 [231–263] |
+
+Leitura: diferenças dentro da dispersão; patamar mínimo de RSS 233 e 239 MiB. RSS e CPU oscilaram nos dois programas por carga externa; a medição controlada fica para a 05C. Rebuild release incremental 45–65 s; 130 testes unitários em 0,3 s; 11 de ponta a ponta em 3,2 s. Binário: 70,4 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

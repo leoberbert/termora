@@ -48,7 +48,7 @@ const FORM_ID: &str = "sftp-form";
 pub enum SftpMessage {
     /// A text field took focus (the terminal must release the keyboard).
     InputFocus,
-    Listed(Result<(String, Vec<Entry>), String>),
+    Listed(u64, Result<(String, Vec<Entry>), String>),
     PathInput(String),
     PathSubmit,
     Up,
@@ -73,9 +73,16 @@ pub enum SftpMessage {
     Confirm,
     CancelMode,
     OpDone(Result<(), String>),
-    TransferDone(u64, Result<String, String>),
-    /// A partial upload was removed from the server.
-    CleanedUp,
+    TransferDone(u64, Result<Option<PathBuf>, String>),
+    /// A partial upload was removed from the server, or could not be.
+    CleanedUp(u64, Result<(), String>),
+    /// Starts a transfer that failed or was cancelled again.
+    Retry(u64),
+    /// Opens the connection again after it was lost.
+    Reconnect,
+    /// An answer to something a certain view asked. Another server's view may
+    /// have taken its place.
+    For(u64, Box<SftpMessage>),
     CancelTransfer(u64),
     ClearTransfers,
     /// Hide the browser; the connection and transfers keep running.
@@ -120,6 +127,7 @@ pub enum SftpRequest {
     PickDownloadDir,
     Hide,
     ToggleMaximize,
+    Reconnect,
     Close,
 }
 
@@ -174,13 +182,16 @@ struct TransferRow {
     label: String,
     upload: bool,
     local: PathBuf,
-    /// Remote file an upload creates (removed again if it does not finish).
     remote: String,
+    /// File being written, next to its destination: the local one of a
+    /// download, the remote one of an upload.
+    part: String,
     total: u64,
     progress: f32,
-    command: String,
     state: TransferState,
     cancel_requested: bool,
+    /// The remote temporary file may still be there.
+    residue: bool,
 }
 
 /// Table column of the file manager.
@@ -203,6 +214,10 @@ pub enum FilesTab {
 }
 
 pub struct SftpView {
+    /// Tells this view's answers from those of the one it replaced.
+    epoch: u64,
+    /// Latest listing asked for; earlier ones are ignored.
+    listing: u64,
     /// Sort column and direction (ascending when true). Folders stay first.
     sort: (SortColumn, bool),
     /// Narrows the current directory's listing; never sent to the server.
@@ -223,6 +238,10 @@ pub struct SftpView {
     pending_upload: Option<String>,
     /// Disconnecting: waits for partial files to be removed.
     closing: bool,
+    /// Folder that was shown before reconnecting.
+    resume: Option<String>,
+    /// Shown with the next listing.
+    notice: Option<String>,
     /// Partial uploads being removed.
     cleanups: usize,
     target: SshTarget,
@@ -239,8 +258,11 @@ pub struct SftpView {
     next_transfer: u64,
 }
 
-fn to_app(message: SftpMessage) -> Message {
-    Message::Sessions(super::panel::SessionsMessage::Sftp(message))
+fn to_app(epoch: u64, message: SftpMessage) -> Message {
+    Message::Sessions(super::panel::SessionsMessage::Sftp(SftpMessage::For(
+        epoch,
+        Box::new(message),
+    )))
 }
 
 /// `~/Downloads` if it exists, else the home directory.
@@ -267,9 +289,36 @@ fn size_label(size: u64) -> String {
     }
 }
 
+/// Why the connection could not be made: the known causes explained, and
+/// OpenSSH's conclusion.
+fn connection_error(message: &str) -> String {
+    let summary = crate::connections::tunnels::summary(message);
+    if summary == fl!("tunnel-error-unknown") {
+        return message.to_string();
+    }
+    match message.lines().last() {
+        Some(last) => format!("{summary}\n{last}"),
+        None => summary,
+    }
+}
+
+/// What to tell about a transfer that failed.
+fn transfer_error(error: String, upload: bool) -> String {
+    if sftp::connection_lost(&error) {
+        fl!("sftp-dropped")
+    } else if upload && error.contains("rename") && error.contains("Failure") {
+        fl!("sftp-destination-taken")
+    } else {
+        error
+    }
+}
+
 impl SftpView {
     pub fn new(session_id: String, name: String, target: SshTarget, control: PathBuf) -> Self {
+        static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            listing: 0,
             sort: (SortColumn::Name, true),
             filter: String::new(),
             tab: FilesTab::Files,
@@ -283,6 +332,8 @@ impl SftpView {
             settings: TransferSettings::default(),
             pending_upload: None,
             closing: false,
+            resume: None,
+            notice: None,
             cleanups: 0,
             target,
             control,
@@ -307,20 +358,70 @@ impl SftpView {
     pub fn connected(&mut self) -> Task<cosmic::Action<Message>> {
         self.ready = true;
         self.error = None;
-        self.list(None)
+        let resume = self.resume.clone();
+        self.list(resume)
     }
 
     pub fn failed(&mut self, message: String) {
-        self.ready = false;
-        self.error = Some(if message.is_empty() {
+        self.error = Some(if self.ready {
+            fl!("sftp-connection-lost")
+        } else if message.is_empty() {
             fl!("sftp-connection-closed")
         } else {
-            message
+            connection_error(&message)
         });
+        self.ready = false;
+        self.busy = false;
+        // Nothing goes on by itself over a later connection.
+        for row in &mut self.transfers {
+            if row.state == TransferState::Queued {
+                row.state = TransferState::Failed(fl!("sftp-not-started"));
+            }
+        }
+    }
+
+    /// Shows a problem in the browser; the next listing clears it.
+    pub fn report(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    /// The browser this one replaces: ids go on, and what did not finish on
+    /// the same server can be tried again.
+    pub fn replace(&mut self, old: Self) {
+        self.next_transfer = old.next_transfer;
+        if old.session_id != self.session_id || old.target != self.target {
+            return;
+        }
+        // The same folder again: an upload must not end up somewhere else
+        // just because the connection was made anew.
+        self.resume = Some(old.cwd).filter(|cwd| !cwd.is_empty()).or(old.resume);
+        self.transfers = old.transfers;
+        for row in &mut self.transfers {
+            if matches!(row.state, TransferState::Queued | TransferState::Running(_)) {
+                // Its end will not be told: the old view is gone.
+                row.residue = row.upload && row.state != TransferState::Queued;
+                row.state = if row.cancel_requested {
+                    TransferState::Cancelled
+                } else {
+                    TransferState::Failed(fl!("sftp-dropped"))
+                };
+            }
+        }
+    }
+
+    /// Socket of the connection this view uses.
+    pub fn control(&self) -> &std::path::Path {
+        &self.control
     }
 
     fn list(&mut self, path: Option<String>) -> Task<cosmic::Action<Message>> {
+        if path.as_deref().is_some_and(|p| !sftp::is_line(p)) {
+            self.error = Some(fl!("sftp-invalid-name"));
+            return Task::none();
+        }
         self.busy = true;
+        self.listing += 1;
+        let (epoch, listing) = (self.epoch, self.listing);
         let mut commands = String::new();
         if let Some(path) = path {
             commands.push_str(&format!("cd {}\n", sftp::quote(&path)));
@@ -336,14 +437,17 @@ impl SftpView {
                     .to_string();
                 (cwd, sftp::parse_listing(&out))
             });
-            to_app(SftpMessage::Listed(result))
+            to_app(epoch, SftpMessage::Listed(listing, result))
         })
     }
 
     fn operation(&mut self, commands: String) -> Task<cosmic::Action<Message>> {
         self.busy = true;
+        let epoch = self.epoch;
         let work = sftp::run(self.args(), commands);
-        cosmic::task::future(async move { to_app(SftpMessage::OpDone(work.await.map(|_| ()))) })
+        cosmic::task::future(
+            async move { to_app(epoch, SftpMessage::OpDone(work.await.map(|_| ()))) },
+        )
     }
 
     fn entry(&self, name: &str) -> Option<&Entry> {
@@ -375,46 +479,113 @@ impl SftpView {
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
+            if path.to_str().is_none_or(|p| !sftp::is_line(p)) {
+                self.error = Some(fl!(
+                    "sftp-unusable-name",
+                    name = name.escape_debug().to_string()
+                ));
+                continue;
+            }
             let remote = sftp::join(&self.cwd, &self.free_remote_name(&name));
             let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            let command = format!(
-                "put {} {}\n",
-                sftp::quote(&path.to_string_lossy()),
-                sftp::quote(&remote)
-            );
-            self.queue(name, true, path.clone(), remote, total, command);
+            // The name it gets there: "a.log (2)" if "a.log" exists.
+            let name = remote.rsplit('/').next().unwrap_or(&name).to_string();
+            self.queue(name, true, path.clone(), remote, total);
         }
         self.pump()
     }
 
-    fn queue(
-        &mut self,
-        label: String,
-        upload: bool,
-        local: PathBuf,
-        remote: String,
-        total: u64,
-        command: String,
-    ) {
+    fn queue(&mut self, label: String, upload: bool, local: PathBuf, remote: String, total: u64) {
         self.transfers.push(TransferRow {
             id: self.next_transfer,
             label,
             upload,
             local,
             remote,
+            part: String::new(),
             total,
             progress: 0.0,
-            command,
             state: TransferState::Queued,
             cancel_requested: false,
+            residue: false,
         });
         self.next_transfer += 1;
     }
 
+    /// Queues a transfer that ended early once more, as the user asked, with
+    /// its destination checked again. The finished file still never replaces
+    /// another one.
+    fn retry(&mut self, id: u64) -> Task<cosmic::Action<Message>> {
+        let Some(row) = self.transfers.iter().find(|t| t.id == id) else {
+            return Task::none();
+        };
+        if !self.ready
+            || !matches!(
+                row.state,
+                TransferState::Failed(_) | TransferState::Cancelled
+            )
+        {
+            return Task::none();
+        }
+        let (upload, local, mut remote) = (row.upload, row.local.clone(), row.remote.clone());
+        // Here the listing tells whether the name is still free.
+        if upload && sftp::parent(&remote) == self.cwd {
+            let name = remote.rsplit('/').next().unwrap_or_default();
+            remote = sftp::join(&self.cwd, &self.free_remote_name(name));
+        }
+        let place = if upload {
+            local
+                .is_file()
+                .then(|| local.clone())
+                .ok_or(fl!("sftp-source-missing"))
+        } else {
+            let dir = local.parent().filter(|dir| dir.is_dir());
+            dir.map(|dir| {
+                let name = remote.rsplit('/').next().unwrap_or_default();
+                sftp::free_local_path(dir, name, |p| {
+                    self.transfers.iter().any(|t| {
+                        !t.upload
+                            && matches!(t.state, TransferState::Queued | TransferState::Running(_))
+                            && t.local == p
+                    })
+                })
+            })
+            .ok_or(fl!(
+                "sftp-download-dir-missing",
+                path = local.parent().unwrap_or(&local).display().to_string()
+            ))
+        };
+        let Some(row) = self.transfers.iter_mut().find(|t| t.id == id) else {
+            return Task::none();
+        };
+        match place {
+            Ok(local) => {
+                if upload {
+                    row.total = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
+                    row.label = remote.rsplit('/').next().unwrap_or_default().to_string();
+                    row.remote = remote;
+                } else if let Some(name) = local.file_name() {
+                    row.label = name.to_string_lossy().into_owned();
+                }
+                row.local = local;
+                row.progress = 0.0;
+                row.cancel_requested = false;
+                row.residue = false;
+                row.state = TransferState::Queued;
+            }
+            Err(error) => row.state = TransferState::Failed(error),
+        }
+        self.pump()
+    }
+
     /// Starts queued transfers up to the concurrency limit.
     fn pump(&mut self) -> Task<cosmic::Action<Message>> {
+        if !self.ready {
+            return Task::none();
+        }
         let mut tasks = Vec::new();
         let args = self.args();
+        let epoch = self.epoch;
         let mut running = self
             .transfers
             .iter()
@@ -427,11 +598,26 @@ impl SftpView {
             if row.state != TransferState::Queued {
                 continue;
             }
-            match sftp::start_transfer(
-                args.clone(),
-                row.command.clone(),
-                (!row.upload).then(|| row.local.clone()),
-            ) {
+            let (command, download) = if row.upload {
+                row.part = sftp::join(&sftp::parent(&row.remote), &sftp::part_name());
+                let local = row.local.to_string_lossy();
+                (sftp::upload_commands(&local, &row.part, &row.remote), None)
+            } else {
+                let part = row.local.with_file_name(sftp::part_name());
+                row.part = part.to_string_lossy().into_owned();
+                (
+                    format!(
+                        "get {} {}\n",
+                        sftp::quote(&row.remote),
+                        sftp::quote(&row.part)
+                    ),
+                    Some(sftp::Download {
+                        part,
+                        dest: row.local.clone(),
+                    }),
+                )
+            };
+            match sftp::start_transfer(args.clone(), command, download) {
                 Ok(transfer) => {
                     row.state = TransferState::Running(transfer.pid);
                     running += 1;
@@ -441,7 +627,7 @@ impl SftpView {
                         let result = done
                             .await
                             .unwrap_or_else(|_| Err("transfer worker stopped".into()));
-                        to_app(SftpMessage::TransferDone(id, result))
+                        to_app(epoch, SftpMessage::TransferDone(id, result))
                     }));
                 }
                 Err(error) => row.state = TransferState::Failed(error.to_string()),
@@ -458,14 +644,7 @@ impl SftpView {
 
     #[cfg(test)]
     pub fn queue_for_test(&mut self) {
-        self.queue(
-            "f".into(),
-            false,
-            "/tmp/f".into(),
-            String::new(),
-            1,
-            String::new(),
-        );
+        self.queue("f".into(), false, "/tmp/f".into(), String::new(), 1);
     }
 
     /// Closes a rename, new folder, permissions or delete form; whether
@@ -592,18 +771,20 @@ impl SftpView {
                     && t.local == p
             })
         });
-        let command = format!(
-            "get {} {}\n",
-            sftp::quote(&remote),
-            sftp::quote(&local.to_string_lossy())
-        );
+        if local.to_str().is_none_or(|p| !sftp::is_line(p)) || !sftp::is_line(&remote) {
+            self.error = Some(fl!(
+                "sftp-unusable-name",
+                name = name.escape_debug().to_string()
+            ));
+            return Task::none();
+        }
         // The label is the local name: two downloads of one file stay
         // distinguishable ("a.log", "a.log (2)").
         let label = local
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.to_string());
-        self.queue(label, false, local, remote, size, command);
+        self.queue(label, false, local, remote, size);
         self.pump()
     }
 
@@ -611,7 +792,7 @@ impl SftpView {
     pub fn tick(&mut self) {
         for row in &mut self.transfers {
             if matches!(row.state, TransferState::Running(_)) && !row.upload && row.total > 0 {
-                let current = std::fs::metadata(&row.local).map(|m| m.len()).unwrap_or(0);
+                let current = std::fs::metadata(&row.part).map(|m| m.len()).unwrap_or(0);
                 row.progress = (current as f32 / row.total as f32).min(1.0);
             }
         }
@@ -637,7 +818,7 @@ impl SftpView {
         self.stop_all();
         for row in &self.transfers {
             if !row.upload && matches!(row.state, TransferState::Running(_)) {
-                let _ = std::fs::remove_file(&row.local);
+                let _ = std::fs::remove_file(&row.part);
             }
         }
     }
@@ -655,7 +836,18 @@ impl SftpView {
         let task = match message {
             // Handled by the app (keyboard focus leaves the terminal).
             SftpMessage::InputFocus => Task::none(),
-            SftpMessage::Listed(result) => {
+            SftpMessage::For(epoch, message) => {
+                if epoch != self.epoch {
+                    return (Task::none(), None);
+                }
+                return self.update(*message);
+            }
+            SftpMessage::Reconnect => return (Task::none(), Some(SftpRequest::Reconnect)),
+            SftpMessage::Retry(id) => self.retry(id),
+            SftpMessage::Listed(listing, result) => {
+                if listing != self.listing {
+                    return (Task::none(), None);
+                }
                 self.busy = false;
                 match result {
                     Ok((cwd, entries)) => {
@@ -669,9 +861,19 @@ impl SftpView {
                             self.path_input = cwd.clone();
                         }
                         self.cwd = cwd;
+                        self.resume = None;
                         self.entries = entries;
                         self.sort_entries();
-                        self.error = None;
+                        self.error = self.notice.take();
+                    }
+                    // Why the connection ended is told by `failed`.
+                    Err(error) if sftp::connection_lost(&error) => {
+                        self.error = Some(fl!("sftp-connection-lost"));
+                    }
+                    // The folder is gone: start over, telling why.
+                    Err(error) if self.resume.take().is_some() => {
+                        self.notice = Some(error);
+                        return (self.list(None), None);
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -813,25 +1015,25 @@ impl SftpView {
                 let commands = match &self.mode {
                     Mode::Rename { dir, name, input } => {
                         let input = input.trim();
-                        if input.is_empty() || input.contains('/') {
+                        if input.is_empty() || input.contains('/') || !sftp::is_line(input) {
                             self.error = Some(fl!("sftp-invalid-name"));
                             return (Task::none(), None);
                         }
-                        // OpenSSH's rename may replace an existing file
-                        // (posix-rename); never let it.
+                        // The listing may be old: `-l` below makes the server
+                        // refuse too.
                         if input != name && *dir == self.cwd && self.entry(input).is_some() {
                             self.error = Some(fl!("sftp-name-exists", name = input));
                             return (Task::none(), None);
                         }
                         format!(
-                            "rename {} {}\n",
+                            "rename -l {} {}\n",
                             sftp::quote(&sftp::join(dir, name)),
                             sftp::quote(&sftp::join(dir, input))
                         )
                     }
                     Mode::Mkdir { dir, input } => {
                         let input = input.trim();
-                        if input.is_empty() || input.contains('/') {
+                        if input.is_empty() || input.contains('/') || !sftp::is_line(input) {
                             self.error = Some(fl!("sftp-invalid-name"));
                             return (Task::none(), None);
                         }
@@ -880,29 +1082,39 @@ impl SftpView {
                 let mut cleanup = None;
                 if let Some(row) = self.transfers.iter_mut().find(|t| t.id == id) {
                     row.state = match result {
-                        Ok(_) => {
+                        Ok(path) => {
                             row.progress = 1.0;
                             refresh = row.upload;
+                            // Another file may have taken the name meanwhile.
+                            if let Some(path) = path {
+                                if let Some(name) = path.file_name() {
+                                    row.label = name.to_string_lossy().into_owned();
+                                }
+                                row.local = path;
+                            }
                             TransferState::Done
                         }
                         Err(_) if row.cancel_requested => TransferState::Cancelled,
-                        Err(error) => TransferState::Failed(error),
+                        Err(error) => TransferState::Failed(transfer_error(error, row.upload)),
                     };
                     if row.upload && row.state != TransferState::Done {
-                        // No partial upload is left behind (the name was
-                        // reserved for it); downloads clean up on their own.
-                        cleanup = Some(format!("rm {}\n", sftp::quote(&row.remote)));
+                        // Only the temporary file: the final name was never
+                        // this transfer's unless it completed.
+                        if self.ready {
+                            cleanup = Some(format!("rm {}\n", sftp::quote(&row.part)));
+                        } else {
+                            row.residue = true;
+                        }
                     }
                 }
                 let next = self.pump();
                 if let Some(commands) = cleanup {
-                    // Best effort: the file may not exist if it never started.
-                    // and the listing is refreshed either way.
                     self.cleanups += 1;
+                    let epoch = self.epoch;
                     let work = sftp::run(self.args(), commands);
                     let done = cosmic::task::future(async move {
-                        let _ = work.await;
-                        to_app(SftpMessage::CleanedUp)
+                        let result = work.await.map(|_| ());
+                        to_app(epoch, SftpMessage::CleanedUp(id, result))
                     });
                     return (Task::batch([next, done]), None);
                 }
@@ -916,10 +1128,20 @@ impl SftpView {
                     next
                 }
             }
-            SftpMessage::CleanedUp => {
+            SftpMessage::CleanedUp(id, result) => {
                 self.cleanups = self.cleanups.saturating_sub(1);
+                if let Err(error) = result
+                    // It may have ended before creating the file.
+                    && !error.contains("No such file")
+                    && let Some(row) = self.transfers.iter_mut().find(|t| t.id == id)
+                {
+                    row.residue = true;
+                }
                 if self.closing {
                     return (Task::none(), self.closed());
+                }
+                if !self.ready {
+                    return (Task::none(), None);
                 }
                 let cwd = self.cwd.clone();
                 self.list(Some(cwd))
@@ -1033,15 +1255,8 @@ impl SftpView {
                 )
                 .spacing(6),
         );
-        if let Some(error) = &self.error {
-            column = column.push(
-                widget::container(widget::text::caption(error.clone()))
-                    .padding([6, 8])
-                    .width(Length::Fill)
-                    .class(cosmic::theme::Container::custom(
-                        crate::design::error_banner_style,
-                    )),
-            );
+        if let Some(banner) = self.error_banner() {
+            column = column.push(banner);
         }
         if !self.ready {
             return column.push(self.transfers_view()).into();
@@ -1312,15 +1527,8 @@ impl SftpView {
         let mut column = widget::column::with_capacity(5)
             .push(header)
             .spacing(spacing.space_xxs);
-        if let Some(error) = &self.error {
-            column = column.push(
-                widget::container(widget::text::caption(error.clone()))
-                    .padding([6, 8])
-                    .width(Length::Fill)
-                    .class(cosmic::theme::Container::custom(
-                        crate::design::error_banner_style,
-                    )),
-            );
+        if let Some(banner) = self.error_banner() {
+            column = column.push(banner);
         }
         if let Some(form) = self.mode_view() {
             column = column.push(form);
@@ -1340,6 +1548,8 @@ impl SftpView {
                         .into()
                 }
             }
+            // The banner tells what happened.
+            FilesTab::Files if !self.ready && self.error.is_some() => widget::Space::new().into(),
             FilesTab::Files if !self.ready => widget::container(
                 widget::text::body(fl!("sftp-connecting")).class(cosmic::theme::Text::Color(muted)),
             )
@@ -1930,6 +2140,28 @@ impl SftpView {
         )
     }
 
+    fn error_banner(&self) -> Option<Element<'_, SftpMessage>> {
+        let error = self.error.as_ref()?;
+        let mut row = widget::row::with_capacity(2)
+            .push(widget::text::caption(error.clone()).width(Length::Fill))
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if !self.ready {
+            row = row.push(
+                widget::button::standard(fl!("sftp-reconnect")).on_press(SftpMessage::Reconnect),
+            );
+        }
+        Some(
+            widget::container(row)
+                .padding([6, 8])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(
+                    crate::design::error_banner_style,
+                ))
+                .into(),
+        )
+    }
+
     /// Transfer queue rows: active and queued first.
     fn transfer_rows(&self) -> widget::Column<'_, SftpMessage, cosmic::Theme> {
         let muted = crate::design::secondary_text();
@@ -1941,6 +2173,9 @@ impl SftpView {
         for row in ordered {
             let (status, color, active) = match &row.state {
                 TransferState::Queued => (fl!("sftp-queued"), muted, true),
+                TransferState::Running(_) if row.cancel_requested => {
+                    (fl!("sftp-cancelling"), muted, false)
+                }
                 TransferState::Running(_) if row.upload => (
                     fl!("sftp-uploading", size = size_label(row.total)),
                     muted,
@@ -1957,7 +2192,19 @@ impl SftpView {
                     true,
                 ),
                 TransferState::Done => (fl!("sftp-done"), crate::design::success_text(), false),
-                TransferState::Failed(error) => (error.clone(), crate::design::error_text(), false),
+                TransferState::Failed(error) => {
+                    let error = if row.residue {
+                        format!("{error} {}", fl!("sftp-residue"))
+                    } else {
+                        error.clone()
+                    };
+                    (error, crate::design::error_text(), false)
+                }
+                TransferState::Cancelled if row.residue => (
+                    format!("{} {}", fl!("sftp-cancelled"), fl!("sftp-residue")),
+                    crate::design::warning_text(),
+                    false,
+                ),
                 TransferState::Cancelled => (fl!("sftp-cancelled"), muted, false),
             };
             let mut name = widget::row::with_capacity(3)
@@ -1987,6 +2234,17 @@ impl SftpView {
                     fl!("sftp-cancel-transfer"),
                     SftpMessage::CancelTransfer(row.id),
                 ));
+            } else if self.ready
+                && matches!(
+                    row.state,
+                    TransferState::Failed(_) | TransferState::Cancelled
+                )
+            {
+                name = name.push(icon_button(
+                    "view-refresh-symbolic",
+                    fl!("sftp-retry"),
+                    SftpMessage::Retry(row.id),
+                ));
             }
             let mut item = widget::column::with_capacity(3)
                 .push(name)
@@ -2002,7 +2260,10 @@ impl SftpView {
                 .spacing(2);
             // Real progress only: downloads grow a local file; uploads report
             // nothing until they end.
-            if matches!(row.state, TransferState::Running(_)) && !row.upload {
+            if matches!(row.state, TransferState::Running(_))
+                && !row.upload
+                && !row.cancel_requested
+            {
                 item = item.push(
                     widget::container(
                         widget::progress_bar::determinate_linear(row.progress).width(Length::Fill),
@@ -2250,6 +2511,88 @@ mod tests {
     }
 
     #[test]
+    fn nothing_goes_on_by_itself_after_the_connection_is_lost() {
+        let mut v = view();
+        v.ready = true;
+        v.queue_for_test();
+        v.queue_for_test();
+        v.transfers[0].upload = true;
+        v.transfers[0].state = TransferState::Running(u32::MAX);
+        v.failed(String::new());
+        assert!(matches!(v.transfers[1].state, TransferState::Failed(_)));
+        let _ = v.update(SftpMessage::TransferDone(
+            1,
+            Err("Connection closed".into()),
+        ));
+        assert_eq!(
+            v.transfers[0].state,
+            TransferState::Failed(fl!("sftp-dropped"))
+        );
+        assert!(v.transfers[0].residue, "the server could not be asked");
+        // The same server again: listed, but only started on request.
+        v.cwd = "/srv/app".into();
+        let mut again = view();
+        again.replace(v);
+        again.ready = true;
+        let _ = again.pump();
+        assert_eq!(again.pending_transfers(), 0);
+        assert_eq!(again.transfers.len(), 2);
+        assert_eq!(again.resume.as_deref(), Some("/srv/app"), "same folder");
+        // Another server gets none of them, nor their ids.
+        let mut other = view();
+        other.session_id = "other".into();
+        other.replace(again);
+        assert!(other.transfers.is_empty());
+        assert_eq!(other.next_transfer, 3);
+    }
+
+    #[test]
+    fn answers_meant_for_the_previous_server_are_ignored() {
+        let mut v = view();
+        v.listing = 1;
+        let listed = |epoch| {
+            SftpMessage::For(
+                epoch,
+                Box::new(SftpMessage::Listed(
+                    1,
+                    Ok(("/other".into(), vec![file("x")])),
+                )),
+            )
+        };
+        let _ = v.update(listed(v.epoch + 1));
+        assert!(v.entries.is_empty() && v.cwd.is_empty());
+        let _ = v.update(listed(v.epoch));
+        assert_eq!(v.cwd, "/other");
+    }
+
+    #[test]
+    fn a_changed_host_key_is_explained_without_a_way_around_it() {
+        let mut v = view();
+        v.failed(
+            "Add correct host key in /x to get rid of this message.\n\
+             Host key for h has changed and you have requested strict checking.\n\
+             Host key verification failed."
+                .into(),
+        );
+        let error = v.error.unwrap();
+        assert!(error.starts_with(&fl!("tunnel-error-host-key-changed")));
+        assert!(!error.contains("get rid"), "{error}");
+        assert!(error.ends_with("Host key verification failed."));
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_never_becomes_a_command() {
+        let mut v = view();
+        v.cwd = "/srv".into();
+        let _ = v.upload(&["/tmp/a\n!touch pwned".into()]);
+        assert!(v.transfers.is_empty() && v.error.is_some());
+        let _ = v.update(SftpMessage::StartMkdir);
+        let _ = v.update(SftpMessage::Input("a\n!id".into()));
+        let _ = v.update(SftpMessage::Confirm);
+        assert!(!v.busy, "no command was sent");
+    }
+
+    #[test]
     fn a_missing_download_folder_is_reported_not_replaced() {
         let mut v = view();
         v.entries = vec![file("a.log")];
@@ -2268,10 +2611,11 @@ mod tests {
         v.transfers[0].upload = true;
         v.transfers[0].state = TransferState::Running(u32::MAX);
         v.closing = true;
+        v.ready = true;
         v.transfers[0].cancel_requested = true;
         let (_, request) = v.update(SftpMessage::TransferDone(1, Err("x".into())));
         assert!(request.is_none(), "the partial upload is still there");
-        let (_, request) = v.update(SftpMessage::CleanedUp);
+        let (_, request) = v.update(SftpMessage::CleanedUp(1, Ok(())));
         assert!(matches!(request, Some(SftpRequest::Close)));
     }
 
@@ -2286,14 +2630,7 @@ mod tests {
         let reserve = |v: &mut SftpView| {
             let local =
                 sftp::free_local_path(&dir, "a.log", |p| v.transfers.iter().any(|t| t.local == p));
-            v.queue(
-                "a.log".into(),
-                false,
-                local,
-                "/srv/a.log".into(),
-                4,
-                String::new(),
-            );
+            v.queue("a.log".into(), false, local, "/srv/a.log".into(), 4);
         };
         reserve(&mut v);
         reserve(&mut v);
@@ -2399,7 +2736,6 @@ mod tests {
                 format!("/tmp/{label}").into(),
                 String::new(),
                 10,
-                String::new(),
             );
             assert_eq!(v.transfers[n].state, TransferState::Queued);
         }
@@ -2431,6 +2767,6 @@ mod tests {
         assert!(v.cancel_form());
         assert!(matches!(v.mode, Mode::Browse));
         assert!(SftpMessage::Select("f".into()).takes_focus());
-        assert!(!SftpMessage::TransferDone(1, Ok(String::new())).takes_focus());
+        assert!(!SftpMessage::TransferDone(1, Ok(None)).takes_focus());
     }
 }

@@ -58,3 +58,8 @@
   - Se o chaveiro falhar ao conectar, um diálogo permite tentar de novo ou digitar a senha no terminal.
   - Corrigido: renomear uma senha para um nome já usado apagava a outra; editar depois de renomear falhava; um chaveiro trancado não era desbloqueado pelo gerenciador de senhas. Senha nova começa oculta.
   - Corrigido: fechar a janela pelo gerenciador de janelas encerrava túneis e transferências sem pedir confirmação.
+- Homologação, parte 2: SFTP, túneis e rede instável.
+  - Transferências usam um nome temporário e só o arquivo completo recebe o nome final, sem substituir outro. Se a conexão cair, nada continua sozinho: as transferências ficam como falhas e podem ser repetidas com Tentar novamente depois de Reconectar, que volta à mesma pasta.
+  - Corrigido: uma queda deixava a fila prosseguir por outra conexão; respostas atrasadas de um servidor podiam aparecer no gerenciador de outro; um nome de arquivo com quebra de linha podia executar comandos; renomear podia substituir um arquivo criado depois da listagem.
+  - Túneis: um jump host definido em `~/.ssh/config` não faz mais o túnel aparecer ativo antes da hora. Mensagens próprias para chave de host desconhecida, chave alterada e falha do servidor intermediário.
+  - Corrigido: atalhos digitados no seletor de arquivos agiam na janela do Termora.
