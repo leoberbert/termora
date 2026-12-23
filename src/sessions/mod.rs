@@ -71,6 +71,9 @@ pub struct Catalog {
     /// Most recent first, bounded.
     pub history: Vec<HistoryEntry>,
     pub workspaces: Vec<Workspace>,
+    /// Local dates (`YYYY-MM-DD`) when the catalog was read.
+    pub today: String,
+    pub yesterday: String,
 }
 
 /// One finished connection attempt.

@@ -18,7 +18,7 @@ Fase 1 implementada: identidade, namespaces e coexistência verificados. Fase 2 
 
 ## Consolidação e bloqueios da versão estável
 
-Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMANCE.md)). Próxima etapa: configurações, personalização e consistência visual. Antes de publicar uma versão estável falta validar no aplicativo em execução:
+Consolidação feita (ver [changelog](CHANGELOG.md) e [medições](docs/PERFORMANCE.md)). Configurações, personalização e consistência visual também feitas. Antes de publicar uma versão estável falta validar no aplicativo em execução:
 
 - Chaveiro lento, cancelado ou que recusa, com troca de aba durante a espera; colagem de senha.
 - Seletor de arquivos do SFTP com troca de sessão e de pasta; cancelamento de envio e download.

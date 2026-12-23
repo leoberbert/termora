@@ -36,7 +36,6 @@ use cosmic_text::{Family, Stretch, Weight, fontdb::FaceInfo};
 use localize::LANGUAGE_SORTER;
 use std::{
     any::TypeId,
-    cell::Cell,
     cmp,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
@@ -75,6 +74,7 @@ mod host;
 mod identity;
 mod localize;
 mod sessions;
+mod settings;
 mod tree_view;
 
 use menu::menu_bar;
@@ -338,7 +338,9 @@ impl Action {
             Self::CopyOrSigint => Message::CopyOrSigint(entity_opt),
             Self::CopyPrimary => Message::CopyPrimary(entity_opt),
             Self::Find => Message::Find(true),
-            Self::KeyboardShortcuts => Message::ToggleContextPage(ContextPage::KeyboardShortcuts),
+            Self::KeyboardShortcuts => {
+                Message::ToggleContextPage(ContextPage::Settings(settings::Page::Shortcuts))
+            }
             Self::LaunchUrlByMenu => Message::LaunchUrlByMenu,
             Self::PaneFocusDown => Message::PaneFocusAdjacent(pane_grid::Direction::Down),
             Self::PaneFocusLeft => Message::PaneFocusAdjacent(pane_grid::Direction::Left),
@@ -354,7 +356,7 @@ impl Action {
             Self::ProfileOpen(profile_id) => Message::ProfileOpen(*profile_id),
             Self::Profiles => Message::ToggleContextPage(ContextPage::Profiles),
             Self::SelectAll => Message::SelectAll(entity_opt),
-            Self::Settings => Message::ToggleContextPage(ContextPage::Settings),
+            Self::Settings => Message::ToggleSettings,
             Self::ShowHeaderBar(show_headerbar) => Message::ShowHeaderBar(*show_headerbar),
             Self::TabActivate0 => Message::TabActivateJump(0),
             Self::TabActivate1 => Message::TabActivateJump(1),
@@ -438,6 +440,7 @@ pub enum Message {
     Modifiers(Modifiers),
     ShortcutCaptureCancel,
     ShortcutCaptureStart(shortcuts::KeyBindAction),
+    SettingsScrolled(f32),
     ShortcutConflictCancel,
     ShortcutConflictReplace,
     ShortcutRemove(shortcuts::Binding, shortcuts::BindingSource),
@@ -525,7 +528,6 @@ pub enum Message {
     ReorderTab(Pane, ReorderEvent),
     Surface(surface::Action<Message>),
     SelectAll(Option<segmented_button::Entity>),
-    ShowAdvancedFontSettings(bool),
     ShowHeaderBar(bool),
     ShowPaneBorders(bool),
     UiDensity(Density),
@@ -549,6 +551,19 @@ pub enum Message {
     TermEventTx(mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, TermEvent)>),
     ToggleFullscreen,
     ToggleContextPage(ContextPage),
+    /// Shows a page; unlike the toggle it never closes the dialog.
+    ContextPage(ContextPage),
+    /// Opens the settings on the category used last, or closes them.
+    ToggleSettings,
+    Scrollback(usize),
+    TunnelTimeout(usize),
+    SftpParallel(usize),
+    PickDownloadDir,
+    DownloadDirPicked(DialogResult),
+    DownloadDir(Option<PathBuf>),
+    AskRestore(settings::Restore),
+    RestoreConfirm,
+    RestoreCancel,
     UpdateDefaultProfile((bool, ProfileId)),
     UseBrightBold(bool),
     WindowClose,
@@ -564,9 +579,8 @@ pub enum Message {
 pub enum ContextPage {
     About,
     ColorSchemes(ColorSchemeKind),
-    KeyboardShortcuts,
     Profiles,
-    Settings,
+    Settings(settings::Page),
     #[cfg(feature = "password_manager")]
     PasswordManager,
 }
@@ -620,10 +634,8 @@ pub struct App {
     color_scheme_rename_id: widget::Id,
     color_scheme_tab_model: widget::segmented_button::SingleSelectModel,
     profile_expanded: Option<ProfileId>,
-    show_advanced_font_settings: bool,
     shortcut_capture: Option<shortcuts::KeyBindAction>,
     shortcut_conflict: Option<ShortcutConflict>,
-    shortcut_search_focus: Cell<bool>,
     shortcut_search_id: widget::Id,
     shortcut_search_regex: Option<regex::Regex>,
     shortcut_search_value: String,
@@ -660,6 +672,17 @@ pub struct App {
     tunnel_attempts: HashMap<String, u64>,
     sftp_attempt: u64,
     reconnect_prompt: Option<ReconnectPrompt>,
+    /// The settings dialog shows `context_page`.
+    settings_open: bool,
+    /// Category used last.
+    settings_page: settings::Page,
+    settings_scroll_id: widget::Id,
+    /// Kept so that a confirmation, which replaces the dialog, returns to
+    /// the same place.
+    settings_scroll: f32,
+    restore_prompt: Option<settings::Restore>,
+    /// Why the captured combination was refused.
+    shortcut_error: Option<String>,
 }
 
 /// Identifies a local terminal (stored as tab data), from the same counter as
@@ -691,10 +714,6 @@ struct BackgroundRun {
     /// Stopped because its forwardings were not confirmed in time.
     timed_out: bool,
 }
-
-/// How long a tunnel group may take to confirm its forwardings, on top of
-/// the session's own connect timeout.
-const TUNNEL_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub enum BackgroundLaunch {
@@ -827,12 +846,143 @@ impl App {
         self.shortcut_conflict = None;
     }
 
-    fn shortcut_page_toggle(&mut self) {
+    /// A page is open, in the drawer or in the settings dialog.
+    fn context_open(&self) -> bool {
+        self.core.show_context() || self.settings_open
+    }
+
+    fn settings_scroll_to(&self, y: f32) -> Task<Message> {
+        iced::widget::scrollable::scroll_to(
+            self.settings_scroll_id.clone(),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: Some(0.0),
+                y: Some(y),
+            },
+        )
+    }
+
+    fn open_context(&mut self, page: ContextPage) -> Task<Message> {
+        // A shortcut being captured must not bind a key typed later.
         self.shortcut_capture = None;
+        self.shortcut_error = None;
         self.clear_shortcut_conflict();
-        self.shortcut_search_focus.set(self.core.show_context());
-        self.shortcut_search_regex = None;
-        self.shortcut_search_value.clear();
+        #[cfg(feature = "password_manager")]
+        if self.context_page == ContextPage::PasswordManager {
+            self.password_mgr.clear();
+        }
+        self.context_page = page;
+        self.settings_open = page != ContextPage::About;
+        self.core.set_show_context(!self.settings_open);
+        self.pane_model.unfocus_all_terminals();
+        // The terminal, or the field of the page that goes away, must not
+        // keep the keyboard.
+        let mut tasks = vec![
+            unfocus_widgets(self.terminal_ids.values().cloned().collect()),
+            self.settings_scroll_to(0.0),
+        ];
+        match page {
+            ContextPage::Settings(page) => {
+                self.settings_page = page;
+                self.shortcut_search_regex = None;
+                self.shortcut_search_value.clear();
+                if page == settings::Page::Shortcuts {
+                    tasks.push(widget::text_input::focus(self.shortcut_search_id.clone()));
+                }
+            }
+            ContextPage::ColorSchemes(selected) => {
+                self.color_scheme_errors.clear();
+                self.color_scheme_expanded = None;
+                self.color_scheme_renaming = None;
+                self.color_scheme_tab_model = widget::segmented_button::Model::default();
+                for (kind, label) in [
+                    (ColorSchemeKind::Dark, fl!("dark")),
+                    (ColorSchemeKind::Light, fl!("light")),
+                ] {
+                    let entity = self
+                        .color_scheme_tab_model
+                        .insert()
+                        .text(label)
+                        .data(kind)
+                        .id();
+                    if kind == selected {
+                        self.color_scheme_tab_model.activate(entity);
+                    }
+                }
+            }
+            #[cfg(feature = "password_manager")]
+            ContextPage::PasswordManager => {
+                self.password_mgr.pane = Some(self.pane_model.focused());
+                tasks.push(self.password_mgr.refresh_password_list());
+            }
+            ContextPage::Profiles | ContextPage::About => {}
+        }
+        Task::batch(tasks)
+    }
+
+    /// Closes the page and gives the keyboard back to the terminal.
+    fn close_context(&mut self) -> Task<Message> {
+        self.shortcut_capture = None;
+        self.shortcut_error = None;
+        self.clear_shortcut_conflict();
+        #[cfg(feature = "password_manager")]
+        if self.context_page == ContextPage::PasswordManager {
+            self.password_mgr.clear();
+        }
+        self.settings_open = false;
+        self.core.set_show_context(false);
+        self.keyboard_to_terminal();
+        self.update_focus()
+    }
+
+    /// Hands the transfer preferences to the file manager.
+    fn apply_transfer_settings(&mut self) -> Task<Message> {
+        let [min, .., max] = config::SFTP_PARALLEL;
+        self.sessions
+            .set_transfer_settings(sessions::sftp_view::TransferSettings {
+                dir: (!self.config.download_dir.is_empty())
+                    .then(|| PathBuf::from(&self.config.download_dir)),
+                parallel: usize::from(self.config.sftp_parallel.clamp(min, max)),
+            })
+    }
+
+    /// Settings of a new terminal; open ones keep the lines they have.
+    fn new_term_config(&self) -> term::Config {
+        let [min, .., max] = config::SCROLLBACK;
+        term::Config {
+            scrolling_history: self.config.scrollback.clamp(min, max) as usize,
+            ..self.term_config.clone()
+        }
+    }
+
+    /// Uses a font family in every terminal.
+    fn apply_font_family(&self, name: &str) {
+        let mut font_system = font_system().write().unwrap();
+        font_system.raw().shape_run_cache.trim(0);
+        font_system.raw().db_mut().set_monospace_family(name);
+        drop(font_system);
+        for (_pane, tabs) in self.pane_model.panes.iter() {
+            for entity in tabs.iter() {
+                if let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity) {
+                    terminal.lock().unwrap().update_cell_size();
+                }
+            }
+        }
+    }
+
+    /// Default preferences, keeping the user's data; see
+    /// [`Config::with_default_preferences`].
+    fn restore_preferences(&mut self) -> Task<Message> {
+        self.config = self.config.with_default_preferences();
+        if let Some(handler) = &self.config_handler
+            && let Err(error) = self.config.write_entry(handler)
+        {
+            log::warn!("failed to save the restored preferences: {error}");
+        }
+        self.apply_font_family(&self.config.font_name);
+        self.set_curr_font_weights_and_stretches();
+        self.reset_terminal_panes_zoom();
+        let transfers = self.apply_transfer_settings();
+        Task::batch([transfers, self.update_config()])
     }
 
     fn update_config(&mut self) -> Task<Message> {
@@ -929,20 +1079,10 @@ impl App {
     }
 
     fn update_focus(&self) -> Task<Message> {
-        if self.find {
-            widget::text_input::focus(self.find_search_id.clone())
-        } else if self.core.show_context() {
-            // Right now we only care about the KeyboardShortcuts context page, so we use a simple if.
-            // In the future if we are to care about other conext pages, we could switch this to a match
-            // statement instead to be cleaner.
-            if self.context_page == ContextPage::KeyboardShortcuts
-                && self.shortcut_search_focus.get()
-            {
-                self.shortcut_search_focus.set(false);
-                return widget::text_input::focus(self.shortcut_search_id.clone());
-            }
-
+        if self.context_open() {
             Task::none()
+        } else if self.find {
+            widget::text_input::focus(self.find_search_id.clone())
         } else if self.panel_focus {
             Task::none()
         } else if let Some(terminal_id) = self.terminal_ids.get(&self.pane_model.focused()).cloned()
@@ -1182,127 +1322,6 @@ impl App {
         widget::settings::view_column(sections).into()
     }
 
-    fn keyboard_shortcuts(&self) -> Element<'_, Message> {
-        let cosmic_theme::Spacing {
-            space_xxs,
-            space_s,
-            space_m,
-            space_l,
-            space_xl,
-            ..
-        } = self.core().system_theme().cosmic().spacing;
-
-        let pad_action = [space_xxs, space_m];
-        let div_action = space_s;
-        let pad_binding = [space_xxs, space_xl];
-        let div_binding = space_l;
-
-        let mut groups = Vec::new();
-        //TODO: fix text input focus going outside bounds
-        groups.push(widget::space::horizontal().into());
-        groups.push(
-            widget::text_input::search_input(fl!("type-to-search"), &self.shortcut_search_value)
-                .id(self.shortcut_search_id.clone())
-                .on_input(Message::ShortcutSearch)
-                .into(),
-        );
-
-        for group in shortcuts::shortcut_groups() {
-            let mut list = widget::list::list_column();
-
-            let mut found_actions = false;
-            for action in group.actions {
-                let action_label = shortcuts::action_label(action);
-                if let Some(regex) = &self.shortcut_search_regex
-                    && regex.find(&action_label).is_none()
-                {
-                    continue;
-                }
-                found_actions = true;
-
-                let (bindings, changed) = self.shortcuts_config.bindings_for_action(action);
-
-                let mut buttons = widget::row::with_capacity(2);
-                if changed {
-                    buttons = buttons.push(widget::tooltip(
-                        widget::button::custom(icon_cache_get("edit-undo-symbolic", 16))
-                            .class(style::Button::Icon)
-                            .on_press(Message::ShortcutReset(action)),
-                        widget::text::body(fl!("reset-to-default")),
-                        widget::tooltip::Position::Top,
-                    ));
-                }
-                buttons = buttons.push(widget::tooltip(
-                    widget::button::custom(icon_cache_get("list-add-symbolic", 16))
-                        .class(style::Button::Icon)
-                        .on_press(Message::ShortcutCaptureStart(action)),
-                    widget::text::body(fl!("add-another-keybinding")),
-                    widget::tooltip::Position::Top,
-                ));
-
-                list = list.list_item_padding(pad_action);
-                list = list.divider_padding(div_action);
-                list = list.add(widget::settings::item_row(vec![
-                    widget::text::heading(action_label)
-                        .width(Length::Fill)
-                        .into(),
-                    buttons.into(),
-                ]));
-
-                if bindings.is_empty() {
-                    list = list.list_item_padding(pad_binding);
-                    list = list.add(widget::text::body(fl!("no-shortcuts")));
-                    list = list.divider_padding(div_binding);
-                } else {
-                    for resolved in bindings {
-                        list = list.list_item_padding(pad_binding);
-                        list = list.add(
-                            widget::settings::item::builder(shortcuts::binding_display(
-                                &resolved.binding,
-                            ))
-                            .control(named(
-                                widget::button::custom(icon_cache_get("edit-delete-symbolic", 16))
-                                    .class(style::Button::Icon)
-                                    .on_press(Message::ShortcutRemove(
-                                        resolved.binding.clone(),
-                                        resolved.source,
-                                    )),
-                                fl!("shortcut-remove"),
-                            )),
-                        );
-                        list = list.divider_padding(div_binding);
-                    }
-                }
-
-                if self.shortcut_capture == Some(action) {
-                    list = list.list_item_padding(pad_binding);
-                    list = list.add(
-                        widget::settings::item_row(vec![
-                            widget::text::body(fl!("shortcut-capture-hint"))
-                                .width(Length::Fill)
-                                .into(),
-                            widget::button::text(fl!("cancel"))
-                                .on_press(Message::ShortcutCaptureCancel)
-                                .into(),
-                        ])
-                        .spacing(space_xxs),
-                    );
-                    list = list.divider_padding(div_binding);
-                }
-            }
-
-            if found_actions {
-                groups.push(
-                    widget::settings::section::with_column(list)
-                        .title(group.title)
-                        .into(),
-                );
-            }
-        }
-
-        widget::settings::view_column(groups).into()
-    }
-
     fn profiles(&self) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_s,
@@ -1503,284 +1522,6 @@ impl App {
         widget::settings::view_column(sections).into()
     }
 
-    fn settings(&self) -> Element<'_, Message> {
-        let t = self.core().system_theme();
-        let app_theme_selected = AppTheme::ALL
-            .iter()
-            .position(|t| *t == self.config.app_theme)
-            .unwrap_or(0);
-        let dark_selected = self
-            .theme_names_dark
-            .iter()
-            .position(|theme_name| theme_name == &self.config.syntax_theme_dark);
-        let light_selected = self
-            .theme_names_light
-            .iter()
-            .position(|theme_name| theme_name == &self.config.syntax_theme_light);
-        let font_selected = {
-            let mut font_system = font_system().write().unwrap();
-            let current_font_name = font_system.raw().db().family_name(&Family::Monospace);
-            self.font_names
-                .iter()
-                .position(|font_name| font_name == current_font_name)
-        };
-        let font_size_selected = self
-            .font_sizes
-            .iter()
-            .position(|font_size| font_size == &self.config.font_size);
-        let font_stretch_selected = self
-            .curr_font_stretches
-            .iter()
-            .position(|font_stretch| font_stretch == &self.config.typed_font_stretch());
-        let font_weight_selected = self
-            .curr_font_weights
-            .iter()
-            .position(|font_weight| font_weight == &self.config.font_weight);
-        let dim_font_weight_selected = self
-            .curr_font_weights
-            .iter()
-            .position(|font_weight| font_weight == &self.config.dim_font_weight);
-        let bold_font_weight_selected = self
-            .curr_font_weights
-            .iter()
-            .position(|font_weight| font_weight == &self.config.bold_font_weight);
-        let zoom_step_selected = self
-            .zoom_steps
-            .iter()
-            .position(|zoom_step| zoom_step == &self.config.font_size_zoom_step_mul_100);
-
-        let appearance_section = widget::settings::section()
-            .title(fl!("appearance"))
-            .add(
-                widget::settings::item::builder(fl!("theme")).control(widget::dropdown(
-                    &self.app_themes,
-                    Some(app_theme_selected),
-                    move |index| {
-                        Message::AppTheme(
-                            AppTheme::ALL
-                                .get(index)
-                                .copied()
-                                .unwrap_or(AppTheme::System),
-                        )
-                    },
-                )),
-            )
-            .add(
-                widget::settings::item::builder(fl!("files-position"))
-                    .description(fl!("files-position-description"))
-                    .toggler(self.config.files_right, Message::FilesRight),
-            )
-            .add(
-                widget::settings::item::builder(fl!("density"))
-                    .description(fl!("density-description"))
-                    .control(widget::dropdown(
-                        &self.densities,
-                        Some(match self.config.density {
-                            Density::Compact => 0,
-                            Density::Standard => 1,
-                            Density::Spacious => 2,
-                        }),
-                        |index| {
-                            Message::UiDensity(match index {
-                                0 => Density::Compact,
-                                2 => Density::Spacious,
-                                _ => Density::Standard,
-                            })
-                        },
-                    )),
-            )
-            .add(
-                //TODO: rename to color-scheme-dark?
-                widget::settings::item::builder(fl!("syntax-dark")).control(widget::dropdown(
-                    &self.theme_names_dark,
-                    dark_selected,
-                    move |index| Message::SyntaxTheme(ColorSchemeKind::Dark, index),
-                )),
-            )
-            .add(
-                //TODO: rename to color-scheme-light?
-                widget::settings::item::builder(fl!("syntax-light")).control(widget::dropdown(
-                    &self.theme_names_light,
-                    light_selected,
-                    move |index| Message::SyntaxTheme(ColorSchemeKind::Light, index),
-                )),
-            )
-            .add(
-                widget::settings::item::builder(fl!("default-zoom-step")).control(
-                    widget::dropdown(&self.zoom_step_names, zoom_step_selected, |index| {
-                        Message::DefaultZoomStep(index)
-                    }),
-                ),
-            )
-            .add_maybe((!t.transparent).then(|| {
-                widget::settings::item::builder(fl!("opacity"))
-                    .description(format!("{}%", self.config.opacity))
-                    .control(widget::slider(0..=100, self.config.opacity, |opacity| {
-                        Message::Opacity(opacity)
-                    }))
-            }));
-
-        let mut font_section = widget::settings::section()
-            .title(fl!("font"))
-            .add(
-                widget::settings::item::builder(fl!("default-font")).control(widget::dropdown(
-                    &self.font_names,
-                    font_selected,
-                    Message::DefaultFont,
-                )),
-            )
-            .add(
-                widget::settings::item::builder(fl!("default-font-size")).control(
-                    widget::dropdown(&self.font_size_names, font_size_selected, |index| {
-                        Message::DefaultFontSize(index)
-                    }),
-                ),
-            )
-            .add(
-                widget::settings::item::builder(fl!("advanced-font-settings")).control(named(
-                    if self.show_advanced_font_settings {
-                        widget::button::custom(icon_cache_get("go-up-symbolic", 16))
-                            .on_press(Message::ShowAdvancedFontSettings(false))
-                    } else {
-                        widget::button::custom(icon_cache_get("go-down-symbolic", 16))
-                            .on_press(Message::ShowAdvancedFontSettings(true))
-                    }
-                    .class(style::Button::Icon),
-                    expand_label(self.show_advanced_font_settings),
-                )),
-            );
-
-        let advanced_font_settings = || {
-            let section = widget::settings::section()
-                .add(
-                    widget::settings::item::builder(fl!("default-font-stretch")).control(
-                        widget::dropdown(
-                            &self.curr_font_stretch_names,
-                            font_stretch_selected,
-                            Message::DefaultFontStretch,
-                        ),
-                    ),
-                )
-                .add(
-                    widget::settings::item::builder(fl!("default-font-weight")).control(
-                        widget::dropdown(
-                            &self.curr_font_weight_names,
-                            font_weight_selected,
-                            Message::DefaultFontWeight,
-                        ),
-                    ),
-                )
-                .add(
-                    widget::settings::item::builder(fl!("default-dim-font-weight")).control(
-                        widget::dropdown(
-                            &self.curr_font_weight_names,
-                            dim_font_weight_selected,
-                            Message::DefaultDimFontWeight,
-                        ),
-                    ),
-                )
-                .add(
-                    widget::settings::item::builder(fl!("default-bold-font-weight")).control(
-                        widget::dropdown(
-                            &self.curr_font_weight_names,
-                            bold_font_weight_selected,
-                            Message::DefaultBoldFontWeight,
-                        ),
-                    ),
-                )
-                .add(
-                    widget::settings::item::builder(fl!("use-bright-bold"))
-                        .toggler(self.config.use_bright_bold, Message::UseBrightBold),
-                );
-            let padding = Padding {
-                top: 0.0,
-                bottom: 0.0,
-                left: 12.0,
-                right: 12.0,
-            };
-            widget::container(section).padding(padding)
-        };
-
-        if self.show_advanced_font_settings {
-            font_section = font_section.add(advanced_font_settings());
-        }
-
-        let splits_section = widget::settings::section()
-            .title(fl!("splits"))
-            .add(
-                widget::settings::item::builder(fl!("focus-follow-mouse"))
-                    .toggler(self.config.focus_follow_mouse, Message::FocusFollowMouse),
-            )
-            .add(
-                widget::settings::item::builder(fl!("show-pane-borders"))
-                    .toggler(self.config.show_pane_borders, Message::ShowPaneBorders),
-            );
-
-        let advanced_section = widget::settings::section()
-            .title(fl!("advanced"))
-            .add(
-                widget::settings::item::builder(fl!("show-headerbar"))
-                    .description(fl!("show-header-description"))
-                    .toggler(self.config.show_headerbar, Message::ShowHeaderBar),
-            )
-            .add(
-                widget::settings::item::builder(fl!("tab-new-inherit-working-directory"))
-                    .description(fl!("tab-new-inherit-working-directory-description"))
-                    .toggler(
-                        self.config.tab_new_inherit_working_directory,
-                        Message::TabNewInheritWorkingDirectory,
-                    ),
-            );
-
-        let history_section = widget::settings::section()
-            .title(fl!("settings-history"))
-            .add(
-                widget::settings::item::builder(fl!("settings-history-record"))
-                    .description(fl!("settings-history-record-description"))
-                    .toggler(self.config.command_history, Message::CommandHistory),
-            )
-            .add(
-                widget::settings::item::builder(fl!("settings-history-days"))
-                    .description(fl!("settings-history-days-description"))
-                    .control(widget::dropdown(
-                        config::HISTORY_DAYS
-                            .map(|days| fl!("settings-history-days-value", days = days))
-                            .to_vec(),
-                        config::HISTORY_DAYS
-                            .iter()
-                            .position(|d| *d == self.config.command_history_days),
-                        Message::CommandHistoryDays,
-                    )),
-            )
-            .add(
-                widget::settings::item::builder(fl!("settings-history-entries")).control(
-                    widget::dropdown(
-                        config::HISTORY_ENTRIES.map(|n| n.to_string()).to_vec(),
-                        config::HISTORY_ENTRIES
-                            .iter()
-                            .position(|n| *n == self.config.command_history_entries),
-                        Message::CommandHistoryEntries,
-                    ),
-                ),
-            )
-            .add(
-                widget::settings::item::builder(fl!("settings-history-clear"))
-                    .description(fl!("settings-history-clear-description"))
-                    .control(
-                        widget::button::standard(fl!("history-clear-action"))
-                            .on_press(Message::History(history::panel::Message::AskClear)),
-                    ),
-            );
-
-        widget::settings::view_column(vec![
-            appearance_section.into(),
-            font_section.into(),
-            splits_section.into(),
-            history_section.into(),
-            advanced_section.into(),
-        ])
-        .into()
-    }
     fn get_default_profile(&self) -> Option<ProfileId> {
         self.config.default_profile
     }
@@ -1811,6 +1552,7 @@ impl App {
                 match colors {
                     Some(colors) => {
                         let current_pane = self.pane_model.focused();
+                        let term_config = self.new_term_config();
                         if let Some(tab_model) = self.pane_model.active_mut() {
                             let (options, tab_title_override) = if let Some(profile) =
                                 profile_id_opt
@@ -1872,7 +1614,7 @@ impl App {
                                 current_pane,
                                 entity,
                                 term_event_tx.clone(),
-                                self.term_config.clone(),
+                                term_config,
                                 options,
                                 &self.config,
                                 colors,
@@ -1987,8 +1729,8 @@ impl App {
             .push(item(
                 "preferences-system-symbolic",
                 fl!("activity-settings"),
-                self.core.show_context() && self.context_page == ContextPage::Settings,
-                Message::ToggleContextPage(ContextPage::Settings),
+                self.settings_open,
+                Message::ToggleSettings,
             ));
         widget::container(column)
             .width(Length::Fixed(design::ACTIVITY_BAR_WIDTH))
@@ -2419,7 +2161,8 @@ impl App {
                         self.key_binds = key_binds(&self.shortcuts_config);
                     }
                     self.set_curr_font_weights_and_stretches();
-                    return self.update_config();
+                    let transfers = self.apply_transfer_settings();
+                    return Task::batch([transfers, self.update_config()]);
                 }
             }
             Message::Copy(entity_opt) => {
@@ -2494,41 +2237,21 @@ impl App {
                     log::warn!("Failed to get focused pane");
                 }
             }
-            Message::DefaultFont(index) => {
-                font_system().write().unwrap().raw().shape_run_cache.trim(0);
-                match self.font_names.get(index) {
-                    Some(font_name) => {
-                        if font_name != &self.config.font_name {
-                            // Update font name from config
-                            {
-                                let mut font_system = font_system().write().unwrap();
-                                font_system.raw().db_mut().set_monospace_family(font_name);
-                            }
-                            let panes: Vec<_> = self.pane_model.panes.iter().collect();
-                            for (_pane, tab_model) in panes {
-                                let entities: Vec<_> = tab_model.iter().collect();
-                                for entity in entities {
-                                    if let Some(terminal) =
-                                        tab_model.data::<Mutex<Terminal>>(entity)
-                                    {
-                                        let mut terminal = terminal.lock().unwrap();
-                                        terminal.update_cell_size();
-                                    }
-                                }
-                            }
+            Message::DefaultFont(index) => match self.font_names.get(index) {
+                Some(font_name) => {
+                    if font_name != &self.config.font_name {
+                        self.apply_font_family(font_name);
+                        config_set!(font_name, font_name.to_string());
+                        config_set!(font_weight, self.config.font_weight);
+                        self.set_curr_font_weights_and_stretches();
 
-                            config_set!(font_name, font_name.to_string());
-                            config_set!(font_weight, self.config.font_weight);
-                            self.set_curr_font_weights_and_stretches();
-
-                            return self.update_config();
-                        }
-                    }
-                    None => {
-                        log::warn!("failed to find font with index {}", index);
+                        return self.update_config();
                     }
                 }
-            }
+                None => {
+                    log::warn!("failed to find font with index {}", index);
+                }
+            },
             Message::DefaultFontSize(index) => match self.font_sizes.get(index) {
                 Some(font_size) => {
                     config_set!(font_size, *font_size);
@@ -2672,7 +2395,7 @@ impl App {
                 config_set!(focus_follow_mouse, focus_follow_mouse);
             }
             Message::TreeKey(nav, modifiers, physical, key) => {
-                if self.modal_open() {
+                if self.modal_open() && self.shortcut_capture.is_none() {
                     return Task::none();
                 }
                 if self.sessions_tree_focused() {
@@ -2694,7 +2417,7 @@ impl App {
                 }
             }
             Message::Key(modifiers, physical, key) => {
-                if self.modal_open() {
+                if self.modal_open() && self.shortcut_capture.is_none() {
                     return Task::none();
                 }
                 // Hard-coded keys
@@ -2719,6 +2442,11 @@ impl App {
                 // Handle shortcut capture
                 if let Some(action) = self.shortcut_capture {
                     if let Some(binding) = shortcuts::binding_from_key(modifiers, key) {
+                        self.shortcut_error = shortcuts::binding_refused(&binding);
+                        if self.shortcut_error.is_some() {
+                            // Another combination can be tried right away.
+                            return Task::none();
+                        }
                         self.shortcut_capture = None;
                         if let Some(existing_action) =
                             self.shortcuts_config.action_for_binding(&binding)
@@ -2763,7 +2491,7 @@ impl App {
                                     | Action::PastePrimary
                                     | Action::SelectAll
                             ))
-                            || ((self.panel_focus || self.core.show_context())
+                            || ((self.panel_focus || self.context_open())
                                 && matches!(action, Action::Copy))
                             // Selecting a word in a field is not a change of pane.
                             || (self.field_has_keyboard()
@@ -2832,18 +2560,25 @@ impl App {
             }
             Message::ShortcutCaptureCancel => {
                 self.shortcut_capture = None;
+                self.shortcut_error = None;
             }
             Message::ShortcutCaptureStart(action) => {
                 self.shortcut_capture = Some(action);
+                self.shortcut_error = None;
+                // The combination must not be typed into the search.
+                return unfocus_widgets(vec![self.shortcut_search_id.clone()]);
             }
+            Message::SettingsScrolled(y) => self.settings_scroll = y,
             Message::ShortcutConflictCancel => {
                 self.clear_shortcut_conflict();
+                return self.settings_scroll_to(self.settings_scroll);
             }
             Message::ShortcutConflictReplace => {
                 if let Some(conflict) = self.shortcut_conflict.clone() {
                     self.apply_shortcut_binding(conflict.binding, conflict.new_action);
                 }
                 self.clear_shortcut_conflict();
+                return self.settings_scroll_to(self.settings_scroll);
             }
             Message::ShortcutRemove(binding, source) => {
                 match source {
@@ -2864,7 +2599,6 @@ impl App {
                 self.save_shortcuts_custom();
             }
             Message::ShortcutSearch(search) => {
-                self.shortcut_search_focus.set(true);
                 self.shortcut_search_regex = None;
                 if !search.is_empty() {
                     let pattern = regex::escape(&search);
@@ -3337,15 +3071,15 @@ impl App {
                 // still shown, with the password list still open.
                 if let Some(tab_model) = self.pane_model.panes.get(pane)
                     && tab_model.active() == entity
-                    && self.core.show_context()
+                    && self.settings_open
                     && self.context_page == ContextPage::PasswordManager
                     && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
                 {
                     let terminal = terminal.lock().unwrap();
                     terminal.paste(password.into_unsecure());
                     terminal.input_scroll(b"\n".as_slice());
-                    self.core.set_show_context(false);
-                    self.password_mgr.clear();
+                    drop(terminal);
+                    return self.close_context();
                 }
             }
             Message::Paste(entity_opt) => {
@@ -3361,7 +3095,7 @@ impl App {
                 });
             }
             Message::PasteValue(entity_opt, value) => {
-                if self.find || self.core.show_context() {
+                if self.find || self.context_open() {
                     return Task::none();
                 }
                 if let Some(tab_model) = self.pane_model.active() {
@@ -3502,9 +3236,6 @@ impl App {
                     config_set!(use_bright_bold, use_bright_bold);
                     return self.update_config();
                 }
-            }
-            Message::ShowAdvancedFontSettings(show) => {
-                self.show_advanced_font_settings = show;
             }
             Message::SystemThemeChange => {
                 return self.update_config();
@@ -3843,70 +3574,77 @@ impl App {
                 // Spawn first tab
                 return self.update(Message::TabNew);
             }
-            Message::ToggleContextPage(context_page) => {
-                // A shortcut being captured must not bind a key typed later.
-                self.shortcut_capture = None;
-                self.shortcut_conflict = None;
-                if self.context_page == context_page {
-                    self.toggle_show_context();
-                    self.pane_model.update_terminal_focus();
-
-                    if let ContextPage::KeyboardShortcuts = context_page {
-                        self.shortcut_page_toggle();
-                    }
-
-                    #[cfg(feature = "password_manager")]
-                    if ContextPage::PasswordManager == context_page {
-                        if self.core.show_context() {
-                            self.password_mgr.pane = Some(self.pane_model.focused());
-                            return self.password_mgr.refresh_password_list();
-                        } else {
-                            self.password_mgr.clear();
-                        }
-                    }
-                    return self.update_focus();
+            Message::ToggleContextPage(page) => {
+                let open = if page == ContextPage::About {
+                    self.core.show_context()
                 } else {
-                    self.context_page = context_page;
-                    self.set_show_context(true);
-                    self.pane_model.unfocus_all_terminals();
+                    self.settings_open
+                };
+                if open && self.context_page == page {
+                    return self.close_context();
                 }
-
-                // Extra work to do to prepare context pages
-                if let ContextPage::ColorSchemes(color_scheme_kind) = self.context_page {
-                    self.color_scheme_errors.clear();
-                    self.color_scheme_expanded = None;
-                    self.color_scheme_renaming = None;
-                    self.color_scheme_tab_model = widget::segmented_button::Model::default();
-                    let dark_entity = self
-                        .color_scheme_tab_model
-                        .insert()
-                        .text(fl!("dark"))
-                        .data(ColorSchemeKind::Dark)
-                        .id();
-                    let light_entity = self
-                        .color_scheme_tab_model
-                        .insert()
-                        .text(fl!("light"))
-                        .data(ColorSchemeKind::Light)
-                        .id();
-                    self.color_scheme_tab_model
-                        .activate(match color_scheme_kind {
-                            ColorSchemeKind::Dark => dark_entity,
-                            ColorSchemeKind::Light => light_entity,
-                        });
+                return self.open_context(page);
+            }
+            Message::ContextPage(page) => return self.open_context(page),
+            Message::ToggleSettings => {
+                if self.settings_open {
+                    return self.close_context();
                 }
-
-                if let ContextPage::KeyboardShortcuts = context_page {
-                    self.shortcut_page_toggle();
-                    return self.update_focus();
-                }
-
-                #[cfg(feature = "password_manager")]
-                if ContextPage::PasswordManager == context_page {
-                    self.password_mgr.pane = Some(self.pane_model.focused());
-                    return self.password_mgr.refresh_password_list();
+                return self.open_context(ContextPage::Settings(self.settings_page));
+            }
+            Message::Scrollback(index) => {
+                if let Some(lines) = config::SCROLLBACK.get(index) {
+                    config_set!(scrollback, *lines);
                 }
             }
+            Message::TunnelTimeout(index) => {
+                if let Some(seconds) = config::TUNNEL_TIMEOUT.get(index) {
+                    config_set!(tunnel_timeout, *seconds);
+                }
+            }
+            Message::SftpParallel(index) => {
+                if let Some(parallel) = config::SFTP_PARALLEL.get(index) {
+                    config_set!(sftp_parallel, *parallel);
+                    return self.apply_transfer_settings();
+                }
+            }
+            Message::PickDownloadDir => {
+                if self.dialog_opt.is_none() {
+                    let (dialog, command) = Dialog::new(
+                        DialogSettings::new().kind(DialogKind::OpenFolder),
+                        |msg| Message::DialogMessage(Box::new(msg)),
+                        Message::DownloadDirPicked,
+                    );
+                    self.dialog_opt = Some(dialog);
+                    return command;
+                }
+            }
+            Message::DownloadDirPicked(result) => {
+                self.dialog_opt = None;
+                if let DialogResult::Open(paths) = result
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    return self.update(Message::DownloadDir(Some(path)));
+                }
+            }
+            Message::DownloadDir(dir) => {
+                let dir = dir.map_or_else(String::new, |d| d.to_string_lossy().into_owned());
+                config_set!(download_dir, dir);
+                return self.apply_transfer_settings();
+            }
+            Message::AskRestore(what) => self.restore_prompt = Some(what),
+            Message::RestoreCancel => {
+                self.restore_prompt = None;
+                return self.settings_scroll_to(self.settings_scroll);
+            }
+            Message::RestoreConfirm => match self.restore_prompt.take() {
+                Some(settings::Restore::Preferences) => return self.restore_preferences(),
+                Some(settings::Restore::Shortcuts) => {
+                    self.shortcuts_config.custom.0.clear();
+                    self.save_shortcuts_custom();
+                }
+                None => {}
+            },
             Message::UpdateDefaultProfile((default, profile_id)) => {
                 config_set!(default_profile, default.then_some(profile_id));
             }
@@ -3995,7 +3733,7 @@ impl App {
                 }
             },
             Message::WindowFocused => {
-                if !self.core.show_context() && !self.panel_focus && !self.modal_open() {
+                if !self.context_open() && !self.panel_focus && !self.modal_open() {
                     self.pane_model.update_terminal_focus();
                 }
                 return self.update_focus();
@@ -4308,8 +4046,10 @@ impl App {
                             timed_out: false,
                         },
                     );
-                    let deadline = TUNNEL_START_TIMEOUT
-                        + Duration::from_secs(target.connect_timeout.map_or(0, u64::from));
+                    let [min, .., max] = config::TUNNEL_TIMEOUT;
+                    let deadline =
+                        Duration::from_secs(u64::from(self.config.tunnel_timeout.clamp(min, max)))
+                            + Duration::from_secs(target.connect_timeout.map_or(0, u64::from));
                     return cosmic::task::future(async move {
                         connections::background::after(deadline).await;
                         Message::TunnelStartTimeout(id)
@@ -4666,7 +4406,7 @@ impl App {
     /// The lists only take keys while they are on screen and nothing covers
     /// them.
     fn side_panel_reachable(&self) -> bool {
-        self.config.show_sessions && !self.core.show_context()
+        self.config.show_sessions && !self.context_open()
     }
 
     fn sessions_tree_focused(&self) -> bool {
@@ -4789,7 +4529,8 @@ impl App {
             || (self.config.show_sessions
                 && self.sessions.current_view() == sessions::panel::View::History)
             || (self.broadcast.open && self.broadcast.tab() == broadcast::Tab::History)
-            || (self.core.show_context() && self.context_page == ContextPage::Settings)
+            || (self.settings_open
+                && self.context_page == ContextPage::Settings(settings::Page::Privacy))
     }
 
     fn update_history(&mut self, message: history::panel::Message) -> Task<Message> {
@@ -4853,6 +4594,8 @@ impl App {
             || self.history.asking()
             || self.sessions.is_busy()
             || self.shortcut_conflict.is_some()
+            || self.restore_prompt.is_some()
+            || self.settings_open
     }
 
     fn handle_panel_request(&mut self, request: sessions::panel::Request) -> Task<Message> {
@@ -5106,7 +4849,7 @@ impl App {
             pane,
             entity,
             term_event_tx,
-            self.term_config.clone(),
+            self.new_term_config(),
             options,
             &self.config,
             colors,
@@ -5256,7 +4999,7 @@ impl App {
         }
         if self.panel_focus {
             self.pane_model.unfocus_all_terminals();
-        } else if !self.core.show_context() && !self.modal_open() {
+        } else if !self.context_open() && !self.modal_open() {
             self.pane_model.update_terminal_focus();
         }
         Task::batch([history, self.update_title(None)])
@@ -5264,7 +5007,7 @@ impl App {
 
     /// A panel, the find bar or the drawer has the keyboard, not a terminal.
     fn field_has_keyboard(&self) -> bool {
-        self.panel_focus || self.find || self.core.show_context()
+        self.panel_focus || self.find || self.context_open()
     }
 
     fn list_has_keyboard(&self) -> bool {
@@ -5278,7 +5021,7 @@ impl App {
         self.sessions.blur_tree();
         self.commands.blur_tree();
         self.history.blur();
-        if !self.core.show_context() && !self.modal_open() {
+        if !self.context_open() && !self.modal_open() {
             self.pane_model.update_terminal_focus();
         }
     }
@@ -5795,7 +5538,7 @@ impl Application for App {
             theme_names_dark: Vec::new(),
             theme_names_light: Vec::new(),
             themes: HashMap::new(),
-            context_page: ContextPage::Settings,
+            context_page: ContextPage::Settings(settings::Page::default()),
             dialog_opt: None,
             terminal_ids,
             find: false,
@@ -5810,10 +5553,8 @@ impl Application for App {
             color_scheme_rename_id: widget::Id::unique(),
             color_scheme_tab_model: widget::segmented_button::Model::default(),
             profile_expanded: None,
-            show_advanced_font_settings: false,
             shortcut_capture: None,
             shortcut_conflict: None,
-            shortcut_search_focus: Cell::new(true),
             shortcut_search_id: widget::Id::unique(),
             shortcut_search_regex: None,
             shortcut_search_value: String::new(),
@@ -5838,7 +5579,15 @@ impl Application for App {
             tunnel_attempts: HashMap::new(),
             sftp_attempt: 0,
             reconnect_prompt: None,
+            settings_open: false,
+            settings_page: settings::Page::default(),
+            settings_scroll_id: widget::Id::unique(),
+            settings_scroll: 0.0,
+            restore_prompt: None,
+            shortcut_error: None,
         };
+        // No file manager is open yet, so there is nothing to start.
+        let _ = app.apply_transfer_settings();
 
         app.set_curr_font_weights_and_stretches();
         let command = Task::batch([app.update_config(), app.update_title(None), sessions_load]);
@@ -5868,6 +5617,19 @@ impl Application for App {
             self.keyboard_to_terminal();
             return self.update_focus();
         }
+        if self.shortcut_conflict.take().is_some() || self.restore_prompt.take().is_some() {
+            return self.settings_scroll_to(self.settings_scroll);
+        }
+        if self.settings_open {
+            if self.shortcut_capture.take().is_some() {
+                self.shortcut_error = None;
+                return Task::none();
+            }
+            return match self.settings_parent() {
+                Some(page) => self.open_context(page),
+                None => self.close_context(),
+            };
+        }
         if self.commands.cancel_pending() {
             if !self.commands.is_busy() {
                 self.keyboard_to_terminal();
@@ -5894,20 +5656,7 @@ impl Application for App {
             return self.update_focus();
         }
         if self.core.show_context() {
-            // Handle keyboard shortcut page escape
-            if let ContextPage::KeyboardShortcuts = self.context_page {
-                // Cancel shortcut capture
-                if self.shortcut_capture.take().is_some() {
-                    return Task::none();
-                }
-
-                // Cancel shortcut conflict dialog
-                if self.shortcut_conflict.take().is_some() {
-                    return Task::none();
-                }
-            }
-
-            return self.update(Message::ToggleContextPage(self.context_page));
+            return self.close_context();
         } else if self.find {
             // Close find if open
             self.find = false;
@@ -5922,13 +5671,9 @@ impl Application for App {
     }
 
     fn on_context_drawer(&mut self) -> Task<Message> {
-        if self.core.show_context() {
+        if self.context_open() {
             Task::none()
         } else {
-            #[cfg(feature = "password_manager")]
-            if self.context_page == ContextPage::PasswordManager {
-                self.password_mgr.clear();
-            }
             self.update_focus()
         }
     }
@@ -5952,39 +5697,12 @@ impl Application for App {
         task
     }
 
+    /// Only "about"; every other page is in the settings dialog.
     fn context_drawer(&self) -> ContextDrawer<'_, Message> {
-        match self.context_page {
-            ContextPage::About => context_drawer(
-                about(&self.about, |s| Message::LaunchUrl(s.to_string())),
-                Message::ToggleContextPage(ContextPage::About),
-            ),
-            ContextPage::ColorSchemes(color_scheme_kind) => context_drawer(
-                self.color_schemes(color_scheme_kind),
-                Message::ToggleContextPage(ContextPage::ColorSchemes(color_scheme_kind)),
-            )
-            .title(fl!("color-schemes")),
-            ContextPage::KeyboardShortcuts => context_drawer(
-                self.keyboard_shortcuts(),
-                Message::ToggleContextPage(ContextPage::KeyboardShortcuts),
-            )
-            .title(fl!("keyboard-shortcuts")),
-            ContextPage::Profiles => context_drawer(
-                self.profiles(),
-                Message::ToggleContextPage(ContextPage::Profiles),
-            )
-            .title(fl!("profiles")),
-            ContextPage::Settings => context_drawer(
-                self.settings(),
-                Message::ToggleContextPage(ContextPage::Settings),
-            )
-            .title(fl!("settings")),
-            #[cfg(feature = "password_manager")]
-            ContextPage::PasswordManager => context_drawer(
-                self.password_mgr.context_page(self.core.system_theme()),
-                Message::ToggleContextPage(ContextPage::PasswordManager),
-            )
-            .title(fl!("passwords-title")),
-        }
+        context_drawer(
+            about(&self.about, |s| Message::LaunchUrl(s.to_string())),
+            Message::ToggleContextPage(ContextPage::About),
+        )
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -6039,7 +5757,13 @@ impl Application for App {
         if let Some(dialog) = self.history.dialog() {
             return Some(dialog.map(Message::History));
         }
+        if let Some(what) = self.restore_prompt {
+            return Some(self.restore_dialog(what));
+        }
         let Some(conflict) = self.shortcut_conflict.as_ref() else {
+            if self.settings_open {
+                return Some(self.settings_dialog());
+            }
             return self
                 .sessions
                 .dialog(self.window_height)
@@ -6176,7 +5900,7 @@ impl Application for App {
                     .id(terminal_id)
                     // Modal dialogs own the keyboard: the terminal behind
                     // must never receive what is typed into them.
-                    .disabled(self.core.show_context() || self.modal_open())
+                    .disabled(self.context_open() || self.modal_open())
                     .on_context_menu(move |menu_state| Message::TabContextMenu(pane, menu_state))
                     .on_middle_click(move || Message::MiddleClick(pane, Some(entity_middle_click)))
                     .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
@@ -6436,9 +6160,10 @@ impl Application for App {
                         sessions::panel::View::History => widget::column::with_capacity(2)
                             .push(self.history.header().map(Message::History))
                             .push(match self.history.tab() {
-                                history::panel::Tab::Connections => {
-                                    self.sessions.connection_history().map(Message::Sessions)
-                                }
+                                history::panel::Tab::Connections => self
+                                    .sessions
+                                    .connection_history(width)
+                                    .map(Message::Sessions),
                                 history::panel::Tab::Commands => self
                                     .history
                                     .list(

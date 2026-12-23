@@ -40,6 +40,11 @@ impl AppTheme {
             }
             Self::Light => {
                 let mut t = theme::system_light();
+                if t.cosmic().is_dark {
+                    // Outside the COSMIC desktop there is no light theme to
+                    // load, and libcosmic falls back to its dark one.
+                    t = theme::Theme::light();
+                }
                 t.theme_type.prefer_dark(Some(false));
                 t
             }
@@ -305,9 +310,38 @@ pub struct Config {
     pub command_history_days: u16,
     #[serde(default = "default_history_entries")]
     pub command_history_entries: u16,
+    /// Lines kept by each new terminal.
+    #[serde(default = "default_scrollback")]
+    pub scrollback: u32,
+    /// Where downloads go; empty for `~/Downloads`.
+    #[serde(default)]
+    pub download_dir: String,
+    /// SFTP transfers running at once.
+    #[serde(default = "default_sftp_parallel")]
+    pub sftp_parallel: u16,
+    /// Seconds a tunnel group may take to be confirmed, on top of the
+    /// session's connect timeout.
+    #[serde(default = "default_tunnel_timeout")]
+    pub tunnel_timeout: u16,
 }
 
 /// Choices offered in the settings.
+pub const SCROLLBACK: [u32; 5] = [1_000, 5_000, 10_000, 50_000, 100_000];
+pub const SFTP_PARALLEL: [u16; 4] = [1, 2, 3, 4];
+pub const TUNNEL_TIMEOUT: [u16; 4] = [15, 30, 60, 120];
+
+fn default_scrollback() -> u32 {
+    100_000
+}
+
+fn default_sftp_parallel() -> u16 {
+    2
+}
+
+fn default_tunnel_timeout() -> u16 {
+    30
+}
+
 pub const HISTORY_DAYS: [u16; 4] = [7, 30, 90, 365];
 pub const HISTORY_ENTRIES: [u16; 3] = [500, 1000, 5000];
 
@@ -385,11 +419,72 @@ impl Default for Config {
             command_history: false,
             command_history_days: default_history_days(),
             command_history_entries: default_history_entries(),
+            scrollback: default_scrollback(),
+            download_dir: String::new(),
+            sftp_parallel: default_sftp_parallel(),
+            tunnel_timeout: default_tunnel_timeout(),
         }
     }
 }
 
 impl Config {
+    /// The same configuration with the preferences of the appearance, terminal,
+    /// connection and file categories back to their defaults. Everything else
+    /// is kept: the user's own data (profiles, color schemes, shortcuts),
+    /// privacy choices, whose defaults could delete history, and the layout.
+    pub fn with_default_preferences(&self) -> Self {
+        let Self {
+            app_theme,
+            density,
+            show_headerbar,
+            syntax_theme_dark,
+            syntax_theme_light,
+            font_name,
+            font_size,
+            font_weight,
+            dim_font_weight,
+            bold_font_weight,
+            font_stretch,
+            font_size_zoom_step_mul_100,
+            use_bright_bold,
+            opacity,
+            show_pane_borders,
+            focus_follow_mouse,
+            tab_new_inherit_working_directory,
+            files_right,
+            scrollback,
+            download_dir,
+            sftp_parallel,
+            tunnel_timeout,
+            ..
+        } = Self::default();
+        Self {
+            app_theme,
+            density,
+            show_headerbar,
+            syntax_theme_dark,
+            syntax_theme_light,
+            font_name,
+            font_size,
+            font_weight,
+            dim_font_weight,
+            bold_font_weight,
+            font_stretch,
+            font_size_zoom_step_mul_100,
+            use_bright_bold,
+            opacity,
+            show_pane_borders,
+            focus_follow_mouse,
+            tab_new_inherit_working_directory,
+            files_right,
+            scrollback,
+            download_dir,
+            sftp_parallel,
+            tunnel_timeout,
+            ..self.clone()
+        }
+    }
+
     /// Interface theme with the chosen density applied.
     pub fn ui_theme(&self) -> theme::Theme {
         crate::design::with_density(self.app_theme.theme(), self.density)
@@ -529,5 +624,49 @@ impl Config {
                 Normal, SemiExpanded, Expanded, ExtraExpanded, UltraExpanded,
             }
         })[&self.font_stretch]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_light_style_is_light_on_every_desktop() {
+        assert!(!AppTheme::Light.theme().cosmic().is_dark);
+    }
+
+    #[test]
+    fn restoring_preferences_keeps_data_privacy_and_shortcuts() {
+        let mut config = Config {
+            app_theme: AppTheme::Paper,
+            font_size: 22,
+            scrollback: 1_000,
+            download_dir: "/srv/files".into(),
+            sftp_parallel: 4,
+            tunnel_timeout: 120,
+            command_history: true,
+            command_history_days: 365,
+            command_history_entries: 5_000,
+            panel_width: 300,
+            ..Config::default()
+        };
+        config.profiles.insert(ProfileId(1), Profile::default());
+        config
+            .color_schemes_dark
+            .insert(ColorSchemeId(1), ColorScheme::default());
+        let restored = config.with_default_preferences();
+        let default = Config::default();
+        assert_eq!(restored.app_theme, default.app_theme);
+        assert_eq!(restored.font_size, default.font_size);
+        assert_eq!(restored.scrollback, 100_000);
+        assert_eq!(restored.download_dir, "");
+        assert_eq!((restored.sftp_parallel, restored.tunnel_timeout), (2, 30));
+        assert!(restored.command_history);
+        assert_eq!(restored.command_history_days, 365);
+        assert_eq!(restored.command_history_entries, 5_000);
+        assert_eq!(restored.panel_width, 300);
+        assert_eq!(restored.profiles, config.profiles);
+        assert_eq!(restored.color_schemes_dark, config.color_schemes_dark);
     }
 }

@@ -515,19 +515,7 @@ impl HistoryPanel {
     }
 
     fn day_label(&self, day: &str) -> String {
-        if day == self.today {
-            fl!("history-today")
-        } else if day == self.yesterday {
-            fl!("history-yesterday")
-        } else {
-            let mut parts = day.splitn(3, '-');
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(year), Some(month), Some(date)) => {
-                    fl!("history-date", year = year, month = month, day = date)
-                }
-                _ => day.to_string(),
-            }
-        }
+        day_label(day, &self.today, &self.yesterday)
     }
 
     fn row<'a>(
@@ -962,6 +950,23 @@ pub fn results<'a, M: Clone + 'static>(entry: &Entry) -> Element<'a, M> {
         .column_spacing(16)
         .row_spacing(4)
         .into()
+}
+
+/// Heading of a day (`YYYY-MM-DD`) in a history list.
+pub fn day_label(day: &str, today: &str, yesterday: &str) -> String {
+    if day == today {
+        return fl!("history-today");
+    }
+    if day == yesterday {
+        return fl!("history-yesterday");
+    }
+    let mut parts = day.splitn(3, '-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(year), Some(month), Some(date)) => {
+            fl!("history-date", year = year, month = month, day = date)
+        }
+        _ => day.to_string(),
+    }
 }
 
 #[cfg(test)]

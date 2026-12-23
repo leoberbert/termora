@@ -388,6 +388,106 @@ pub fn shortcut_groups() -> Vec<ShortcutGroup> {
     groups
 }
 
+/// Keys the application handles itself; they cannot be changed.
+pub struct FixedShortcut {
+    pub label: String,
+    /// Where it works.
+    pub context: String,
+    pub bindings: Vec<Binding>,
+}
+
+impl FixedShortcut {
+    pub fn display(&self) -> String {
+        self.bindings
+            .iter()
+            .map(binding_display)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+pub fn fixed_shortcuts() -> Vec<FixedShortcut> {
+    let fixed =
+        |label: String, context: String, modifiers: &[ModifierName], keys: &[&str]| FixedShortcut {
+            label,
+            context,
+            bindings: keys
+                .iter()
+                .map(|key| Binding {
+                    modifiers: modifiers.to_vec(),
+                    key: (*key).to_string(),
+                })
+                .collect(),
+        };
+    let lists = || fl!("shortcut-context-lists");
+    vec![
+        fixed(
+            fl!("shortcut-fixed-files"),
+            fl!("shortcut-context-global"),
+            &[ModifierName::Ctrl, ModifierName::Shift],
+            &["E"],
+        ),
+        fixed(
+            fl!("shortcut-fixed-send"),
+            fl!("shortcut-context-composer"),
+            &[ModifierName::Ctrl],
+            &["Enter"],
+        ),
+        fixed(
+            fl!("shortcut-fixed-cancel"),
+            fl!("shortcut-context-global"),
+            &[],
+            &["Escape"],
+        ),
+        fixed(fl!("shortcut-fixed-open"), lists(), &[], &["Enter"]),
+        fixed(fl!("shortcut-fixed-rename"), lists(), &[], &["F2"]),
+        fixed(
+            fl!("shortcut-fixed-move"),
+            lists(),
+            &[],
+            &[
+                "ArrowUp",
+                "ArrowDown",
+                "ArrowLeft",
+                "ArrowRight",
+                "Home",
+                "End",
+            ],
+        ),
+    ]
+}
+
+/// Why a combination cannot be assigned. Configurable shortcuts work
+/// everywhere, so they overlap every context of the fixed ones.
+pub fn binding_refused(binding: &Binding) -> Option<String> {
+    if let Some(fixed) = fixed_shortcuts()
+        .into_iter()
+        .find(|f| f.bindings.contains(binding))
+    {
+        return Some(fl!(
+            "shortcut-refused-fixed",
+            binding = binding_display(binding),
+            action = fixed.label
+        ));
+    }
+    let plain = !binding
+        .modifiers
+        .iter()
+        .any(|m| !matches!(m, ModifierName::Shift));
+    let types = binding.key.chars().count() == 1
+        || matches!(
+            binding.key.as_str(),
+            "Space" | "Enter" | "Tab" | "Backspace" | "Delete"
+        );
+    // It would stop reaching the terminal as text.
+    (plain && types).then(|| {
+        fl!(
+            "shortcut-refused-typing",
+            binding = binding_display(binding)
+        )
+    })
+}
+
 pub fn binding_display(binding: &Binding) -> String {
     binding
         .to_key_bind()
@@ -595,4 +695,55 @@ fn is_modifier_only_key(key: &Key) -> bool {
                 | Named::Super
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(modifiers: &[ModifierName], key: &str) -> Binding {
+        Binding {
+            modifiers: modifiers.to_vec(),
+            key: key.into(),
+        }
+    }
+
+    #[test]
+    fn fixed_and_typing_keys_cannot_be_assigned() {
+        use ModifierName::{Ctrl, Shift};
+        for refused in [
+            binding(&[Ctrl, Shift], "E"),
+            binding(&[Ctrl], "Enter"),
+            binding(&[], "F2"),
+            binding(&[], "Escape"),
+            binding(&[], "L"),
+            binding(&[Shift], "L"),
+            binding(&[], "Tab"),
+        ] {
+            assert!(binding_refused(&refused).is_some(), "{refused:?}");
+        }
+        for allowed in [
+            binding(&[Ctrl], "E"),
+            binding(&[], "F5"),
+            binding(&[Shift], "Insert"),
+        ] {
+            assert!(binding_refused(&allowed).is_none(), "{allowed:?}");
+        }
+    }
+
+    #[test]
+    fn a_captured_key_is_recognized_as_fixed() {
+        let captured = binding_from_key(
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::Character("e".into()),
+        );
+        assert!(binding_refused(&captured.unwrap()).is_some());
+    }
+
+    #[test]
+    fn default_shortcuts_do_not_use_refused_keys() {
+        for binding in fallback_shortcuts().0.keys() {
+            assert!(binding_refused(binding).is_none(), "{binding:?}");
+        }
+    }
 }

@@ -264,6 +264,21 @@ Todas as rodadas encerraram com código 0. Diferenças de tempo dentro da disper
 
 As duas tabelas de carga foram medidas antes dos últimos ajustes da etapa (as abas, antes das correções; o teste prolongado, antes do filtro de mensagens dos túneis). Os ~300 MiB a mais com `yes` são o histórico de rolagem de 100 mil linhas do upstream, por aba, liberado ao reconectar ou fechar. Rebuild release incremental 45–74 s; 112 testes unitários em 0,3 s; 9 de ponta a ponta em 1,7 s. Binário: 70,3 MB.
 
+## Configurações, personalização e consistência visual
+
+Display virtual (`Xvfb`, `wgpu` por OpenGL em software), ordem alternada, n=6 por rodada. A máquina estava em uso durante a medição (carga média ~11), então os valores absolutos não se comparam aos da seção anterior; só as linhas da mesma rodada entre si. Mediana [mín.–máx.].
+
+| Rodada | Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---|---:|---:|---:|---:|
+| 1 | cosmic-term | 764 [579–881] | 288,4 [233–344] | 13,8 [0–34] | 274 [234–306] |
+| 1 | termora | 787 [592–838] | 238,4 [238–344] | 0 [0–42] | 281 [236–322] |
+| 2 | cosmic-term | 799 [751–861] | 233,0 [233–344] | 0 [0–30] | 250 [221–306] |
+| 2 | termora | 766 [619–884] | 291,2 [238–344] | 13,5 [0–34] | 255 [246–294] |
+
+Leitura: tempos dentro da dispersão, sem regressão visível. RSS e CPU em repouso alternam entre dois patamares nos dois programas; o patamar baixo é o da etapa anterior (233 e 238 MiB). Vale repetir com a máquina livre antes de uma versão estável. Todas as rodadas encerraram com código 0. Rebuild release incremental 45–70 s; 120 testes unitários em 0,3 s; 9 de ponta a ponta em 1,8 s. Binário: 70,4 MB.
+
+O histórico de rolagem agora é configurável; o padrão continua em 100.000 linhas por terminal.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

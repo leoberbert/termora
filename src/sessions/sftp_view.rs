@@ -6,7 +6,7 @@
 //! The app opens the control connection (see `connections::sftp`); this view
 //! lists directories and runs file operations over it, each off the UI
 //! thread. Transfers are separate `sftp` processes, at most
-//! [`MAX_RUNNING`] at a time, and can be cancelled.
+//! [`TransferSettings::parallel`] at a time, and can be cancelled.
 
 use crate::{
     Message,
@@ -24,7 +24,23 @@ use cosmic::{
 };
 use std::path::PathBuf;
 
-const MAX_RUNNING: usize = 2;
+/// Transfer preferences, from the application's settings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferSettings {
+    /// Chosen download folder; `None` for `~/Downloads`.
+    pub dir: Option<PathBuf>,
+    /// Transfers running at once.
+    pub parallel: usize,
+}
+
+impl Default for TransferSettings {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            parallel: 2,
+        }
+    }
+}
 const PATH_ID: &str = "sftp-path";
 const FORM_ID: &str = "sftp-form";
 
@@ -202,6 +218,7 @@ pub struct SftpView {
     editing_path: bool,
     /// File waiting for the user to choose where to download it.
     pending_download: Option<PendingDownload>,
+    settings: TransferSettings,
     /// Remote folder an open file picker is uploading to.
     pending_upload: Option<String>,
     /// Disconnecting: waits for partial files to be removed.
@@ -263,6 +280,7 @@ impl SftpView {
             last_click: None,
             editing_path: false,
             pending_download: None,
+            settings: TransferSettings::default(),
             pending_upload: None,
             closing: false,
             cleanups: 0,
@@ -403,7 +421,7 @@ impl SftpView {
             .filter(|t| matches!(t.state, TransferState::Running(_)))
             .count();
         for row in &mut self.transfers {
-            if running >= MAX_RUNNING {
+            if running >= self.settings.parallel {
                 break;
             }
             if row.state != TransferState::Queued {
@@ -525,6 +543,29 @@ impl SftpView {
     /// Connected, or still trying to.
     pub fn is_alive(&self) -> bool {
         !self.closing && (self.ready || self.error.is_none())
+    }
+
+    pub fn set_settings(&mut self, settings: TransferSettings) -> Task<cosmic::Action<Message>> {
+        self.settings = settings;
+        // More may run now; what runs already is never stopped.
+        self.pump()
+    }
+
+    /// Downloads to the configured folder. A chosen folder that is gone is an
+    /// error: the file must not end up somewhere else unnoticed.
+    fn download_default(&mut self, name: &str) -> Task<cosmic::Action<Message>> {
+        let dir = match &self.settings.dir {
+            Some(dir) if !dir.is_dir() => {
+                self.error = Some(fl!(
+                    "sftp-download-dir-missing",
+                    path = dir.display().to_string()
+                ));
+                return Task::none();
+            }
+            Some(dir) => dir.clone(),
+            None => download_dir(),
+        };
+        self.download(name, &dir)
     }
 
     fn download(&mut self, name: &str, dir: &std::path::Path) -> Task<cosmic::Action<Message>> {
@@ -661,7 +702,7 @@ impl SftpView {
                 let path = sftp::join(&self.cwd, &name);
                 self.list(Some(path))
             }
-            SftpMessage::Download(name) => self.download(&name, &download_dir()),
+            SftpMessage::Download(name) => self.download_default(&name),
             SftpMessage::DownloadTo(name) => {
                 let Some(size) = self.entry(&name).map(|e| e.size) else {
                     return (Task::none(), None);
@@ -681,7 +722,7 @@ impl SftpView {
                 self.selected = Some(name.clone());
                 if double {
                     self.last_click = None;
-                    return (self.download(&name, &download_dir()), None);
+                    return (self.download_default(&name), None);
                 }
                 self.last_click = Some((name, now));
                 Task::none()
@@ -2206,6 +2247,18 @@ mod tests {
         v.cwd = "/srv/c".into();
         let pending = v.pending_download.as_ref().unwrap();
         assert_eq!(pending.remote, "/srv/b/a.log");
+    }
+
+    #[test]
+    fn a_missing_download_folder_is_reported_not_replaced() {
+        let mut v = view();
+        v.entries = vec![file("a.log")];
+        let _ = v.set_settings(TransferSettings {
+            dir: Some("/nonexistent/termora".into()),
+            parallel: 1,
+        });
+        let _ = v.update(SftpMessage::Download("a.log".into()));
+        assert!(v.transfers.is_empty() && v.error.is_some());
     }
 
     #[test]

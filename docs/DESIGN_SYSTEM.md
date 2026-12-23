@@ -46,3 +46,10 @@ Arquivos, Transferências, Comandos, Broadcast e Histórico de envios são abas 
 - Estados só afirmam o que o aplicativo observa ("Enfileirado", não "Executado").
 - Um campo de painel com foco retém Ctrl+C, colar e selecionar tudo; com um diálogo aberto, nem o terminal nem os atalhos do aplicativo respondem.
 - As árvores laterais (sessões e comandos) compartilham linhas, seções, menu e navegação por teclado em `src/tree_view.rs`.
+
+## Configurações
+
+- Diálogo de até 800 × 700 px, com categorias à esquerda (172 px; 148 px em janelas pequenas). Só o conteúdo rola; Fechar fica sempre visível.
+- Alteração simples vale na hora, sem Salvar. Só o que descarta algo pede confirmação, e cancelar volta ao mesmo ponto da página.
+- Páginas abertas a partir de uma categoria (esquemas de cores, perfis, senhas) ficam no mesmo diálogo, com Voltar; Esc volta e depois fecha.
+- Confirmação de produção, aviso de exposição de túneis e verificação de chave de host não são configuráveis e não aparecem aqui.

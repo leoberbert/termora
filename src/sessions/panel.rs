@@ -295,6 +295,12 @@ pub enum SessionsMessage {
     KeepRunning,
     OpenSftp(String),
     Sftp(SftpMessage),
+    HistorySearch(String),
+    /// Result filter: 0 is any, then the results present.
+    HistoryOutcome(usize),
+    HistoryClearFilters,
+    HistoryMore,
+    AskClearHistory,
     ClearHistory,
     WorkspaceName(String),
     SaveWorkspace,
@@ -598,6 +604,7 @@ enum Mode {
         /// Why the keyring did not forget the passwords.
         secret_error: Option<String>,
     },
+    ClearingHistory,
     /// Starting a group with listeners that may be exposed.
     ConfirmTunnels(String),
 }
@@ -608,6 +615,8 @@ pub struct SessionsPanel {
     catalog: Catalog,
     /// Production sessions deleted while this window is open.
     deleted_production: HashSet<String>,
+    history: ConnectionList,
+    transfers: super::sftp_view::TransferSettings,
     loaded: bool,
     error: Option<String>,
     filter: String,
@@ -660,6 +669,8 @@ impl SessionsPanel {
         Self {
             store: None,
             deleted_production: HashSet::new(),
+            history: ConnectionList::default(),
+            transfers: super::sftp_view::TransferSettings::default(),
             catalog: Catalog::default(),
             loaded: false,
             error: None,
@@ -1000,6 +1011,8 @@ impl SessionsPanel {
             old.stop_all();
         }
         view.set_production(self.is_production(&view.session_id));
+        // Nothing is queued yet, so there is nothing to start.
+        let _ = view.set_settings(self.transfers.clone());
         self.sftp = Some(view);
         self.sftp_hidden = false;
     }
@@ -1037,6 +1050,17 @@ impl SessionsPanel {
             sftp.view_bottom(window_id, width, self.files_maximized)
                 .map(SessionsMessage::Sftp)
         })
+    }
+
+    /// Preferences for this and later file managers.
+    pub fn set_transfer_settings(
+        &mut self,
+        settings: super::sftp_view::TransferSettings,
+    ) -> Task<cosmic::Action<Message>> {
+        self.transfers = settings.clone();
+        self.sftp
+            .as_mut()
+            .map_or_else(Task::none, |view| view.set_settings(settings))
     }
 
     /// Shows the file manager on one of its tabs.
@@ -1554,7 +1578,36 @@ impl SessionsPanel {
                 }
                 Task::none()
             }
-            SessionsMessage::ClearHistory => self.mutate(store::clear_history),
+            SessionsMessage::HistorySearch(text) => {
+                self.history.text = text;
+                self.history.apply(&self.catalog.history);
+                Task::none()
+            }
+            SessionsMessage::HistoryOutcome(index) => {
+                self.history.outcome = index
+                    .checked_sub(1)
+                    .and_then(|i| self.history.outcomes.get(i).cloned());
+                self.history.apply(&self.catalog.history);
+                Task::none()
+            }
+            SessionsMessage::HistoryClearFilters => {
+                self.history.text.clear();
+                self.history.outcome = None;
+                self.history.apply(&self.catalog.history);
+                Task::none()
+            }
+            SessionsMessage::HistoryMore => {
+                self.history.limit += HISTORY_PAGE;
+                Task::none()
+            }
+            SessionsMessage::AskClearHistory => {
+                self.mode = Mode::ClearingHistory;
+                Task::none()
+            }
+            SessionsMessage::ClearHistory => {
+                self.mode = Mode::Browse;
+                self.mutate(store::clear_history)
+            }
             SessionsMessage::WorkspaceName(name) => {
                 self.workspace_name = name;
                 Task::none()
@@ -1691,6 +1744,7 @@ impl SessionsPanel {
                             .collect();
                         self.deleted_production.extend(gone);
                         self.catalog = catalog;
+                        self.history.refresh(&self.catalog.history);
                         self.loaded = true;
                         self.error = None;
                         // Forget expansion state of folders that no longer exist.
@@ -2666,49 +2720,171 @@ impl SessionsPanel {
             .into()
     }
 
-    /// Finished SSH connections, one of the lists of the History view.
-    pub fn connection_history(&self) -> Element<'_, SessionsMessage> {
-        let mut list = widget::column::with_capacity(self.catalog.history.len() + 2).spacing(2);
-        if self.catalog.history.is_empty() {
-            list = list.push(widget::text::caption(fl!("history-empty")));
-        } else {
-            list = list.push(
-                widget::button::text(fl!("history-clear")).on_press(SessionsMessage::ClearHistory),
+    /// Finished SSH connections, one of the lists of the History view; laid
+    /// out like the sent commands.
+    pub fn connection_history(&self, width: f32) -> Element<'_, SessionsMessage> {
+        let muted = |text: String| {
+            widget::text::caption(text).class(cosmic::theme::Text::Color(muted_color()))
+        };
+        let entries = &self.catalog.history;
+        if entries.is_empty() {
+            return muted(fl!("history-empty")).into();
+        }
+        let mut search =
+            widget::search_input(fl!("history-search-connections"), &self.history.text)
+                .on_input(SessionsMessage::HistorySearch)
+                .on_focus(SessionsMessage::InputFocus);
+        if !self.history.text.is_empty() {
+            search = search.on_clear(SessionsMessage::HistorySearch(String::new()));
+        }
+        let outcomes: Vec<String> = std::iter::once(fl!("history-filter-outcome"))
+            .chain(self.history.outcomes.iter().map(|o| outcome_style(o).0))
+            .collect();
+        let selected = self
+            .history
+            .outcome
+            .as_ref()
+            .and_then(|o| self.history.outcomes.iter().position(|x| x == o))
+            .map_or(0, |i| i + 1);
+        let mut column = widget::column::with_capacity(5)
+            .push(search)
+            .push(
+                widget::dropdown(outcomes, Some(selected), SessionsMessage::HistoryOutcome)
+                    .width(Length::Fill),
+            )
+            .spacing(8);
+        if self.history.filtering() {
+            column = column.push(
+                widget::button::text(fl!("history-clear-filters"))
+                    .on_press(SessionsMessage::HistoryClearFilters)
+                    .padding([0, 8]),
             );
         }
-        for entry in &self.catalog.history {
-            let outcome = match entry.outcome.as_str() {
-                "closed" => fl!("history-closed"),
-                "failed" => fl!("history-failed"),
-                "lost" => fl!("history-lost"),
-                "cancelled" => fl!("history-cancelled"),
-                other => other.to_string(),
-            };
-            let seconds = entry.duration_ms / 1000;
-            let text = format!(
-                "{}\n{} · {} · {}:{:02}:{:02} · {}",
-                entry.session_name,
-                entry.when,
-                entry.target,
-                seconds / 3600,
-                seconds / 60 % 60,
-                seconds % 60,
-                outcome
-            );
-            let mut button = widget::button::custom(widget::text::caption(text))
-                .class(style::Button::MenuItem)
-                .padding([4, 8])
-                .width(Length::Fill);
-            if let Some(id) = entry
-                .session_id
-                .as_ref()
-                .filter(|id| self.catalog.session(id).is_some())
-            {
-                button = button.on_press(SessionsMessage::Open(id.clone()));
+        let mut list = widget::column::with_capacity(self.history.limit.min(entries.len()) + 8);
+        let mut day = "";
+        for entry in self
+            .history
+            .shown
+            .iter()
+            .take(self.history.limit)
+            .filter_map(|i| entries.get(*i))
+        {
+            let (date, time) = entry.when.split_once(' ').unwrap_or((&entry.when, ""));
+            if date != day {
+                day = date;
+                list = list.push(
+                    widget::container(
+                        widget::text::caption_heading(crate::history::panel::day_label(
+                            date,
+                            &self.catalog.today,
+                            &self.catalog.yesterday,
+                        ))
+                        .class(cosmic::theme::Text::Color(muted_color())),
+                    )
+                    .padding([6, 6, 2, 6]),
+                );
             }
-            list = list.push(button);
+            list = list.push(self.connection_row(entry, time, width));
         }
-        widget::scrollable(list).height(Length::Fill).into()
+        if self.history.shown.is_empty() {
+            list = list.push(muted(fl!("history-no-connection")));
+        }
+        if self.history.shown.len() > self.history.limit {
+            list = list.push(
+                widget::button::text(fl!("history-more")).on_press(SessionsMessage::HistoryMore),
+            );
+        }
+        let count = if self.history.filtering() {
+            fl!(
+                "history-count-filtered",
+                shown = self.history.shown.len(),
+                count = entries.len()
+            )
+        } else {
+            fl!("history-count", count = entries.len())
+        };
+        column
+            .push(widget::scrollable(list.padding([0, 10, 0, 0])).height(Length::Fill))
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::container(muted(count)).width(Length::Fill))
+                    .push(widget::tooltip(
+                        widget::button::custom(
+                            widget::icon::from_name("edit-delete-symbolic").size(16),
+                        )
+                        .on_press(SessionsMessage::AskClearHistory)
+                        .padding(8)
+                        .class(style::Button::Icon),
+                        widget::text::caption(fl!("history-clear-connections")),
+                        widget::tooltip::Position::Top,
+                    ))
+                    .align_y(Alignment::Center)
+                    .padding([0, 0, 4, 0]),
+            )
+            .into()
+    }
+
+    /// One connection. Whether it was production is not known: the history
+    /// does not store it, and the session may have changed since.
+    fn connection_row<'a>(
+        &self,
+        entry: &'a HistoryEntry,
+        time: &str,
+        width: f32,
+    ) -> Element<'a, SessionsMessage> {
+        let caption = |text: String, color| {
+            widget::text::caption(text)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::theme::Text::Color(color))
+        };
+        // Only what was up has a duration worth telling.
+        let when = if entry.connected_ms.is_some() {
+            format!("{time} · {}", duration(entry.duration_ms / 1000))
+        } else {
+            time.to_string()
+        };
+        let (outcome, color) = outcome_style(&entry.outcome);
+        let mut content = widget::column::with_capacity(3)
+            .push(
+                widget::container(
+                    widget::text::body(entry.session_name.as_str())
+                        .font(cosmic::font::semibold())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            )
+            .spacing(2);
+        content = if width < 260.0 {
+            content
+                .push(caption(when, muted_color()))
+                .push(caption(outcome.clone(), color))
+        } else {
+            content.push(
+                widget::row::with_capacity(2)
+                    .push(widget::container(caption(when, muted_color())).width(Length::Fill))
+                    .push(caption(outcome.clone(), color)),
+            )
+        };
+        let mut button = widget::button::custom(content)
+            .class(crate::design::list_row(false))
+            .padding([6, 8])
+            .width(Length::Fill);
+        let mut tip = format!("{}\n{} · {outcome}", entry.session_name, entry.target);
+        if let Some(id) = entry
+            .session_id
+            .as_ref()
+            .filter(|id| self.catalog.session(id).is_some())
+        {
+            button = button.on_press(SessionsMessage::Open(id.clone()));
+            tip = format!("{tip}\n{}", fl!("history-reopen"));
+        }
+        widget::tooltip(
+            button,
+            widget::text::caption(tip),
+            widget::tooltip::Position::Right,
+        )
+        .into()
     }
 
     fn workspaces_view(&self) -> Element<'_, SessionsMessage> {
@@ -3271,6 +3447,22 @@ impl SessionsPanel {
                 contents,
                 secret_error,
             } => Some(self.delete_dialog(target, label, *contents, secret_error.as_deref())),
+            Mode::ClearingHistory => Some(
+                widget::dialog()
+                    .title(fl!("history-clear-connections-title"))
+                    .body(fl!(
+                        "history-clear-connections-body",
+                        count = self.catalog.history.len()
+                    ))
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel),
+                    )
+                    .primary_action(
+                        widget::button::destructive(fl!("history-clear"))
+                            .on_press(SessionsMessage::ClearHistory),
+                    )
+                    .into(),
+            ),
             Mode::ConfirmTunnels(id) => Some(self.exposure_dialog(id)),
         }
     }
@@ -4273,6 +4465,89 @@ fn tunnel_form_view<'a>(
     rows
 }
 
+const HISTORY_PAGE: usize = 100;
+
+/// Filters of the connection history and what they leave.
+struct ConnectionList {
+    text: String,
+    outcome: Option<String>,
+    /// Results present in the history.
+    outcomes: Vec<String>,
+    /// Indexes into the catalog's history.
+    shown: Vec<usize>,
+    limit: usize,
+}
+
+impl Default for ConnectionList {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            outcome: None,
+            outcomes: Vec::new(),
+            shown: Vec::new(),
+            limit: HISTORY_PAGE,
+        }
+    }
+}
+
+impl ConnectionList {
+    fn filtering(&self) -> bool {
+        !self.text.is_empty() || self.outcome.is_some()
+    }
+
+    fn refresh(&mut self, entries: &[HistoryEntry]) {
+        self.outcomes = ["closed", "lost", "failed", "cancelled", "killed"]
+            .into_iter()
+            .filter(|o| entries.iter().any(|e| e.outcome == *o))
+            .map(str::to_string)
+            .collect();
+        if self
+            .outcome
+            .as_ref()
+            .is_some_and(|o| !self.outcomes.contains(o))
+        {
+            self.outcome = None;
+        }
+        self.apply(entries);
+    }
+
+    /// The target holds the user, host and port.
+    fn apply(&mut self, entries: &[HistoryEntry]) {
+        let needle = self.text.trim().to_lowercase();
+        let contains = |text: &str| text.to_lowercase().contains(&needle);
+        self.limit = HISTORY_PAGE;
+        self.shown = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                self.outcome.as_ref().is_none_or(|o| e.outcome == *o)
+                    && (needle.is_empty() || contains(&e.session_name) || contains(&e.target))
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+}
+
+fn outcome_style(outcome: &str) -> (String, cosmic::iced::Color) {
+    match outcome {
+        "closed" => (fl!("history-closed"), muted_color()),
+        "failed" => (fl!("history-failed"), crate::design::error_text()),
+        "lost" => (fl!("history-lost"), crate::design::warning_text()),
+        "cancelled" => (fl!("history-cancelled"), muted_color()),
+        "killed" => (fl!("history-killed"), crate::design::warning_text()),
+        other => (other.to_string(), muted_color()),
+    }
+}
+
+/// `6 s`, `15 min`, `1 h 05 min`.
+fn duration(seconds: i64) -> String {
+    match seconds {
+        ..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        _ => format!("{} h {:02} min", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4291,6 +4566,41 @@ mod tests {
         }
         let _ = panel.update(SessionsMessage::Saved(Ok(())));
         assert!(matches!(panel.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn connection_history_filters_by_result_and_address() {
+        let entry = |name: &str, target: &str, outcome: &str| HistoryEntry {
+            session_id: None,
+            session_name: name.into(),
+            target: target.into(),
+            started_at: 0,
+            duration_ms: 0,
+            connected_ms: None,
+            outcome: outcome.into(),
+            exit_code: None,
+            when: String::new(),
+        };
+        let entries = [
+            entry("web-01", "deploy@10.0.0.1", "closed"),
+            entry("web-02", "root@10.0.0.2", "failed"),
+        ];
+        let mut list = ConnectionList::default();
+        list.refresh(&entries);
+        assert_eq!(list.outcomes, ["closed", "failed"]);
+        assert_eq!(list.shown, [0, 1]);
+        list.text = " ROOT@ ".into();
+        list.apply(&entries);
+        assert_eq!(list.shown, [1]);
+        list.outcome = Some("closed".into());
+        list.apply(&entries);
+        assert!(list.shown.is_empty());
+        // A result that is gone does not keep the list empty.
+        list.text.clear();
+        list.refresh(&entries[1..]);
+        assert_eq!(list.shown, [0]);
+        assert_eq!(duration(65), "1 min");
+        assert_eq!(duration(3_900), "1 h 05 min");
     }
 
     #[test]

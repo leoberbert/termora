@@ -45,3 +45,10 @@
   - Excluir uma sessão remove primeiro a senha do chaveiro; se ele recusar, é possível cancelar ou excluir mesmo assim. O gerenciador de senhas confirma antes de excluir.
   - Acessibilidade: cores de estado ajustadas nos cinco temas para contraste de 4,5:1 também em linhas selecionadas, sob o ponteiro e em avisos (verificado por teste); borda da divisão em foco na cor do tema do Termora (usava a do desktop, que no tema claro destacava a divisão errada) e contorno do campo de comando mais visível; nomes nos botões só com ícone; itens selecionados em negrito; "PROD" escrito no indicador de broadcast.
   - A lista de envios do painel inferior segue os filtros do histórico.
+- Configurações, personalização e consistência visual:
+  - Configurações em diálogo, no lugar do painel lateral direito, com sete categorias (Aparência, Terminal, Conexões SSH, Arquivos SFTP, Atalhos, Privacidade, Avançado). As alterações valem na hora; ao reabrir, volta à última categoria. Esquemas de cores, perfis e senhas abrem no mesmo diálogo, com Voltar.
+  - Preferências novas: histórico de rolagem (1.000 a 100.000 linhas, para novos terminais; o padrão continua 100.000), pasta de downloads, transferências SFTP simultâneas (1 a 4) e tempo adicional para iniciar túneis (15 a 120 s). Se a pasta de downloads escolhida não existir mais, o download é recusado com aviso, em vez de ir para outro lugar.
+  - Atalhos: busca por ação ou combinação, lista dos atalhos fixos, recusa de combinações fixas ou necessárias para digitar, e Restaurar atalhos com confirmação. Esc cancela a captura.
+  - Restaurar preferências padrão, com confirmação: volta aparência, terminal, conexões e arquivos ao original, sem alterar sessões, senhas, comandos, perfis, esquemas de cores, históricos, privacidade nem atalhos.
+  - Histórico de conexões com a mesma apresentação do de comandos: agrupado por dia, com busca, filtro por resultado, endereço na dica e confirmação antes de limpar. Mostra os 1.000 registros guardados (eram 200).
+  - Corrigido: fora do ambiente COSMIC, o tema "Estilo claro" aparecia escuro.

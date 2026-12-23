@@ -238,8 +238,6 @@ const MIGRATIONS: &[&str] = &[
 
 /// History rows kept; older ones are dropped when a new one is recorded.
 pub const HISTORY_LIMIT: i64 = 1000;
-/// History rows loaded for display.
-const HISTORY_SHOWN: i64 = 200;
 
 pub fn open(path: &Path) -> Result<Connection, StoreError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -478,7 +476,7 @@ pub fn load_catalog(connection: &Connection) -> Result<Catalog, StoreError> {
                     strftime('%Y-%m-%d %H:%M', started_at, 'unixepoch', 'localtime')
              FROM history ORDER BY started_at DESC, id DESC LIMIT ?1",
         )?
-        .query_map([HISTORY_SHOWN], |r| {
+        .query_map([HISTORY_LIMIT], |r| {
             Ok(HistoryEntry {
                 session_id: r.get(0)?,
                 session_name: r.get(1)?,
@@ -514,11 +512,19 @@ pub fn load_catalog(connection: &Connection) -> Result<Catalog, StoreError> {
         }
     }
 
+    let (today, yesterday) = connection.query_row(
+        "SELECT date('now', 'localtime'), date('now', 'localtime', '-1 day')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
     Ok(Catalog {
         folders,
         sessions,
         history,
         workspaces,
+        today,
+        yesterday,
     })
 }
 
