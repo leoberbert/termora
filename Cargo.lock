@@ -6809,6 +6809,7 @@ dependencies = [
  "shlex",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-segmentation",
  "url",
  "xdgen",
 ]

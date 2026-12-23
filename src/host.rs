@@ -170,9 +170,15 @@ pub fn runtime_dir() -> Option<PathBuf> {
 /// (`ssh` runs it as `LocalCommand` and `SSH_ASKPASS`).
 pub fn helper_executable() -> Option<String> {
     let Some(id) = flatpak_id() else {
+        // After an upgrade replaced the binary while Termora runs, Linux
+        // reports "<path> (deleted)"; the file now at <path> is the new build.
         return std::env::current_exe()
             .ok()
-            .and_then(|p| p.into_os_string().into_string().ok());
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .map(|p| match p.strip_suffix(" (deleted)") {
+                Some(path) => path.to_string(),
+                None => p,
+            });
     };
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = runtime_dir()?;

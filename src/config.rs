@@ -268,12 +268,63 @@ pub struct Config {
     pub show_sessions: bool,
     #[serde(default)]
     pub density: Density,
+    /// Side panel width in logical pixels (resizable).
+    #[serde(default = "default_panel_width")]
+    pub panel_width: u16,
+    /// Side panel view picked in the activity bar.
+    #[serde(default)]
+    pub panel_view: String,
+    /// Folder ids expanded in the session tree.
+    #[serde(default)]
+    pub expanded_folders: Vec<String>,
+    /// Session tree sections the user collapsed (favorites, recent, all).
+    #[serde(default)]
+    pub collapsed_sections: Vec<String>,
+    /// Width of the SFTP panel docked on the right.
+    #[serde(default = "default_sftp_width")]
+    pub sftp_width: u16,
+    /// File manager below the terminal (default) or docked on the right.
+    #[serde(default)]
+    pub files_right: bool,
+    /// Bottom file manager height, percent of the central area.
+    #[serde(default = "default_files_height")]
+    pub files_height: u16,
+    /// Bottom panel height while it shows the broadcast composer, percent.
+    #[serde(default = "default_broadcast_height")]
+    pub broadcast_height: u16,
+}
+
+pub const PANEL_WIDTH_DEFAULT: u16 = 244;
+pub const PANEL_WIDTH_MIN: u16 = 200;
+pub const PANEL_WIDTH_MAX: u16 = 420;
+
+fn default_panel_width() -> u16 {
+    PANEL_WIDTH_DEFAULT
+}
+
+pub const SFTP_WIDTH_DEFAULT: u16 = 310;
+pub const SFTP_WIDTH_MIN: u16 = 260;
+pub const SFTP_WIDTH_MAX: u16 = 560;
+
+pub const FILES_HEIGHT_DEFAULT: u16 = 35;
+pub const BROADCAST_HEIGHT_DEFAULT: u16 = 28;
+
+fn default_broadcast_height() -> u16 {
+    BROADCAST_HEIGHT_DEFAULT
+}
+
+fn default_files_height() -> u16 {
+    FILES_HEIGHT_DEFAULT
+}
+
+fn default_sftp_width() -> u16 {
+    SFTP_WIDTH_DEFAULT
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            app_theme: AppTheme::System,
+            app_theme: AppTheme::Graphite,
             bold_font_weight: Weight::BOLD.0,
             color_schemes_dark: BTreeMap::new(),
             color_schemes_light: BTreeMap::new(),
@@ -296,6 +347,14 @@ impl Default for Config {
             shortcuts_custom: Shortcuts::default(),
             show_sessions: false,
             density: Density::Standard,
+            panel_width: PANEL_WIDTH_DEFAULT,
+            panel_view: String::new(),
+            expanded_folders: Vec::new(),
+            collapsed_sections: Vec::new(),
+            sftp_width: SFTP_WIDTH_DEFAULT,
+            files_right: false,
+            files_height: FILES_HEIGHT_DEFAULT,
+            broadcast_height: BROADCAST_HEIGHT_DEFAULT,
         }
     }
 }

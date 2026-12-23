@@ -116,9 +116,9 @@ fn radii() -> CornerRadii {
         radius_0: [0.0; 4],
         radius_xs: [2.0; 4],
         radius_s: [4.0; 4],
-        radius_m: [6.0; 4],
-        radius_l: [8.0; 4],
-        radius_xl: [10.0; 4],
+        radius_m: [4.0; 4],
+        radius_l: [6.0; 4],
+        radius_xl: [6.0; 4],
     }
 }
 
@@ -158,6 +158,361 @@ pub fn with_density(theme: cosmic::Theme, density: Density) -> cosmic::Theme {
     let mut theme = cosmic::Theme::custom(Arc::new(cosmic));
     theme.transparent = transparent;
     theme
+}
+
+// ---- shared widget styles ----
+
+use cosmic::{iced::Color, theme, widget::button};
+
+/// Width of the activity bar.
+pub const ACTIVITY_BAR_WIDTH: f32 = 44.0;
+/// Grab area of the side panel's resize handle.
+pub const RESIZE_HANDLE_WIDTH: f32 = 6.0;
+
+/// Rows of the session tree and other side panel lists: flat, a subtle
+/// hover, and a selection that does not depend on color alone (bold text is
+/// added by the caller).
+pub fn list_row(selected: bool) -> theme::Button {
+    table_row(selected, false)
+}
+
+/// Rows of the file table: like [`list_row`], plus a faint tone on every
+/// other row (`striped`) so long rows stay readable across columns.
+pub fn table_row(selected: bool, striped: bool) -> theme::Button {
+    let style = move |hovered: bool, pressed: bool, t: &cosmic::Theme| {
+        let c = t.cosmic();
+        let container = c.primary(t.transparent);
+        let background = if selected {
+            Some(Color::from(c.accent.base).scale_alpha(0.22))
+        } else if pressed {
+            Some(Color::from(container.component.pressed))
+        } else if hovered {
+            Some(Color::from(container.component.hover))
+        } else if striped {
+            Some(Color::from(container.on).scale_alpha(0.03))
+        } else {
+            None
+        };
+        button::Style {
+            background: background.map(Into::into),
+            border_radius: c.corner_radii.radius_s.into(),
+            text_color: Some(container.on.into()),
+            icon_color: Some(container.on.into()),
+            ..button::Style::new()
+        }
+    };
+    theme::Button::Custom {
+        active: Box::new(move |_, t| style(false, false, t)),
+        disabled: Box::new(move |t| style(false, false, t)),
+        hovered: Box::new(move |_, t| style(true, false, t)),
+        pressed: Box::new(move |_, t| style(true, true, t)),
+    }
+}
+
+/// Confirms something that needs attention but destroys nothing.
+pub fn warning_button() -> theme::Button {
+    let style = |hovered: bool, t: &cosmic::Theme| {
+        let c = t.cosmic();
+        let component = &c.warning_button;
+        button::Style {
+            background: Some(
+                Color::from(if hovered {
+                    component.hover
+                } else {
+                    component.base
+                })
+                .into(),
+            ),
+            border_radius: c.corner_radii.radius_s.into(),
+            text_color: Some(component.on.into()),
+            ..button::Style::new()
+        }
+    };
+    theme::Button::Custom {
+        active: Box::new(move |_, t| style(false, t)),
+        disabled: Box::new(move |t| style(false, t)),
+        hovered: Box::new(move |_, t| style(true, t)),
+        pressed: Box::new(move |_, t| style(true, t)),
+    }
+}
+
+/// Activity bar buttons: muted icons, the active one in the accent color.
+pub fn activity_button(active: bool) -> theme::Button {
+    let style = move |hovered: bool, t: &cosmic::Theme| {
+        let c = t.cosmic();
+        let on = Color::from(c.background(t.transparent).on);
+        let icon = if active {
+            Color::from(c.accent_text_color())
+        } else if hovered {
+            on
+        } else {
+            on.scale_alpha(0.62)
+        };
+        button::Style {
+            background: (hovered || active)
+                .then(|| Color::from(c.background(t.transparent).component.hover).into()),
+            border_radius: c.corner_radii.radius_s.into(),
+            icon_color: Some(icon),
+            text_color: Some(icon),
+            ..button::Style::new()
+        }
+    };
+    theme::Button::Custom {
+        active: Box::new(move |_, t| style(false, t)),
+        disabled: Box::new(move |t| style(false, t)),
+        hovered: Box::new(move |_, t| style(true, t)),
+        pressed: Box::new(move |_, t| style(true, t)),
+    }
+}
+
+/// Small outlined badge, e.g. "PROD": text plus a border, never color alone.
+pub fn badge_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    let color = Color::from(c.warning_text_color());
+    cosmic::iced::widget::container::Style {
+        text_color: Some(color),
+        border: cosmic::iced::Border {
+            color: color.scale_alpha(0.7),
+            width: 1.0,
+            radius: c.corner_radii.radius_s.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Filled dot for an established connection.
+pub fn dot_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    cosmic::iced::widget::container::Style {
+        background: Some(Color::from(c.success_color()).into()),
+        border: cosmic::iced::Border {
+            radius: 4.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn notice(color: Color, t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    cosmic::iced::widget::container::Style {
+        icon_color: Some(color),
+        background: Some(Color::from(c.background(t.transparent).base).into()),
+        border: cosmic::iced::Border {
+            color: color.scale_alpha(0.6),
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// End-of-connection notice inside a pane, by severity.
+pub fn notice_error_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    notice(Color::from(t.cosmic().destructive_text_color()), t)
+}
+
+pub fn notice_warning_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    notice(Color::from(t.cosmic().warning_text_color()), t)
+}
+
+pub fn notice_neutral_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    notice(Color::from(t.cosmic().background(t.transparent).divider), t)
+}
+
+/// Text colors of the active theme, for labels that carry a state.
+pub fn secondary_text() -> Color {
+    let theme = cosmic::theme::active();
+    Color::from(theme.cosmic().background(false).on).scale_alpha(0.75)
+}
+
+pub fn success_text() -> Color {
+    Color::from(cosmic::theme::active().cosmic().success_text_color())
+}
+
+pub fn warning_text() -> Color {
+    Color::from(cosmic::theme::active().cosmic().warning_text_color())
+}
+
+pub fn error_text() -> Color {
+    Color::from(cosmic::theme::active().cosmic().destructive_text_color())
+}
+
+/// A tinted panel for a failure (`warning` false) or an interruption: the
+/// tint and border carry the state, while text and buttons inside keep their
+/// normal colors, since retrying or editing is not destructive.
+pub fn notice_style(
+    warning: bool,
+) -> impl Fn(&cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    move |t| {
+        let c = t.cosmic();
+        let color = Color::from(if warning {
+            c.warning_text_color()
+        } else {
+            c.destructive_text_color()
+        });
+        cosmic::iced::widget::container::Style {
+            background: Some(color.scale_alpha(0.08).into()),
+            border: cosmic::iced::Border {
+                color: color.scale_alpha(0.55),
+                width: 1.0,
+                radius: c.corner_radii.radius_s.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Inline validation message in dialogs.
+pub fn error_banner_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    let color = Color::from(c.destructive_text_color());
+    cosmic::iced::widget::container::Style {
+        text_color: Some(color),
+        icon_color: Some(color),
+        background: Some(color.scale_alpha(0.08).into()),
+        border: cosmic::iced::Border {
+            color: color.scale_alpha(0.5),
+            width: 1.0,
+            radius: c.corner_radii.radius_s.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Window-wide status bar: activity bar surface with a hairline on top.
+pub fn status_bar_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    cosmic::iced::widget::container::Style {
+        background: Some(Color::from(c.background(t.transparent).base).into()),
+        border: cosmic::iced::Border {
+            color: Color::from(c.background(t.transparent).divider),
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Activity bar and side panel surfaces.
+pub fn activity_bar_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    cosmic::iced::widget::container::Style {
+        background: Some(Color::from(c.background(t.transparent).base).into()),
+        ..Default::default()
+    }
+}
+
+pub fn side_panel_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    cosmic::iced::widget::container::Style {
+        background: Some(Color::from(c.primary(t.transparent).base).into()),
+        text_color: Some(c.primary(t.transparent).on.into()),
+        icon_color: Some(c.primary(t.transparent).on.into()),
+        ..Default::default()
+    }
+}
+
+/// Column headers of the file table: a slightly raised band.
+pub fn table_header_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let c = t.cosmic();
+    cosmic::iced::widget::container::Style {
+        background: Some(
+            Color::from(c.primary(t.transparent).on)
+                .scale_alpha(0.05)
+                .into(),
+        ),
+        border: cosmic::iced::Border {
+            radius: c.corner_radii.radius_s.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The small pill in the middle of a resize handle, so it reads as
+/// draggable; accent while dragged.
+pub fn grip_style(
+    active: bool,
+) -> impl Fn(&cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    move |t| {
+        let c = t.cosmic();
+        let color = if active {
+            Color::from(c.accent.base)
+        } else {
+            Color::from(c.background(t.transparent).on).scale_alpha(0.35)
+        };
+        cosmic::iced::widget::container::Style {
+            background: Some(color.into()),
+            border: cosmic::iced::Border {
+                radius: 2.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// The 1 px divider of the resize handle; accent while hovered or dragged.
+pub fn handle_style(
+    active: bool,
+) -> impl Fn(&cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    move |t| {
+        let c = t.cosmic();
+        let color = if active {
+            Color::from(c.accent.base)
+        } else {
+            Color::from(c.background(t.transparent).on).scale_alpha(0.10)
+        };
+        cosmic::iced::widget::container::Style {
+            background: Some(color.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Multi-line command field, drawn like the single-line inputs.
+pub fn command_field_style(
+    t: &cosmic::Theme,
+    status: cosmic::widget::text_editor::Status,
+) -> cosmic::widget::text_editor::Style {
+    use cosmic::widget::text_editor::{Status, Style};
+    let c = t.cosmic();
+    let on = Color::from(c.background(false).on);
+    Style {
+        background: Color::from(c.background(false).base).into(),
+        border: cosmic::iced::Border {
+            color: if matches!(status, Status::Focused { .. }) {
+                Color::from(c.accent.base)
+            } else {
+                on.scale_alpha(0.4)
+            },
+            width: 1.0,
+            radius: c.corner_radii.radius_s.into(),
+        },
+        placeholder: on.scale_alpha(0.68),
+        value: on,
+        selection: Color::from(c.accent.base).scale_alpha(0.4),
+    }
+}
+
+/// Cuts `text` to at most `max` grapheme clusters with "…" in the middle,
+/// keeping the end, which is what tells hosts apart (`kubernetes…01`).
+/// Returns `None` when it already fits.
+pub fn truncate_middle(text: &str, max: usize) -> Option<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let max = max.max(3);
+    if graphemes.len() <= max {
+        return None;
+    }
+    let tail = ((max - 1) / 3).clamp(1, 6);
+    let head = max - 1 - tail;
+    let mut out = String::with_capacity(text.len());
+    out.extend(graphemes[..head].iter().copied());
+    out.push('…');
+    out.extend(graphemes[graphemes.len() - tail..].iter().copied());
+    Some(out)
 }
 
 #[cfg(test)]
@@ -278,5 +633,19 @@ mod tests {
                 Config::default().syntax_theme_dark
             );
         }
+    }
+
+    #[test]
+    fn middle_truncation_keeps_the_distinguishing_end() {
+        assert_eq!(truncate_middle("web-01", 10), None);
+        assert_eq!(
+            truncate_middle("kubernetes-worker-node-producao-01", 14).as_deref(),
+            Some("kubernete…o-01")
+        );
+        // Grapheme clusters stay whole on both sides of the cut.
+        assert_eq!(
+            truncate_middle("🇧🇷🇧🇷🇧🇷🇧🇷🇧🇷🇧🇷🇧🇷", 4).as_deref(),
+            Some("🇧🇷🇧🇷…🇧🇷")
+        );
     }
 }

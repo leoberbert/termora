@@ -17,7 +17,60 @@ use std::{
     thread,
 };
 
-/// Starts `program` and reports `Event::Exited { id, .. }` when it ends.
+/// Follows `ssh -v` output of a tunnel group until every forwarding is set
+/// up. Local and dynamic listeners are bound before the client enters its
+/// session loop; remote ones are confirmed by the server afterwards.
+/// Each jump host runs its own `ssh -v` on the same stderr and enters its
+/// loop first, so the final one is the `hops`-th.
+#[derive(Debug)]
+pub struct Readiness {
+    remote: usize,
+    hops: usize,
+    entered: usize,
+    replies: bool,
+    reported: bool,
+}
+
+impl Readiness {
+    pub fn new(remote_forwards: usize, jump_hosts: usize) -> Self {
+        Self {
+            remote: remote_forwards,
+            hops: jump_hosts + 1,
+            entered: 0,
+            replies: false,
+            reported: false,
+        }
+    }
+
+    /// Feeds one stderr line; true exactly once, when all forwards are up.
+    pub fn feed(&mut self, line: &str) -> bool {
+        if line.contains("Entering interactive session") {
+            self.entered += 1;
+        }
+        if line.contains("forwarding_success: all expected forwarding replies received") {
+            self.replies = true;
+        }
+        if !self.reported && self.entered >= self.hops && (self.remote == 0 || self.replies) {
+            self.reported = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Lines worth showing the user: OpenSSH errors and warnings, not the
+/// `-v` trace or the transfer statistics printed on exit.
+fn diagnostic(line: &str) -> bool {
+    if line.starts_with("debug") {
+        return line.contains("remote forward failure");
+    }
+    !["Authenticated to ", "Transferred: ", "Bytes per second:"]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
+/// Starts `program` and reports `Event::Exited { id, .. }` when it ends, and
+/// `Event::Ready(id)` when `readiness` (for `ssh -v` tunnel groups) is met.
 /// Returns the pid.
 pub fn spawn(
     id: u64,
@@ -25,6 +78,7 @@ pub fn spawn(
     args: &[String],
     env: &HashMap<String, String>,
     events: UnboundedSender<Event>,
+    mut readiness: Option<Readiness>,
 ) -> io::Result<u32> {
     let (program, args) = crate::host::command(program, args, env);
     let mut command = Command::new(program);
@@ -60,6 +114,14 @@ pub fn spawn(
                     if line.is_empty() {
                         continue;
                     }
+                    if let Some(readiness) = &mut readiness
+                        && readiness.feed(&line)
+                    {
+                        let _ = events.unbounded_send(Event::Ready(id));
+                    }
+                    if !diagnostic(&line) {
+                        continue;
+                    }
                     if tail.len() == 3 {
                         tail.pop_front();
                     }
@@ -77,12 +139,35 @@ pub fn spawn(
     Ok(pid)
 }
 
-/// Asks a background process to stop.
+/// Resolves after `delay` without blocking the UI or keeping a runtime
+/// timer: one short-lived thread per call, for rare one-off deadlines.
+pub fn after(delay: std::time::Duration) -> impl Future<Output = ()> + use<> {
+    use cosmic::iced::futures::channel::oneshot;
+    let (done, wait) = oneshot::channel();
+    let _ = thread::Builder::new()
+        .name("termora-deadline".into())
+        .spawn(move || {
+            thread::sleep(delay);
+            let _ = done.send(());
+        });
+    async move {
+        let _ = wait.await;
+    }
+}
+
+/// Asks a process to stop. One started by [`spawn`] leads its own session,
+/// so everything it started (jump host `ssh` processes, a ProxyCommand) is
+/// stopped with it; other children (SFTP transfers) are signalled alone.
 pub fn stop(pid: u32) {
-    // SAFETY: plain signal delivery; the pid belongs to our child, which the
-    // waiter thread reaps, so it cannot be reused before it has exited.
+    let pid = pid as libc::pid_t;
+    // SAFETY: plain signal delivery to our own child, which its waiter reaps,
+    // so the id cannot be reused before it has exited.
     unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
+        if libc::getpgid(pid) == pid {
+            libc::kill(-pid, libc::SIGTERM);
+        } else {
+            libc::kill(pid, libc::SIGTERM);
+        }
     }
 }
 
@@ -96,7 +181,15 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded();
         // Prints TTY (changing the tail) if a controlling terminal were reachable.
         let script = "for i in 1 2 3 4; do echo line$i >&2; done; if (: </dev/tty) 2>/dev/null; then echo TTY >&2; fi; exit 3";
-        spawn(5, "sh", &["-c".into(), script.into()], &HashMap::new(), tx).unwrap();
+        spawn(
+            5,
+            "sh",
+            &["-c".into(), script.into()],
+            &HashMap::new(),
+            tx,
+            None,
+        )
+        .unwrap();
         let event = loop {
             match rx.try_recv() {
                 Ok(event) => break event,
@@ -111,5 +204,47 @@ mod tests {
                 message: "line2\nline3\nline4".into()
             }
         );
+    }
+
+    #[test]
+    fn readiness_waits_for_remote_replies() {
+        let session = "debug1: Entering interactive session.";
+        let replies = "debug1: forwarding_success: all expected forwarding replies received";
+        let mut local = Readiness::new(0, 0);
+        assert!(!local.feed("debug1: Local forwarding listening on 127.0.0.1 port 8080."));
+        assert!(local.feed(session));
+        assert!(!local.feed(session), "reported once");
+
+        let mut remote = Readiness::new(1, 0);
+        assert!(!remote.feed(session));
+        assert!(remote.feed(replies));
+        // Through a jump host, its own session comes first.
+        let mut jumped = Readiness::new(0, 1);
+        assert!(!jumped.feed(session));
+        assert!(jumped.feed(session));
+        // A failure reply ends the process instead (ExitOnForwardFailure).
+        let mut failed = Readiness::new(1, 0);
+        assert!(!failed.feed(session));
+        assert!(!failed.feed("debug1: remote forward failure for: listen 127.0.0.1:22"));
+    }
+
+    #[test]
+    fn only_diagnostics_reach_the_user() {
+        assert!(diagnostic(
+            "Error: remote port forwarding failed for listen port 22"
+        ));
+        assert!(diagnostic("bind [127.0.0.1]:8080: Address already in use"));
+        assert!(diagnostic(
+            "debug1: remote forward failure for: listen 127.0.0.1:22, connect 127.0.0.1:3000"
+        ));
+        assert!(!diagnostic(
+            "debug1: Reading configuration data /etc/ssh/ssh_config"
+        ));
+        assert!(!diagnostic(
+            "Transferred: sent 3664, received 3424 bytes, in 3.8 seconds"
+        ));
+        assert!(!diagnostic(
+            "Authenticated to 127.0.0.1 ([127.0.0.1]:22222) using \"publickey\"."
+        ));
     }
 }

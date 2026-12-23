@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Remote file browser shown in the sessions panel.
+//! Remote file browser, docked on the right of the window (or in the side
+//! panel when the window is too narrow).
 //!
 //! The app opens the control connection (see `connections::sftp`); this view
 //! lists directories and runs file operations over it, each off the UI
@@ -24,6 +25,8 @@ use cosmic::{
 use std::path::PathBuf;
 
 const MAX_RUNNING: usize = 2;
+const PATH_ID: &str = "sftp-path";
+const FORM_ID: &str = "sftp-form";
 
 #[derive(Clone, Debug)]
 pub enum SftpMessage {
@@ -36,7 +39,15 @@ pub enum SftpMessage {
     Refresh,
     ShowHidden(bool),
     Enter(String),
+    /// Click on a file: selects it; a second click downloads it.
+    Select(String),
+    /// Show the path as an editable field instead of the breadcrumb.
+    EditPath,
+    /// Breadcrumb segment: go to this absolute path.
+    Go(String),
     Download(String),
+    /// Download, choosing the local folder first.
+    DownloadTo(String),
     Upload,
     StartRename(String),
     StartMkdir,
@@ -49,24 +60,73 @@ pub enum SftpMessage {
     TransferDone(u64, Result<String, String>),
     CancelTransfer(u64),
     ClearTransfers,
+    /// Hide the browser; the connection and transfers keep running.
+    Hide,
+    /// Bottom panel: fill the central area, or go back.
+    ToggleMaximize,
+    Sort(SortColumn),
+    FilterInput(String),
+    ShowTab(FilesTab),
+    /// The bottom panel's other tool; handled by the application.
+    ShowBroadcast,
     Close,
     Surface(cosmic::surface::Action<SftpMessage>),
+}
+
+impl SftpMessage {
+    /// Pointer actions in the browser: the keyboard leaves the terminal, so
+    /// typing afterwards can never reach a shell by surprise.
+    pub fn takes_focus(&self) -> bool {
+        matches!(
+            self,
+            Self::Select(_)
+                | Self::Enter(_)
+                | Self::Go(_)
+                | Self::Up
+                | Self::Refresh
+                | Self::ShowHidden(_)
+                | Self::EditPath
+        )
+    }
 }
 
 /// What the view asks the app to do.
 pub enum SftpRequest {
     /// Pick local files to upload.
     PickUpload,
+    /// Pick the local folder for a download.
+    PickDownloadDir,
+    Hide,
+    ToggleMaximize,
     Close,
 }
 
 #[derive(Clone, Debug)]
+/// Forms keep the directory they were opened in: navigating meanwhile never
+/// retargets them.
 enum Mode {
     Browse,
-    Rename { name: String, input: String },
-    Mkdir { input: String },
-    Chmod { name: String, input: String },
-    Delete { name: String, is_dir: bool },
+    Rename {
+        dir: String,
+        name: String,
+        input: String,
+    },
+    Mkdir {
+        dir: String,
+        input: String,
+    },
+    Chmod {
+        dir: String,
+        name: String,
+        input: String,
+    },
+    Delete {
+        dir: String,
+        name: String,
+        is_dir: bool,
+    },
+    /// Disconnect asked while transfers are queued or running.
+    Disconnect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +144,8 @@ struct TransferRow {
     label: String,
     upload: bool,
     local: PathBuf,
+    /// Remote file an upload creates (removed again if it does not finish).
+    remote: String,
     total: u64,
     progress: f32,
     command: String,
@@ -91,9 +153,41 @@ struct TransferRow {
     cancel_requested: bool,
 }
 
+/// Table column of the file manager.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortColumn {
+    Name,
+    Size,
+    Modified,
+    Permissions,
+    Owner,
+    Group,
+}
+
+/// Tabs of the bottom file manager.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FilesTab {
+    #[default]
+    Files,
+    Transfers,
+}
+
 pub struct SftpView {
+    /// Sort column and direction (ascending when true). Folders stay first.
+    sort: (SortColumn, bool),
+    /// Narrows the current directory's listing; never sent to the server.
+    filter: String,
+    tab: FilesTab,
     pub session_id: String,
-    name: String,
+    pub name: String,
+    /// Fixed when the browser opens: operations always go to this server,
+    /// whatever terminal tab is active.
+    production: bool,
+    selected: Option<String>,
+    last_click: Option<(String, std::time::Instant)>,
+    editing_path: bool,
+    /// File waiting for the user to choose where to download it.
+    pending_download: Option<String>,
     target: SshTarget,
     control: PathBuf,
     ready: bool,
@@ -139,8 +233,16 @@ fn size_label(size: u64) -> String {
 impl SftpView {
     pub fn new(session_id: String, name: String, target: SshTarget, control: PathBuf) -> Self {
         Self {
+            sort: (SortColumn::Name, true),
+            filter: String::new(),
+            tab: FilesTab::Files,
             session_id,
             name,
+            production: false,
+            selected: None,
+            last_click: None,
+            editing_path: false,
+            pending_download: None,
             target,
             control,
             ready: false,
@@ -208,13 +310,22 @@ impl SftpView {
     }
 
     /// Remote name for an upload that does not overwrite an existing entry.
+    /// Also skips names that queued or running uploads will create.
     fn free_remote_name(&self, name: &str) -> String {
-        if self.entry(name).is_none() {
+        let taken = |candidate: &str| {
+            self.entry(candidate).is_some()
+                || self.transfers.iter().any(|t| {
+                    t.upload
+                        && matches!(t.state, TransferState::Queued | TransferState::Running(_))
+                        && t.remote == sftp::join(&self.cwd, candidate)
+                })
+        };
+        if !taken(name) {
             return name.to_string();
         }
         (2..)
             .map(|n| format!("{name} ({n})"))
-            .find(|candidate| self.entry(candidate).is_none())
+            .find(|candidate| !taken(candidate))
             .unwrap_or_else(|| name.to_string())
     }
 
@@ -230,17 +341,26 @@ impl SftpView {
                 sftp::quote(&path.to_string_lossy()),
                 sftp::quote(&remote)
             );
-            self.queue(name, true, path, total, command);
+            self.queue(name, true, path, remote, total, command);
         }
         self.pump()
     }
 
-    fn queue(&mut self, label: String, upload: bool, local: PathBuf, total: u64, command: String) {
+    fn queue(
+        &mut self,
+        label: String,
+        upload: bool,
+        local: PathBuf,
+        remote: String,
+        total: u64,
+        command: String,
+    ) {
         self.transfers.push(TransferRow {
             id: self.next_transfer,
             label,
             upload,
             local,
+            remote,
             total,
             progress: 0.0,
             command,
@@ -291,6 +411,100 @@ impl SftpView {
             .any(|t| matches!(t.state, TransferState::Running(_)))
     }
 
+    #[cfg(test)]
+    pub fn queue_for_test(&mut self) {
+        self.queue(
+            "f".into(),
+            false,
+            "/tmp/f".into(),
+            String::new(),
+            1,
+            String::new(),
+        );
+    }
+
+    /// Closes a rename, new folder, permissions or delete form; whether
+    /// one was open.
+    pub fn cancel_form(&mut self) -> bool {
+        let open = !matches!(self.mode, Mode::Browse) || self.editing_path;
+        self.mode = Mode::Browse;
+        self.editing_path = false;
+        open
+    }
+
+    /// Orders the listing once per change (not per frame): folders first,
+    /// then the chosen column, names breaking ties.
+    fn sort_entries(&mut self) {
+        let (column, ascending) = self.sort;
+        self.entries.sort_by(|a, b| {
+            let by = match column {
+                SortColumn::Name => std::cmp::Ordering::Equal,
+                SortColumn::Size => a.size.cmp(&b.size),
+                SortColumn::Modified => a.modified_key.cmp(&b.modified_key),
+                SortColumn::Permissions => a.mode.cmp(&b.mode),
+                SortColumn::Owner => a.owner.cmp(&b.owner),
+                SortColumn::Group => a.group.cmp(&b.group),
+            }
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then(if ascending { by } else { by.reverse() })
+        });
+    }
+
+    pub fn show_tab(&mut self, tab: FilesTab) {
+        self.tab = tab;
+    }
+
+    pub fn set_production(&mut self, production: bool) {
+        self.production = production;
+    }
+
+    /// Transfers queued or running, for the status bar.
+    pub fn pending_transfers(&self) -> usize {
+        self.transfers
+            .iter()
+            .filter(|t| matches!(t.state, TransferState::Queued | TransferState::Running(_)))
+            .count()
+    }
+
+    /// The user picked the folder for the pending "download to" request.
+    pub fn download_to(&mut self, dir: PathBuf) -> Task<cosmic::Action<Message>> {
+        match self.pending_download.take() {
+            Some(name) => self.download(&name, &dir),
+            None => Task::none(),
+        }
+    }
+
+    fn download(&mut self, name: &str, dir: &std::path::Path) -> Task<cosmic::Action<Message>> {
+        let Some(entry) = self.entry(name).cloned() else {
+            return Task::none();
+        };
+        // Never overwrites: an existing local name, or one another download
+        // will create, gets a numbered variant.
+        let local = sftp::free_local_path(dir, name, |p| {
+            self.transfers.iter().any(|t| {
+                !t.upload
+                    && matches!(t.state, TransferState::Queued | TransferState::Running(_))
+                    && t.local == p
+            })
+        });
+        let remote = sftp::join(&self.cwd, name);
+        let command = format!(
+            "get {} {}\n",
+            sftp::quote(&remote),
+            sftp::quote(&local.to_string_lossy())
+        );
+        // The label is the local name: two downloads of one file stay
+        // distinguishable ("a.log", "a.log (2)").
+        let label = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.to_string());
+        self.queue(label, false, local, remote, entry.size, command);
+        self.pump()
+    }
+
     /// Updates download progress from the size of the local file.
     pub fn tick(&mut self) {
         for row in &mut self.transfers {
@@ -322,9 +536,18 @@ impl SftpView {
                 self.busy = false;
                 match result {
                     Ok((cwd, entries)) => {
-                        self.cwd = cwd.clone();
-                        self.path_input = cwd;
+                        if cwd != self.cwd {
+                            self.selected = None;
+                            self.filter.clear();
+                        }
+                        // A path being typed is not replaced by a listing that
+                        // finishes meanwhile.
+                        if !self.editing_path {
+                            self.path_input = cwd.clone();
+                        }
+                        self.cwd = cwd;
                         self.entries = entries;
+                        self.sort_entries();
                         self.error = None;
                     }
                     Err(error) => self.error = Some(error),
@@ -336,6 +559,7 @@ impl SftpView {
                 Task::none()
             }
             SftpMessage::PathSubmit => {
+                self.editing_path = false;
                 let path = self.path_input.trim().to_string();
                 self.list(Some(path))
             }
@@ -355,49 +579,98 @@ impl SftpView {
                 let path = sftp::join(&self.cwd, &name);
                 self.list(Some(path))
             }
-            SftpMessage::Download(name) => {
-                let Some(entry) = self.entry(&name).cloned() else {
-                    return (Task::none(), None);
+            SftpMessage::Download(name) => self.download(&name, &download_dir()),
+            SftpMessage::DownloadTo(name) => {
+                self.pending_download = Some(name);
+                return (Task::none(), Some(SftpRequest::PickDownloadDir));
+            }
+            SftpMessage::Select(name) => {
+                let now = std::time::Instant::now();
+                let double = self.last_click.as_ref().is_some_and(|(last, at)| {
+                    *last == name && now.duration_since(*at) < std::time::Duration::from_millis(400)
+                });
+                self.selected = Some(name.clone());
+                if double {
+                    self.last_click = None;
+                    return (self.download(&name, &download_dir()), None);
+                }
+                self.last_click = Some((name, now));
+                Task::none()
+            }
+            SftpMessage::EditPath => {
+                self.editing_path = !self.editing_path;
+                self.path_input = self.cwd.clone();
+                if self.editing_path {
+                    return (widget::text_input::focus(widget::Id::new(PATH_ID)), None);
+                }
+                Task::none()
+            }
+            SftpMessage::Hide => return (Task::none(), Some(SftpRequest::Hide)),
+            SftpMessage::ShowBroadcast => Task::none(),
+            SftpMessage::ToggleMaximize => {
+                return (Task::none(), Some(SftpRequest::ToggleMaximize));
+            }
+            SftpMessage::Sort(column) => {
+                self.sort = if self.sort.0 == column {
+                    (column, !self.sort.1)
+                } else {
+                    (column, true)
                 };
-                let local = sftp::free_local_path(&download_dir(), &name);
-                let command = format!(
-                    "get {} {}\n",
-                    sftp::quote(&sftp::join(&self.cwd, &name)),
-                    sftp::quote(&local.to_string_lossy())
-                );
-                self.queue(name, false, local, entry.size, command);
-                self.pump()
+                self.sort_entries();
+                Task::none()
+            }
+            SftpMessage::FilterInput(text) => {
+                self.filter = text;
+                Task::none()
+            }
+            SftpMessage::ShowTab(tab) => {
+                self.tab = tab;
+                Task::none()
+            }
+            SftpMessage::Go(path) => {
+                self.editing_path = false;
+                self.list(Some(path))
             }
             SftpMessage::Upload => return (Task::none(), Some(SftpRequest::PickUpload)),
             SftpMessage::StartRename(name) => {
+                self.selected = Some(name.clone());
                 self.mode = Mode::Rename {
+                    dir: self.cwd.clone(),
                     input: name.clone(),
                     name,
                 };
-                Task::none()
+                widget::text_input::focus(widget::Id::new(FORM_ID))
             }
             SftpMessage::StartMkdir => {
                 self.mode = Mode::Mkdir {
+                    dir: self.cwd.clone(),
                     input: String::new(),
                 };
-                Task::none()
+                widget::text_input::focus(widget::Id::new(FORM_ID))
             }
             SftpMessage::StartChmod(name) => {
+                self.selected = Some(name.clone());
                 self.mode = Mode::Chmod {
+                    dir: self.cwd.clone(),
                     input: String::new(),
                     name,
                 };
-                Task::none()
+                widget::text_input::focus(widget::Id::new(FORM_ID))
             }
             SftpMessage::AskDelete(name) => {
                 let is_dir = self.entry(&name).is_some_and(|e| e.is_dir);
-                self.mode = Mode::Delete { name, is_dir };
+                self.selected = Some(name.clone());
+                self.mode = Mode::Delete {
+                    dir: self.cwd.clone(),
+                    name,
+                    is_dir,
+                };
                 Task::none()
             }
             SftpMessage::Input(text) => {
                 match &mut self.mode {
                     Mode::Rename { input, .. }
-                    | Mode::Mkdir { input }
+                    | Mode::Mkdir { input, .. }
                     | Mode::Chmod { input, .. } => *input = text,
                     _ => {}
                 }
@@ -405,27 +678,33 @@ impl SftpView {
             }
             SftpMessage::Confirm => {
                 let commands = match &self.mode {
-                    Mode::Rename { name, input } => {
+                    Mode::Rename { dir, name, input } => {
                         let input = input.trim();
                         if input.is_empty() || input.contains('/') {
                             self.error = Some(fl!("sftp-invalid-name"));
+                            return (Task::none(), None);
+                        }
+                        // OpenSSH's rename may replace an existing file
+                        // (posix-rename); never let it.
+                        if input != name && *dir == self.cwd && self.entry(input).is_some() {
+                            self.error = Some(fl!("sftp-name-exists", name = input));
                             return (Task::none(), None);
                         }
                         format!(
                             "rename {} {}\n",
-                            sftp::quote(&sftp::join(&self.cwd, name)),
-                            sftp::quote(&sftp::join(&self.cwd, input))
+                            sftp::quote(&sftp::join(dir, name)),
+                            sftp::quote(&sftp::join(dir, input))
                         )
                     }
-                    Mode::Mkdir { input } => {
+                    Mode::Mkdir { dir, input } => {
                         let input = input.trim();
                         if input.is_empty() || input.contains('/') {
                             self.error = Some(fl!("sftp-invalid-name"));
                             return (Task::none(), None);
                         }
-                        format!("mkdir {}\n", sftp::quote(&sftp::join(&self.cwd, input)))
+                        format!("mkdir {}\n", sftp::quote(&sftp::join(dir, input)))
                     }
-                    Mode::Chmod { name, input } => {
+                    Mode::Chmod { dir, name, input } => {
                         let input = input.trim();
                         let valid = (3..=4).contains(&input.len())
                             && input.chars().all(|c| ('0'..='7').contains(&c));
@@ -433,16 +712,18 @@ impl SftpView {
                             self.error = Some(fl!("sftp-invalid-mode"));
                             return (Task::none(), None);
                         }
-                        format!(
-                            "chmod {input} {}\n",
-                            sftp::quote(&sftp::join(&self.cwd, name))
-                        )
+                        format!("chmod {input} {}\n", sftp::quote(&sftp::join(dir, name)))
                     }
-                    Mode::Delete { name, is_dir } => format!(
+                    Mode::Delete { dir, name, is_dir } => format!(
                         "{} {}\n",
                         if *is_dir { "rmdir" } else { "rm" },
-                        sftp::quote(&sftp::join(&self.cwd, name))
+                        sftp::quote(&sftp::join(dir, name))
                     ),
+                    Mode::Disconnect => {
+                        self.mode = Mode::Browse;
+                        self.stop_all();
+                        return (Task::none(), Some(SftpRequest::Close));
+                    }
                     Mode::Browse => return (Task::none(), None),
                 };
                 self.mode = Mode::Browse;
@@ -462,6 +743,7 @@ impl SftpView {
             }
             SftpMessage::TransferDone(id, result) => {
                 let mut refresh = false;
+                let mut cleanup = None;
                 if let Some(row) = self.transfers.iter_mut().find(|t| t.id == id) {
                     row.state = match result {
                         Ok(_) => {
@@ -473,11 +755,26 @@ impl SftpView {
                         Err(error) => TransferState::Failed(error),
                     };
                     if !row.upload && row.state != TransferState::Done {
-                        // Do not leave a partial download behind.
+                        // Do not leave a partial download behind. The path was
+                        // free and reserved for this transfer, so it is ours.
                         let _ = std::fs::remove_file(&row.local);
+                    }
+                    if row.upload && row.state != TransferState::Done {
+                        // Same for a partial upload (a name reserved for it).
+                        cleanup = Some(format!("rm {}\n", sftp::quote(&row.remote)));
                     }
                 }
                 let next = self.pump();
+                if let Some(commands) = cleanup {
+                    // Best effort: the file may not exist if it never started.
+                    // and the listing is refreshed either way.
+                    let work = sftp::run(self.args(), commands);
+                    let done = cosmic::task::future(async move {
+                        let _ = work.await;
+                        to_app(SftpMessage::OpDone(Ok(())))
+                    });
+                    return (Task::batch([next, done]), None);
+                }
                 if refresh {
                     let cwd = self.cwd.clone();
                     Task::batch([next, self.list(Some(cwd))])
@@ -505,6 +802,11 @@ impl SftpView {
                 Task::none()
             }
             SftpMessage::Close => {
+                // Disconnecting cancels transfers: ask first if there are any.
+                if self.pending_transfers() > 0 {
+                    self.mode = Mode::Disconnect;
+                    return (Task::none(), None);
+                }
                 self.stop_all();
                 return (Task::none(), Some(SftpRequest::Close));
             }
@@ -515,222 +817,1201 @@ impl SftpView {
         (task, None)
     }
 
+    /// `width`: room the browser gets, to shorten long names in the middle
+    /// (the extension stays visible).
     pub fn view<'a>(
         &'a self,
         window_id: Option<cosmic::iced::window::Id>,
+        width: f32,
+        docked: bool,
     ) -> Element<'a, SftpMessage> {
         let spacing = cosmic::theme::active().cosmic().spacing;
+        let muted = crate::design::secondary_text();
         let mut column = widget::column::with_capacity(8).spacing(spacing.space_xs);
+
+        column = column.push(
+            widget::text::caption_heading(fl!("sftp-remote-files").to_uppercase())
+                .class(cosmic::theme::Text::Color(muted)),
+        );
+        // Who the operations go to, always visible.
+        let mut identity = widget::row::with_capacity(5)
+            .push(
+                widget::icon::from_name("network-server-symbolic")
+                    .size(16)
+                    .icon()
+                    .opacity(0.7),
+            )
+            .push(
+                widget::container(
+                    widget::text::heading(self.name.clone())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .clip(true),
+            )
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if self.production {
+            identity = identity.push(
+                widget::container(
+                    widget::text::caption_heading(fl!("sessions-production-badge")).size(10),
+                )
+                .padding([0, 5])
+                .class(cosmic::theme::Container::custom(crate::design::badge_style)),
+            );
+        }
+        identity = identity.push(widget::Space::new().width(Length::Fill).height(1));
+        // Hiding only applies to the panel docked on the right.
+        if docked {
+            identity = identity.push(icon_button(
+                "go-next-symbolic",
+                fl!("sftp-hide"),
+                SftpMessage::Hide,
+            ));
+        }
+        identity = identity.push(icon_button(
+            "window-close-symbolic",
+            fl!("sftp-disconnect-tooltip"),
+            SftpMessage::Close,
+        ));
+        // While connected, an error belongs to an operation (shown in the
+        // banner), not to the connection.
+        let (state, color) = match (self.ready, &self.error) {
+            (true, _) => (fl!("status-connected"), crate::design::success_text()),
+            (false, Some(_)) => (fl!("sftp-state-error"), crate::design::error_text()),
+            (false, None) => (fl!("sftp-connecting"), crate::design::warning_text()),
+        };
+        column = column.push(identity).push(
+            widget::row::with_capacity(3)
+                .push(widget::text::caption(state).class(cosmic::theme::Text::Color(color)))
+                .push(widget::text::caption("·").class(cosmic::theme::Text::Color(muted)))
+                .push(
+                    widget::text::caption(self.target.display())
+                        .class(cosmic::theme::Text::Color(muted)),
+                )
+                .spacing(6),
+        );
+        if let Some(error) = &self.error {
+            column = column.push(
+                widget::container(widget::text::caption(error.clone()))
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(
+                        crate::design::error_banner_style,
+                    )),
+            );
+        }
+        if !self.ready {
+            return column.push(self.transfers_view()).into();
+        }
+
+        // Path: breadcrumb, or an editable field on request.
+        let path: Element<'a, SftpMessage> = if self.editing_path {
+            widget::text_input("", &self.path_input)
+                .id(widget::Id::new(PATH_ID))
+                .on_focus(SftpMessage::InputFocus)
+                .on_input(SftpMessage::PathInput)
+                .on_submit(|_| SftpMessage::PathSubmit)
+                .into()
+        } else {
+            let mut crumbs = widget::row::with_capacity(8)
+                .spacing(0)
+                .align_y(Alignment::Center);
+            let segments = breadcrumb(&self.cwd);
+            // Deep paths keep the last levels; "…" goes to the one before.
+            let skip = segments.len().saturating_sub(3);
+            if skip > 0 {
+                let (_, path) = &segments[skip - 1];
+                crumbs = crumbs.push(crumb("…".into(), path.clone()));
+            }
+            for (i, (label, path)) in segments.iter().enumerate().skip(skip) {
+                // The root crumb is already a "/".
+                if i > 1 || (i == 1 && skip > 0) {
+                    crumbs = crumbs
+                        .push(widget::text::caption("/").class(cosmic::theme::Text::Color(muted)));
+                }
+                crumbs = crumbs.push(crumb(label.clone(), path.clone()));
+            }
+            widget::container(crumbs)
+                .clip(true)
+                .width(Length::Fill)
+                .into()
+        };
+        column = column.push(
+            widget::row::with_capacity(2)
+                .push(widget::container(path).width(Length::Fill))
+                .push(icon_button(
+                    "edit-symbolic",
+                    fl!("sftp-edit-path"),
+                    SftpMessage::EditPath,
+                ))
+                .align_y(Alignment::Center),
+        );
+        column = column.push(
+            widget::row::with_capacity(6)
+                .push(icon_button(
+                    "go-up-symbolic",
+                    fl!("sftp-up"),
+                    SftpMessage::Up,
+                ))
+                .push(icon_button(
+                    "view-refresh-symbolic",
+                    fl!("sftp-refresh"),
+                    SftpMessage::Refresh,
+                ))
+                .push(icon_button(
+                    "folder-new-symbolic",
+                    fl!("sftp-mkdir"),
+                    SftpMessage::StartMkdir,
+                ))
+                .push(icon_button(
+                    "document-send-symbolic",
+                    fl!("sftp-upload"),
+                    SftpMessage::Upload,
+                ))
+                .push(widget::Space::new().width(Length::Fill).height(1))
+                // No hidden-files icon in the system theme: the dotfile
+                // glob reads as one, highlighted while on.
+                .push(widget::tooltip(
+                    widget::button::custom(widget::text::body(".*"))
+                        .on_press(SftpMessage::ShowHidden(!self.show_hidden))
+                        .class(crate::design::list_row(self.show_hidden))
+                        .padding([4, 8]),
+                    widget::text::caption(if self.show_hidden {
+                        fl!("sftp-hide-hidden")
+                    } else {
+                        fl!("sftp-hidden")
+                    }),
+                    widget::tooltip::Position::Bottom,
+                ))
+                .align_y(Alignment::Center),
+        );
+
+        if let Some(form) = self.mode_view() {
+            column = column.push(form);
+        }
+
         column = column.push(
             widget::row::with_capacity(2)
                 .push(
-                    widget::text::heading(fl!("sftp-title", name = self.name.as_str()))
+                    widget::text::caption(fl!("sftp-column-name"))
+                        .class(cosmic::theme::Text::Color(muted))
                         .width(Length::Fill),
                 )
-                .push(widget::button::text(fl!("sftp-close")).on_press(SftpMessage::Close))
-                .align_y(Alignment::Center),
+                .push(
+                    widget::text::caption(fl!("sftp-column-size"))
+                        .class(cosmic::theme::Text::Color(muted)),
+                )
+                .padding([0, 18, 0, 32]),
         );
-        if let Some(error) = &self.error {
-            column = column.push(widget::text::caption(error.clone()));
+        let mut list = widget::column::with_capacity(self.entries.len() + 1).spacing(1);
+        if self.busy {
+            list = list.push(widget::text::caption(fl!("sessions-loading")));
         }
-        if !self.ready {
-            if self.error.is_none() {
-                column = column.push(widget::text::caption(fl!("sftp-connecting")));
-            }
-            return column.into();
-        }
-        column = column
-            .push(
-                widget::text_input("", &self.path_input)
-                    .on_focus(SftpMessage::InputFocus)
-                    .on_input(SftpMessage::PathInput)
-                    .on_submit(|_| SftpMessage::PathSubmit),
-            )
-            .push(
-                widget::row::with_capacity(4)
-                    .push(
-                        widget::button::icon(widget::icon::from_name("go-up-symbolic"))
-                            .tooltip(fl!("sftp-up"))
-                            .on_press(SftpMessage::Up),
-                    )
-                    .push(
-                        widget::button::icon(widget::icon::from_name("view-refresh-symbolic"))
-                            .tooltip(fl!("sftp-refresh"))
-                            .on_press(SftpMessage::Refresh),
-                    )
-                    .push(widget::button::text(fl!("sftp-mkdir")).on_press(SftpMessage::StartMkdir))
-                    .push(widget::button::text(fl!("sftp-upload")).on_press(SftpMessage::Upload))
-                    .align_y(cosmic::iced::Alignment::Center)
-                    .spacing(0),
-            )
-            .push(
-                widget::checkbox(self.show_hidden)
-                    .label(fl!("sftp-hidden"))
-                    .on_toggle(SftpMessage::ShowHidden),
+        let visible: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+            .collect();
+        if visible.is_empty() && !self.busy {
+            list = list.push(
+                widget::text::caption(fl!("sftp-empty")).class(cosmic::theme::Text::Color(muted)),
             );
+        }
+        // Icon, size column, paddings and scrollbar take about 130 px.
+        let fit = (((width - 130.0) / 8.8).floor() as usize).max(6);
+        for entry in visible {
+            list = list.push(self.entry_row(entry, fit, window_id));
+        }
+        column = column.push(widget::scrollable(list.padding([0, 10, 0, 0])).height(Length::Fill));
+        column.push(self.transfers_view()).into()
+    }
 
-        let form = |label: String, input: &'a str, ok: String| -> Element<'a, SftpMessage> {
+    /// The file manager below the terminal: tabs, server identity, a table
+    /// whose columns follow the available `width`, and a navigation bar.
+    pub fn view_bottom<'a>(
+        &'a self,
+        window_id: Option<cosmic::iced::window::Id>,
+        width: f32,
+        maximized: bool,
+    ) -> Element<'a, SftpMessage> {
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let muted = crate::design::secondary_text();
+        let pending = self.pending_transfers();
+
+        let tab = |label: String, tab: FilesTab| -> Element<'a, SftpMessage> {
+            let active = self.tab == tab;
+            let text = widget::text::body(label);
+            widget::button::custom(if active {
+                text.font(cosmic::font::semibold())
+            } else {
+                text
+            })
+            .on_press(SftpMessage::ShowTab(tab))
+            .class(crate::design::list_row(active))
+            .padding([4, 10])
+            .into()
+        };
+        // Narrow panels drop the address first, then the state text, then
+        // shorten the tabs; the server name and PROD stay.
+        let wide = width >= 900.0;
+        let medium = width >= 640.0;
+        let files_label = if medium {
+            fl!("sftp-remote-files")
+        } else {
+            fl!("files-title")
+        };
+        // Counts what is still running or queued, like the status bar.
+        let transfers_label = match (medium, pending) {
+            (true, 0) => fl!("sftp-transfers"),
+            (true, n) => format!("{} ({n})", fl!("sftp-transfers")),
+            (false, 0) => "⇅".to_string(),
+            (false, n) => format!("⇅ {n}"),
+        };
+        // While connected, an error belongs to an operation (shown in the
+        // banner), not to the connection.
+        let (state, color) = match (self.ready, &self.error) {
+            (true, _) => (fl!("status-connected"), crate::design::success_text()),
+            (false, Some(_)) => (fl!("sftp-state-error"), crate::design::error_text()),
+            (false, None) => (fl!("sftp-connecting"), crate::design::warning_text()),
+        };
+        // The server identity takes the remaining room and is clipped, so
+        // the panel buttons always stay visible. PROD comes before the name:
+        // clipping can only ever cut the end of the name.
+        let mut identity = widget::row::with_capacity(6)
+            .push(widget::Space::new().width(Length::Fill).height(1))
+            .push(
+                widget::icon::from_name("network-server-symbolic")
+                    .size(16)
+                    .icon()
+                    .opacity(0.7),
+            )
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if self.production {
+            identity = identity.push(
+                widget::container(
+                    widget::text::caption_heading(fl!("sessions-production-badge")).size(10),
+                )
+                .padding([0, 5])
+                .class(cosmic::theme::Container::custom(crate::design::badge_style)),
+            );
+        }
+        identity = identity.push(widget::text::heading(self.name.clone()));
+        let state_view: Element<'a, SftpMessage> = if medium {
+            widget::text::caption(state.clone())
+                .class(cosmic::theme::Text::Color(color))
+                .into()
+        } else {
+            widget::text::caption("●")
+                .class(cosmic::theme::Text::Color(color))
+                .into()
+        };
+        identity = identity.push(widget::tooltip(
+            state_view,
+            widget::text::caption(format!("{state} · {}", self.target.display())),
+            widget::tooltip::Position::Top,
+        ));
+        if wide {
+            identity = identity.push(
+                widget::text::caption(self.target.display())
+                    .class(cosmic::theme::Text::Color(muted)),
+            );
+        }
+        let broadcast: Element<'a, SftpMessage> = if medium {
+            widget::button::custom(widget::text::body(fl!("broadcast-title")))
+                .on_press(SftpMessage::ShowBroadcast)
+                .class(crate::design::list_row(false))
+                .padding([4, 10])
+                .into()
+        } else {
+            icon_button(
+                super::panel::View::Broadcast.icon(),
+                fl!("broadcast-title"),
+                SftpMessage::ShowBroadcast,
+            )
+        };
+        let header = widget::row::with_capacity(7)
+            .push(tab(files_label, FilesTab::Files))
+            .push(tab(transfers_label, FilesTab::Transfers))
+            .push(broadcast)
+            .push(widget::container(identity).width(Length::Fill).clip(true))
+            .push(icon_button(
+                if maximized {
+                    "view-restore-symbolic"
+                } else {
+                    "view-fullscreen-symbolic"
+                },
+                if maximized {
+                    fl!("files-restore")
+                } else {
+                    fl!("files-maximize")
+                },
+                SftpMessage::ToggleMaximize,
+            ))
+            .push(icon_button(
+                "go-down-symbolic",
+                fl!("sftp-hide"),
+                SftpMessage::Hide,
+            ))
+            .push(icon_button(
+                "window-close-symbolic",
+                fl!("sftp-disconnect-tooltip"),
+                SftpMessage::Close,
+            ))
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        let mut column = widget::column::with_capacity(5)
+            .push(header)
+            .spacing(spacing.space_xxs);
+        if let Some(error) = &self.error {
+            column = column.push(
+                widget::container(widget::text::caption(error.clone()))
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(
+                        crate::design::error_banner_style,
+                    )),
+            );
+        }
+        if let Some(form) = self.mode_view() {
+            column = column.push(form);
+        }
+        let body: Element<'a, SftpMessage> = match self.tab {
+            FilesTab::Transfers => {
+                if self.transfers.is_empty() {
+                    widget::container(
+                        widget::text::body(fl!("sftp-no-transfers"))
+                            .class(cosmic::theme::Text::Color(muted)),
+                    )
+                    .center(Length::Fill)
+                    .into()
+                } else {
+                    widget::scrollable(self.transfer_rows().padding([4, 12, 4, 4]))
+                        .height(Length::Fill)
+                        .into()
+                }
+            }
+            FilesTab::Files if !self.ready => widget::container(
+                widget::text::body(fl!("sftp-connecting")).class(cosmic::theme::Text::Color(muted)),
+            )
+            .center(Length::Fill)
+            .into(),
+            FilesTab::Files => self.table(window_id, width),
+        };
+        column = column.push(body);
+        if self.tab == FilesTab::Files && self.ready {
+            column = column.push(self.navigation_bar(width));
+        }
+        column.height(Length::Fill).into()
+    }
+
+    /// Columns shown for a table `width` wide, after Name and Size.
+    fn columns(width: f32) -> (bool, bool, bool) {
+        (width >= 560.0, width >= 760.0, width >= 1000.0)
+    }
+
+    fn table<'a>(
+        &'a self,
+        window_id: Option<cosmic::iced::window::Id>,
+        width: f32,
+    ) -> Element<'a, SftpMessage> {
+        let muted = crate::design::secondary_text();
+        let (date, perms, owner) = Self::columns(width);
+        let fixed = 90.0
+            + if date { 130.0 } else { 0.0 }
+            + if perms { 110.0 } else { 0.0 }
+            + if owner { 200.0 } else { 0.0 };
+        // Icon, paddings and the scrollbar: about 70 px.
+        let fit = (((width - fixed - 70.0) / 8.4).floor() as usize).max(8);
+
+        let head = |label: String, column: SortColumn, w: Length, right: bool| {
+            let arrow = match self.sort {
+                (c, true) if c == column => " ↑",
+                (c, false) if c == column => " ↓",
+                _ => "",
+            };
+            let text = widget::text::caption_heading(format!("{}{arrow}", label.to_uppercase()))
+                .class(cosmic::theme::Text::Color(muted));
+            let text = if right {
+                text.align_x(cosmic::iced::alignment::Horizontal::Right)
+                    .width(Length::Fill)
+            } else {
+                text
+            };
+            Element::from(
+                widget::button::custom(text)
+                    .on_press(SftpMessage::Sort(column))
+                    .class(style::Button::Text)
+                    .padding([2, 0])
+                    .width(w),
+            )
+        };
+        let mut header = widget::row::with_capacity(6)
+            .push(head(
+                fl!("sftp-column-name"),
+                SortColumn::Name,
+                Length::Fill,
+                false,
+            ))
+            .push(head(
+                fl!("sftp-column-size"),
+                SortColumn::Size,
+                Length::Fixed(90.0),
+                true,
+            ));
+        if date {
+            header = header
+                .push(widget::Space::new().width(8).height(1))
+                .push(head(
+                    fl!("sftp-column-modified"),
+                    SortColumn::Modified,
+                    Length::Fixed(114.0),
+                    false,
+                ));
+        }
+        if perms {
+            header = header.push(head(
+                fl!("sftp-column-permissions"),
+                SortColumn::Permissions,
+                Length::Fixed(110.0),
+                false,
+            ));
+        }
+        if owner {
+            header = header
+                .push(head(
+                    fl!("sftp-column-owner"),
+                    SortColumn::Owner,
+                    Length::Fixed(100.0),
+                    false,
+                ))
+                .push(head(
+                    fl!("sftp-column-group"),
+                    SortColumn::Group,
+                    Length::Fixed(100.0),
+                    false,
+                ));
+        }
+        // Same widths and spacing as the rows, so headers sit over their values.
+        let header = widget::container(
+            header
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([2, 20, 2, 32]),
+        )
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(
+            crate::design::table_header_style,
+        ));
+
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows = widget::column::with_capacity(self.entries.len() + 2).spacing(0);
+        if self.cwd != "/" {
+            rows = rows.push(
+                widget::button::custom(
+                    widget::row::with_capacity(2)
+                        .push(
+                            widget::icon::from_name("go-up-symbolic")
+                                .size(16)
+                                .icon()
+                                .opacity(0.7),
+                        )
+                        .push(widget::text::body(".."))
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(SftpMessage::Up)
+                .class(crate::design::list_row(false))
+                .padding([4, 8])
+                .width(Length::Fill),
+            );
+        }
+        if self.busy {
+            rows = rows.push(
+                widget::text::caption(fl!("sessions-loading"))
+                    .class(cosmic::theme::Text::Color(muted)),
+            );
+        }
+        let mut shown = 0;
+        for entry in self.entries.iter().filter(|e| {
+            (self.show_hidden || !e.name.starts_with('.'))
+                && (needle.is_empty() || e.name.to_lowercase().contains(&needle))
+        }) {
+            let striped = shown % 2 == 1;
+            shown += 1;
+            rows = rows.push(self.table_row(entry, fit, (date, perms, owner), striped, window_id));
+        }
+        if shown == 0 && !self.busy {
+            rows = rows.push(
+                widget::container(
+                    widget::text::caption(if needle.is_empty() {
+                        fl!("sftp-empty")
+                    } else {
+                        fl!("sftp-no-match")
+                    })
+                    .class(cosmic::theme::Text::Color(muted)),
+                )
+                .padding([8, 32]),
+            );
+        }
+        widget::column::with_capacity(3)
+            .push(header)
+            .push(widget::divider::horizontal::light())
+            .push(widget::scrollable(rows.padding([0, 12, 0, 0])).height(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn table_row<'a>(
+        &'a self,
+        entry: &'a Entry,
+        fit: usize,
+        (date, perms, owner): (bool, bool, bool),
+        striped: bool,
+        window_id: Option<cosmic::iced::window::Id>,
+    ) -> Element<'a, SftpMessage> {
+        let muted = crate::design::secondary_text();
+        let selected = self.selected.as_deref() == Some(entry.name.as_str());
+        let shown =
+            crate::design::truncate_middle(&entry.name, fit).unwrap_or_else(|| entry.name.clone());
+        let label = widget::text::body(shown).wrapping(cosmic::iced::widget::text::Wrapping::None);
+        let cell = |text: String, w: f32| {
+            widget::container(
+                widget::text::body(text)
+                    .class(cosmic::theme::Text::Color(muted))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fixed(w))
+            .clip(true)
+        };
+        let mut row = widget::row::with_capacity(8)
+            .push(
+                widget::icon::from_name(if entry.is_dir {
+                    "folder-symbolic"
+                } else {
+                    "text-x-generic-symbolic"
+                })
+                .size(16)
+                .icon()
+                .opacity(0.7),
+            )
+            .push(
+                widget::container(if selected {
+                    label.font(cosmic::font::semibold())
+                } else {
+                    label
+                })
+                .width(Length::Fill)
+                .clip(true),
+            )
+            .push(
+                widget::text::body(if entry.is_dir {
+                    "—".to_string()
+                } else {
+                    size_label(entry.size)
+                })
+                .class(cosmic::theme::Text::Color(muted))
+                .align_x(cosmic::iced::alignment::Horizontal::Right)
+                .width(Length::Fixed(90.0)),
+            )
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if date {
+            row = row
+                .push(widget::Space::new().width(8).height(1))
+                .push(cell(entry.modified.clone(), 114.0));
+        }
+        if perms {
+            row = row.push(
+                widget::container(
+                    widget::text::monotext(entry.mode.clone())
+                        .class(cosmic::theme::Text::Color(muted)),
+                )
+                .width(Length::Fixed(110.0))
+                .clip(true),
+            );
+        }
+        if owner {
+            row = row
+                .push(cell(entry.owner.clone(), 100.0))
+                .push(cell(entry.group.clone(), 100.0));
+        }
+        let press = if entry.is_dir {
+            SftpMessage::Enter(entry.name.clone())
+        } else {
+            SftpMessage::Select(entry.name.clone())
+        };
+        let button = widget::tooltip(
+            widget::button::custom(row)
+                .on_press(press)
+                .class(crate::design::table_row(selected, striped))
+                .padding([4, 8])
+                .width(Length::Fill),
+            widget::text::caption(format!(
+                "{}\n{}  {}  {}:{}",
+                entry.name, entry.mode, entry.modified, entry.owner, entry.group
+            )),
+            widget::tooltip::Position::Bottom,
+        );
+        self.with_menu(button.into(), entry, window_id)
+    }
+
+    /// Navigation below the table, as in the Zash file manager.
+    fn navigation_bar(&self, width: f32) -> Element<'_, SftpMessage> {
+        let muted = crate::design::secondary_text();
+        let filter_width = if width < 700.0 { 120.0 } else { 200.0 };
+        let path: Element<'_, SftpMessage> = if self.editing_path {
+            widget::text_input("", &self.path_input)
+                .id(widget::Id::new(PATH_ID))
+                .on_focus(SftpMessage::InputFocus)
+                .on_input(SftpMessage::PathInput)
+                .on_submit(|_| SftpMessage::PathSubmit)
+                .width(Length::Fill)
+                .into()
+        } else {
+            let mut crumbs = widget::row::with_capacity(12)
+                .spacing(0)
+                .align_y(Alignment::Center);
+            let segments = breadcrumb(&self.cwd);
+            // The deepest folders win: earlier ones collapse into "…",
+            // which goes to the level before the first one shown.
+            let mut room = width - 450.0 - filter_width;
+            let mut first = segments.len().saturating_sub(1);
+            while first > 0 {
+                let cost = segments[first - 1].0.chars().count() as f32 * 7.5 + 22.0;
+                if cost > room {
+                    break;
+                }
+                room -= cost;
+                first -= 1;
+            }
+            if first > 0 {
+                crumbs = crumbs.push(crumb("…".into(), segments[first - 1].1.clone()));
+            }
+            for (i, (label, path)) in segments.iter().enumerate().skip(first) {
+                if i > first || first > 0 {
+                    crumbs = crumbs
+                        .push(widget::text::caption("›").class(cosmic::theme::Text::Color(muted)));
+                }
+                crumbs = crumbs.push(crumb(label.clone(), path.clone()));
+            }
+            widget::tooltip(
+                widget::container(crumbs).clip(true).width(Length::Fill),
+                widget::text::caption(self.cwd.clone()),
+                widget::tooltip::Position::Top,
+            )
+            .into()
+        };
+        let needle = self.filter.trim().to_lowercase();
+        let count = self
+            .entries
+            .iter()
+            .filter(|e| {
+                (self.show_hidden || !e.name.starts_with('.'))
+                    && (needle.is_empty() || e.name.to_lowercase().contains(&needle))
+            })
+            .count();
+        widget::row::with_capacity(10)
+            .push(icon_button(
+                "view-refresh-symbolic",
+                fl!("sftp-refresh"),
+                SftpMessage::Refresh,
+            ))
+            .push(widget::tooltip(
+                widget::button::custom(widget::text::body(".*"))
+                    .on_press(SftpMessage::ShowHidden(!self.show_hidden))
+                    .class(crate::design::list_row(self.show_hidden))
+                    .padding([4, 8]),
+                widget::text::caption(if self.show_hidden {
+                    fl!("sftp-hide-hidden")
+                } else {
+                    fl!("sftp-hidden")
+                }),
+                widget::tooltip::Position::Top,
+            ))
+            .push(icon_button(
+                "folder-new-symbolic",
+                fl!("sftp-mkdir"),
+                SftpMessage::StartMkdir,
+            ))
+            .push(icon_button(
+                "document-send-symbolic",
+                fl!("sftp-upload"),
+                SftpMessage::Upload,
+            ))
+            .push(path)
+            .push(icon_button(
+                "edit-symbolic",
+                fl!("sftp-edit-path"),
+                SftpMessage::EditPath,
+            ))
+            .push({
+                let mut filter = widget::search_input(fl!("sftp-filter"), &self.filter)
+                    .on_input(SftpMessage::FilterInput)
+                    .on_focus(SftpMessage::InputFocus)
+                    .width(Length::Fixed(filter_width));
+                if !self.filter.is_empty() {
+                    filter = filter.on_clear(SftpMessage::FilterInput(String::new()));
+                }
+                filter
+            })
+            .push(
+                widget::text::caption(if needle.is_empty() {
+                    fl!("sftp-items", count = count)
+                } else {
+                    let total = self
+                        .entries
+                        .iter()
+                        .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+                        .count();
+                    fl!("sftp-items-filtered", count = count, total = total)
+                })
+                .class(cosmic::theme::Text::Color(muted)),
+            )
+            .spacing(6)
+            .padding([2, 4])
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn entry_row<'a>(
+        &'a self,
+        entry: &'a Entry,
+        fit: usize,
+        window_id: Option<cosmic::iced::window::Id>,
+    ) -> Element<'a, SftpMessage> {
+        let muted = crate::design::secondary_text();
+        let name = entry.name.clone();
+        let selected = self.selected.as_deref() == Some(entry.name.as_str());
+        let shown =
+            crate::design::truncate_middle(&entry.name, fit).unwrap_or_else(|| entry.name.clone());
+        let label = widget::text::body(shown).wrapping(cosmic::iced::widget::text::Wrapping::None);
+        let row = widget::row::with_capacity(3)
+            .push(
+                widget::icon::from_name(if entry.is_dir {
+                    "folder-symbolic"
+                } else {
+                    "text-x-generic-symbolic"
+                })
+                .size(16)
+                .icon()
+                .opacity(0.7),
+            )
+            .push(
+                widget::container(if selected {
+                    label.font(cosmic::font::semibold())
+                } else {
+                    label
+                })
+                .width(Length::Fill)
+                .clip(true),
+            )
+            .push(
+                widget::text::caption(if entry.is_dir {
+                    String::new()
+                } else {
+                    size_label(entry.size)
+                })
+                .class(cosmic::theme::Text::Color(muted))
+                .align_x(cosmic::iced::alignment::Horizontal::Right)
+                .width(Length::Fixed(72.0)),
+            )
+            .spacing(8)
+            .align_y(Alignment::Center);
+        let press = if entry.is_dir {
+            SftpMessage::Enter(name.clone())
+        } else {
+            SftpMessage::Select(name.clone())
+        };
+        let button = widget::tooltip(
+            widget::button::custom(row)
+                .on_press(press)
+                .class(crate::design::list_row(selected))
+                .padding([4, 8])
+                .width(Length::Fill),
+            widget::text::caption(format!(
+                "{}\n{}  {}",
+                entry.name, entry.mode, entry.modified
+            )),
+            widget::tooltip::Position::Bottom,
+        );
+        self.with_menu(button.into(), entry, window_id)
+    }
+
+    /// Context menu of a file row: transfers, changes, then deletion apart.
+    fn with_menu<'a>(
+        &'a self,
+        button: Element<'a, SftpMessage>,
+        entry: &'a Entry,
+        window_id: Option<cosmic::iced::window::Id>,
+    ) -> Element<'a, SftpMessage> {
+        // Transfers first, then changes, then the destructive one apart.
+        let name = entry.name.clone();
+        let mut menu: Vec<Option<(&'static str, String, SftpMessage)>> = Vec::with_capacity(7);
+        if !entry.is_dir {
+            menu.push(Some((
+                "folder-download-symbolic",
+                fl!("sftp-download"),
+                SftpMessage::Download(name.clone()),
+            )));
+            menu.push(Some((
+                "document-save-as-symbolic",
+                fl!("sftp-download-to"),
+                SftpMessage::DownloadTo(name.clone()),
+            )));
+            menu.push(None);
+        }
+        menu.push(Some((
+            "edit-symbolic",
+            fl!("sftp-rename"),
+            SftpMessage::StartRename(name.clone()),
+        )));
+        menu.push(Some((
+            "dialog-password-symbolic",
+            fl!("sftp-chmod"),
+            SftpMessage::StartChmod(name.clone()),
+        )));
+        menu.push(None);
+        menu.push(Some((
+            "edit-delete-symbolic",
+            fl!("sessions-delete"),
+            SftpMessage::AskDelete(name),
+        )));
+        let items = menu
+            .into_iter()
+            .map(|entry| match entry {
+                Some((icon, label, message)) => widget::menu::Tree::new(Element::from(
+                    widget::menu::menu_button(vec![
+                        widget::icon::from_name(icon)
+                            .size(16)
+                            .icon()
+                            .opacity(0.7)
+                            .into(),
+                        widget::Space::new().width(8).height(1).into(),
+                        widget::text(label).into(),
+                    ])
+                    .on_press(message),
+                )),
+                None => {
+                    widget::menu::Tree::new(Element::from(widget::divider::horizontal::light()))
+                }
+            })
+            .collect();
+        let mut context = widget::context_menu(button, Some(items))
+            .item_width(widget::menu::ItemWidth::Uniform(220))
+            .on_surface_action(SftpMessage::Surface);
+        if let Some(window_id) = window_id {
+            context = context.window_id(window_id);
+        }
+        context.into()
+    }
+
+    /// Rename, new folder, permissions or delete confirmation, as a card
+    /// above the list.
+    fn mode_view(&self) -> Option<Element<'_, SftpMessage>> {
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let form = |label: String, input: &str, ok: String| -> Element<'_, SftpMessage> {
             widget::column::with_capacity(3)
                 .push(widget::text::caption(label))
                 .push(
-                    widget::text_input("", input)
+                    widget::text_input("", input.to_string())
+                        .id(widget::Id::new(FORM_ID))
                         .on_focus(SftpMessage::InputFocus)
                         .on_input(SftpMessage::Input)
                         .on_submit(|_| SftpMessage::Confirm),
                 )
                 .push(
-                    widget::row::with_capacity(2)
-                        .push(widget::button::suggested(ok).on_press(SftpMessage::Confirm))
+                    widget::row::with_capacity(3)
+                        .push(widget::Space::new().width(Length::Fill).height(1))
                         .push(
                             widget::button::standard(fl!("cancel"))
                                 .on_press(SftpMessage::CancelMode),
                         )
+                        .push(widget::button::suggested(ok).on_press(SftpMessage::Confirm))
                         .spacing(spacing.space_xs),
                 )
-                .spacing(4)
+                .spacing(6)
                 .into()
         };
-        match &self.mode {
-            Mode::Browse => {}
-            Mode::Rename { name, input } => {
-                column = column.push(form(
-                    fl!("sftp-rename-label", name = name.as_str()),
-                    input,
-                    fl!("sftp-rename"),
-                ))
-            }
-            Mode::Mkdir { input } => {
-                column = column.push(form(fl!("sftp-mkdir-label"), input, fl!("sftp-mkdir")))
-            }
-            Mode::Chmod { name, input } => {
+        let body: Element<'_, SftpMessage> = match &self.mode {
+            Mode::Browse => return None,
+            Mode::Rename { name, input, .. } => form(
+                fl!("sftp-rename-label", name = name.as_str()),
+                input,
+                fl!("sftp-rename"),
+            ),
+            Mode::Mkdir { input, .. } => form(fl!("sftp-mkdir-label"), input, fl!("sftp-mkdir")),
+            Mode::Chmod { name, input, .. } => {
                 let current = self.entry(name).map(|e| e.mode.clone()).unwrap_or_default();
-                column = column.push(form(
+                form(
                     fl!("sftp-chmod-label", name = name.as_str(), mode = current),
                     input,
                     fl!("sftp-chmod"),
-                ))
-            }
-            Mode::Delete { name, is_dir } => {
-                column = column.push(
-                    widget::column::with_capacity(2)
-                        .push(widget::text::body(if *is_dir {
-                            fl!("sftp-delete-dir-body", name = name.as_str())
-                        } else {
-                            fl!("sftp-delete-file-body", name = name.as_str())
-                        }))
-                        .push(
-                            widget::row::with_capacity(2)
-                                .push(
-                                    widget::button::destructive(fl!("sessions-delete"))
-                                        .on_press(SftpMessage::Confirm),
-                                )
-                                .push(
-                                    widget::button::standard(fl!("cancel"))
-                                        .on_press(SftpMessage::CancelMode),
-                                )
-                                .spacing(spacing.space_xs),
-                        )
-                        .spacing(4),
                 )
             }
-        }
+            // Deletion is a modal dialog (see `delete_dialog`).
+            Mode::Delete { .. } => return None,
+            Mode::Disconnect => widget::column::with_capacity(2)
+                .push(widget::text::body(fl!(
+                    "sftp-disconnect-body",
+                    count = self.pending_transfers()
+                )))
+                .push(
+                    widget::row::with_capacity(3)
+                        .push(widget::Space::new().width(Length::Fill).height(1))
+                        .push(
+                            widget::button::standard(fl!("cancel"))
+                                .on_press(SftpMessage::CancelMode),
+                        )
+                        .push(
+                            widget::button::destructive(fl!("sftp-disconnect"))
+                                .on_press(SftpMessage::Confirm),
+                        )
+                        .spacing(spacing.space_xs),
+                )
+                .spacing(8)
+                .into(),
+        };
+        Some(
+            widget::container(body)
+                .padding(10)
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::Card)
+                .into(),
+        )
+    }
 
-        let mut list = widget::column::with_capacity(self.entries.len()).spacing(2);
-        if self.busy {
-            list = list.push(widget::text::caption(fl!("sessions-loading")));
-        }
-        for entry in self
-            .entries
-            .iter()
-            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
-        {
-            let label = if entry.is_dir {
-                format!("▸ {}/", entry.name)
-            } else {
-                format!("{}  · {}", entry.name, size_label(entry.size))
+    /// Transfer queue rows: active and queued first.
+    fn transfer_rows(&self) -> widget::Column<'_, SftpMessage, cosmic::Theme> {
+        let muted = crate::design::secondary_text();
+        // Active and queued first, newest first within each group.
+        let mut ordered: Vec<&TransferRow> = self.transfers.iter().rev().collect();
+        ordered
+            .sort_by_key(|t| !matches!(t.state, TransferState::Queued | TransferState::Running(_)));
+        let mut rows = widget::column::with_capacity(ordered.len()).spacing(8);
+        for row in ordered {
+            let (status, color, active) = match &row.state {
+                TransferState::Queued => (fl!("sftp-queued"), muted, true),
+                TransferState::Running(_) if row.upload => (
+                    fl!("sftp-uploading", size = size_label(row.total)),
+                    muted,
+                    true,
+                ),
+                TransferState::Running(_) => (
+                    format!(
+                        "{} / {} · {:.0}%",
+                        size_label((row.progress * row.total as f32) as u64),
+                        size_label(row.total),
+                        row.progress * 100.0
+                    ),
+                    muted,
+                    true,
+                ),
+                TransferState::Done => (fl!("sftp-done"), crate::design::success_text(), false),
+                TransferState::Failed(error) => (error.clone(), crate::design::error_text(), false),
+                TransferState::Cancelled => (fl!("sftp-cancelled"), muted, false),
             };
-            let name = entry.name.clone();
-            let mut menu = Vec::with_capacity(4);
-            if !entry.is_dir {
-                menu.push((fl!("sftp-download"), SftpMessage::Download(name.clone())));
-            }
-            menu.push((fl!("sftp-rename"), SftpMessage::StartRename(name.clone())));
-            menu.push((fl!("sftp-chmod"), SftpMessage::StartChmod(name.clone())));
-            menu.push((fl!("sessions-delete"), SftpMessage::AskDelete(name.clone())));
-            let press = if entry.is_dir {
-                SftpMessage::Enter(name)
-            } else {
-                SftpMessage::Download(name)
-            };
-            let button = widget::tooltip(
-                widget::button::custom(widget::text::body(label))
-                    .on_press(press)
-                    .class(style::Button::MenuItem)
-                    .padding([4, 8])
-                    .width(Length::Fill),
-                widget::text::caption(format!("{}  {}", entry.mode, entry.modified)),
-                widget::tooltip::Position::Bottom,
-            );
-            let items = menu
-                .into_iter()
-                .map(|(label, message)| {
-                    widget::menu::Tree::new(Element::from(
-                        widget::menu::menu_button(vec![widget::text(label).into()])
-                            .on_press(message),
-                    ))
-                })
-                .collect();
-            let mut context = widget::context_menu(button, Some(items))
-                .item_width(widget::menu::ItemWidth::Uniform(200))
-                .on_surface_action(SftpMessage::Surface);
-            if let Some(window_id) = window_id {
-                context = context.window_id(window_id);
-            }
-            list = list.push(context);
-        }
-        column = column.push(widget::scrollable(list).height(Length::Fill));
-
-        if !self.transfers.is_empty() {
-            let mut transfers = widget::column::with_capacity(self.transfers.len() + 1).spacing(4);
-            for row in &self.transfers {
-                let (status, cancel) = match &row.state {
-                    TransferState::Queued => (fl!("sftp-queued"), true),
-                    TransferState::Running(_) if row.upload => {
-                        (fl!("sftp-uploading", size = size_label(row.total)), true)
-                    }
-                    TransferState::Running(_) => (format!("{:.0}%", row.progress * 100.0), true),
-                    TransferState::Done => (fl!("sftp-done"), false),
-                    TransferState::Failed(error) => (error.clone(), false),
-                    TransferState::Cancelled => (fl!("sftp-cancelled"), false),
-                };
-                let arrow = if row.upload { "↑" } else { "↓" };
-                let mut line = widget::row::with_capacity(2)
-                    .push(
-                        widget::text::caption(format!("{arrow} {} · {status}", row.label))
-                            .width(Length::Fill),
+            let mut name = widget::row::with_capacity(3)
+                .push(
+                    widget::icon::from_name(if row.upload {
+                        "document-send-symbolic"
+                    } else {
+                        "folder-download-symbolic"
+                    })
+                    .size(14)
+                    .icon()
+                    .opacity(0.7),
+                )
+                .push(
+                    widget::container(
+                        widget::text::body(row.label.clone())
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
                     )
-                    .align_y(Alignment::Center);
-                if cancel {
-                    line = line.push(
-                        widget::button::text(fl!("cancel"))
-                            .on_press(SftpMessage::CancelTransfer(row.id)),
-                    );
-                }
-                transfers = transfers.push(line);
-                if matches!(row.state, TransferState::Running(_)) && !row.upload {
-                    transfers =
-                        transfers.push(widget::progress_bar::determinate_linear(row.progress));
-                }
+                    .width(Length::Fill)
+                    .clip(true),
+                )
+                .spacing(6)
+                .align_y(Alignment::Center);
+            if active {
+                name = name.push(icon_button(
+                    "process-stop-symbolic",
+                    fl!("sftp-cancel-transfer"),
+                    SftpMessage::CancelTransfer(row.id),
+                ));
             }
-            if !self.has_active_transfers() {
-                transfers = transfers.push(
-                    widget::button::text(fl!("sftp-clear")).on_press(SftpMessage::ClearTransfers),
+            let mut item = widget::column::with_capacity(3)
+                .push(name)
+                .push(
+                    widget::container(
+                        widget::text::caption(status)
+                            .class(cosmic::theme::Text::Color(color))
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
+                    .padding([0, 0, 0, 20])
+                    .clip(true),
+                )
+                .spacing(2);
+            // Real progress only: downloads grow a local file; uploads report
+            // nothing until they end.
+            if matches!(row.state, TransferState::Running(_)) && !row.upload {
+                item = item.push(
+                    widget::container(
+                        widget::progress_bar::determinate_linear(row.progress).width(Length::Fill),
+                    )
+                    .padding([0, 0, 0, 20]),
                 );
             }
-            column = column.push(transfers);
+            rows = rows.push(item);
         }
-        column.into()
+        rows
     }
+
+    /// Whether a deletion waits for confirmation (a modal dialog).
+    pub fn confirming_delete(&self) -> bool {
+        matches!(self.mode, Mode::Delete { .. })
+    }
+
+    /// Deletion confirmation naming the server, its environment and the full
+    /// path the operation will act on.
+    pub fn delete_dialog(&self) -> Option<Element<'_, SftpMessage>> {
+        let Mode::Delete { dir, name, is_dir } = &self.mode else {
+            return None;
+        };
+        let path = sftp::join(dir, name);
+        let mut server = widget::row::with_capacity(3)
+            .push(widget::text::heading(self.name.clone()))
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if self.production {
+            server = server.push(
+                widget::container(
+                    widget::text::caption_heading(fl!("sessions-production-badge")).size(10),
+                )
+                .padding([0, 5])
+                .class(cosmic::theme::Container::custom(crate::design::badge_style)),
+            );
+        }
+        server = server.push(
+            widget::text::caption(self.target.display())
+                .class(cosmic::theme::Text::Color(crate::design::secondary_text())),
+        );
+        let control = widget::column::with_capacity(3)
+            .push(server)
+            .push(
+                widget::container(widget::text::monotext(path))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::Card),
+            )
+            .push(widget::text::body(if *is_dir {
+                fl!("sftp-delete-dir-note")
+            } else {
+                fl!("sftp-delete-file-note")
+            }))
+            .spacing(10);
+        Some(
+            widget::dialog()
+                .title(if *is_dir {
+                    fl!("sftp-delete-dir-title")
+                } else {
+                    fl!("sftp-delete-file-title")
+                })
+                .control(control)
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(SftpMessage::CancelMode),
+                )
+                .primary_action(
+                    widget::button::destructive(if *is_dir {
+                        fl!("sftp-delete-dir-action")
+                    } else {
+                        fl!("sftp-delete-file-action")
+                    })
+                    .on_press(SftpMessage::Confirm),
+                )
+                .into(),
+        )
+    }
+
+    /// Footer with the transfer queue; empty when there is none.
+    fn transfers_view(&self) -> Element<'_, SftpMessage> {
+        if self.transfers.is_empty() {
+            return widget::Space::new().width(0).height(0).into();
+        }
+        let muted = crate::design::secondary_text();
+        let pending = self.pending_transfers();
+        // One clipped line: the title never runs into the clear button.
+        let title = if pending > 0 {
+            format!(
+                "{} · {}",
+                fl!("sftp-transfers").to_uppercase(),
+                fl!("sftp-transfers-pending", count = pending)
+            )
+        } else {
+            fl!("sftp-transfers").to_uppercase()
+        };
+        let mut header = widget::row::with_capacity(2)
+            .push(
+                widget::container(
+                    widget::text::caption_heading(title)
+                        .class(cosmic::theme::Text::Color(muted))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            )
+            .align_y(Alignment::Center);
+        if self.transfers.len() > pending {
+            header = header.push(icon_button(
+                "edit-clear-symbolic",
+                fl!("sftp-clear"),
+                SftpMessage::ClearTransfers,
+            ));
+        }
+        let rows = self.transfer_rows();
+        widget::column::with_capacity(3)
+            .push(widget::divider::horizontal::light())
+            .push(header)
+            .push(
+                widget::container(widget::scrollable(rows.padding([0, 10, 0, 0])))
+                    .max_height(160.0),
+            )
+            .spacing(6)
+            .into()
+    }
+}
+
+/// Clickable path segments: `/home/user` → `/`, `home`, `user`.
+fn breadcrumb(cwd: &str) -> Vec<(String, String)> {
+    let mut out = vec![("/".to_string(), "/".to_string())];
+    let mut path = String::new();
+    for part in cwd.split('/').filter(|p| !p.is_empty()) {
+        path.push('/');
+        path.push_str(part);
+        out.push((part.to_string(), path.clone()));
+    }
+    out
+}
+
+fn crumb<'a>(label: String, path: String) -> Element<'a, SftpMessage> {
+    widget::button::custom(widget::text::caption(label))
+        .on_press(SftpMessage::Go(path))
+        .class(style::Button::Text)
+        .padding([2, 4])
+        .into()
+}
+
+fn icon_button<'a>(
+    icon: &'static str,
+    tooltip: String,
+    message: SftpMessage,
+) -> Element<'a, SftpMessage> {
+    widget::tooltip(
+        widget::button::icon(widget::icon::from_name(icon).size(16)).on_press(message),
+        widget::text::caption(tooltip),
+        widget::tooltip::Position::Bottom,
+    )
+    .into()
 }
 
 #[cfg(test)]
@@ -758,17 +2039,204 @@ mod tests {
                 is_dir: false,
                 size: 1,
                 mode: String::new(),
+                owner: String::new(),
+                group: String::new(),
                 modified: String::new(),
+                modified_key: 0,
             },
             Entry {
                 name: "a.txt (2)".into(),
                 is_dir: false,
                 size: 1,
                 mode: String::new(),
+                owner: String::new(),
+                group: String::new(),
                 modified: String::new(),
+                modified_key: 0,
             },
         ];
         assert_eq!(view.free_remote_name("a.txt"), "a.txt (3)");
         assert_eq!(view.free_remote_name("b"), "b");
+    }
+
+    fn view() -> SftpView {
+        SftpView::new(
+            "s".into(),
+            "web-01".into(),
+            SshTarget::default(),
+            "/x".into(),
+        )
+    }
+
+    fn file(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            is_dir: false,
+            size: 4,
+            mode: String::new(),
+            owner: String::new(),
+            group: String::new(),
+            modified: String::new(),
+            modified_key: 0,
+        }
+    }
+
+    #[test]
+    fn simultaneous_downloads_of_one_file_get_distinct_local_paths() {
+        let dir = std::env::temp_dir().join(format!("termora-sftp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.log"), b"keep").unwrap();
+        let mut v = view();
+        v.cwd = "/srv".into();
+        v.entries = vec![file("a.log")];
+        let reserve = |v: &mut SftpView| {
+            let local =
+                sftp::free_local_path(&dir, "a.log", |p| v.transfers.iter().any(|t| t.local == p));
+            v.queue(
+                "a.log".into(),
+                false,
+                local,
+                "/srv/a.log".into(),
+                4,
+                String::new(),
+            );
+        };
+        reserve(&mut v);
+        reserve(&mut v);
+        assert_eq!(
+            v.transfers[0].local,
+            dir.join("a.log (2)"),
+            "existing file kept"
+        );
+        assert_eq!(
+            v.transfers[1].local,
+            dir.join("a.log (3)"),
+            "no shared destination"
+        );
+        assert_eq!(std::fs::read(dir.join("a.log")).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forms_act_on_the_directory_they_were_opened_in() {
+        let mut v = view();
+        v.cwd = "/srv/app".into();
+        v.entries = vec![file("a.conf"), file("b.conf")];
+        let _ = v.update(SftpMessage::AskDelete("a.conf".into()));
+        assert_eq!(
+            v.selected.as_deref(),
+            Some("a.conf"),
+            "menu target is highlighted"
+        );
+        v.cwd = "/elsewhere".into();
+        let Mode::Delete { dir, name, .. } = &v.mode else {
+            panic!("delete confirmation expected");
+        };
+        assert_eq!(sftp::join(dir, name), "/srv/app/a.conf");
+    }
+
+    #[test]
+    fn rename_never_replaces_an_existing_file() {
+        let mut v = view();
+        v.cwd = "/srv".into();
+        v.entries = vec![file("a.conf"), file("b.conf")];
+        let _ = v.update(SftpMessage::StartRename("a.conf".into()));
+        let _ = v.update(SftpMessage::Input("b.conf".into()));
+        let _ = v.update(SftpMessage::Confirm);
+        assert!(matches!(v.mode, Mode::Rename { .. }), "form stays open");
+        assert!(v.error.is_some());
+        assert!(!v.busy, "no command was sent");
+    }
+
+    #[test]
+    fn disconnecting_with_transfers_asks_first() {
+        let mut v = view();
+        v.queue_for_test();
+        let (_, request) = v.update(SftpMessage::Close);
+        assert!(request.is_none());
+        assert!(matches!(v.mode, Mode::Disconnect));
+        let _ = v.update(SftpMessage::CancelMode);
+        assert_eq!(v.pending_transfers(), 1, "cancel keeps the transfer");
+    }
+
+    #[test]
+    fn sorting_keeps_folders_first_and_toggles_direction() {
+        let mut v = view();
+        let mut big = file("big");
+        big.size = 900;
+        let mut dir = file("zdir");
+        dir.is_dir = true;
+        v.entries = vec![file("b"), big, dir, file("a")];
+        let _ = v.update(SftpMessage::Sort(SortColumn::Size));
+        let names: Vec<_> = v.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["zdir", "a", "b", "big"]);
+        let _ = v.update(SftpMessage::Sort(SortColumn::Size));
+        let names: Vec<_> = v.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["zdir", "big", "b", "a"],
+            "descending, folders still first"
+        );
+    }
+
+    #[test]
+    fn table_columns_follow_the_available_width() {
+        assert_eq!(SftpView::columns(480.0), (false, false, false));
+        assert_eq!(SftpView::columns(600.0), (true, false, false));
+        assert_eq!(SftpView::columns(800.0), (true, true, false));
+        assert_eq!(SftpView::columns(1100.0), (true, true, true));
+    }
+
+    #[test]
+    fn breadcrumb_segments_are_absolute_paths() {
+        assert_eq!(breadcrumb("/"), [("/".to_string(), "/".to_string())]);
+        let crumbs = breadcrumb("/home/leo/");
+        let paths: Vec<_> = crumbs.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(paths, ["/", "/home", "/home/leo"]);
+    }
+
+    #[test]
+    fn queued_transfers_cancel_individually_and_clear_keeps_active_ones() {
+        let mut v = view();
+        for (n, label) in ["a", "b", "c"].iter().enumerate() {
+            v.queue(
+                label.to_string(),
+                false,
+                format!("/tmp/{label}").into(),
+                String::new(),
+                10,
+                String::new(),
+            );
+            assert_eq!(v.transfers[n].state, TransferState::Queued);
+        }
+        // A running one stands in for the process (none is started here).
+        v.transfers[0].state = TransferState::Running(u32::MAX);
+        assert_eq!(v.pending_transfers(), 3);
+        let id = v.transfers[1].id;
+        let _ = v.update(SftpMessage::CancelTransfer(id));
+        assert_eq!(v.transfers[1].state, TransferState::Cancelled);
+        assert_eq!(
+            v.transfers[2].state,
+            TransferState::Queued,
+            "others untouched"
+        );
+        assert_eq!(v.pending_transfers(), 2);
+        let _ = v.update(SftpMessage::ClearTransfers);
+        let left: Vec<_> = v.transfers.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(left, ["a", "c"]);
+    }
+
+    #[test]
+    fn escape_closes_forms_and_pointer_actions_take_the_keyboard() {
+        let mut v = view();
+        assert!(!v.cancel_form());
+        v.mode = Mode::Mkdir {
+            dir: "/".into(),
+            input: "x".into(),
+        };
+        assert!(v.cancel_form());
+        assert!(matches!(v.mode, Mode::Browse));
+        assert!(SftpMessage::Select("f".into()).takes_focus());
+        assert!(!SftpMessage::TransferDone(1, Ok(String::new())).takes_focus());
     }
 }

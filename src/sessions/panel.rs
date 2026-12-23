@@ -12,6 +12,7 @@ use crate::{
     connections::{
         credentials,
         ssh::{AuthMethod, SshTarget},
+        tunnels::{self, Kind, Tunnel},
     },
     fl,
 };
@@ -27,7 +28,6 @@ use std::{
 };
 
 const RECENT_LIMIT: usize = 5;
-pub const PANEL_WIDTH: f32 = 300.0;
 
 #[derive(Clone, Debug)]
 pub enum Target {
@@ -50,10 +50,40 @@ pub enum Field {
     ProxyJump,
     Keepalive,
     Timeout,
-    Tunnels,
 }
 
 impl Field {
+    /// Hint for empty fields: what an empty value means or the format.
+    fn placeholder(self) -> String {
+        match self {
+            Self::Host => fl!("editor-host-placeholder"),
+            Self::Port => "22".into(),
+            Self::User | Self::IdentityFile => fl!("editor-openssh-default"),
+            Self::Command => fl!("editor-command-placeholder"),
+            Self::Directory => fl!("editor-directory-placeholder"),
+            Self::ProxyJump => fl!("editor-jump-placeholder"),
+            Self::Keepalive | Self::Timeout => fl!("editor-optional"),
+            Self::Tags => fl!("editor-tags-placeholder"),
+            Self::Name | Self::Description => String::new(),
+        }
+    }
+
+    /// Editor category that shows this field.
+    fn page(self) -> Page {
+        match self {
+            Self::Name
+            | Self::Description
+            | Self::Command
+            | Self::Directory
+            | Self::Host
+            | Self::Port
+            | Self::User => Page::General,
+            Self::IdentityFile => Page::Authentication,
+            Self::ProxyJump | Self::Keepalive | Self::Timeout => Page::Connection,
+            Self::Tags => Page::Organization,
+        }
+    }
+
     /// Named ids: libcosmic matches unnamed widget ids by tree position, so a
     /// field that replaced another one would answer to the other one's id.
     fn id(self) -> widget::Id {
@@ -70,8 +100,121 @@ impl Field {
             Self::ProxyJump => "sessions-field-proxy-jump",
             Self::Keepalive => "sessions-field-keepalive",
             Self::Timeout => "sessions-field-timeout",
-            Self::Tunnels => "sessions-field-tunnels",
         })
+    }
+}
+
+/// Fields of the tunnel form in the session editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TunnelField {
+    BindAddress,
+    BindPort,
+    Host,
+    Port,
+}
+
+impl TunnelField {
+    fn id(self) -> widget::Id {
+        widget::Id::new(match self {
+            Self::BindAddress => "tunnel-field-bind-address",
+            Self::BindPort => "tunnel-field-bind-port",
+            Self::Host => "tunnel-field-host",
+            Self::Port => "tunnel-field-port",
+        })
+    }
+}
+
+/// A forwarding being added or changed in the session editor.
+#[derive(Clone, Debug)]
+struct TunnelForm {
+    /// Position in the editor's list when changing an existing one.
+    index: Option<usize>,
+    kind: Kind,
+    bind_address: String,
+    bind_port: String,
+    host: String,
+    port: String,
+    error: Option<(TunnelField, String)>,
+}
+
+impl TunnelForm {
+    /// Suggested values for a new forwarding; editable, not reserved.
+    fn new(kind: Kind) -> Self {
+        Self {
+            index: None,
+            kind,
+            bind_address: "127.0.0.1".into(),
+            bind_port: match kind {
+                Kind::Local => "8080",
+                Kind::Remote => "9000",
+                Kind::Dynamic => "1080",
+            }
+            .into(),
+            host: if kind == Kind::Dynamic {
+                String::new()
+            } else {
+                "127.0.0.1".into()
+            },
+            port: String::new(),
+            error: None,
+        }
+    }
+
+    fn from_tunnel(index: usize, t: &Tunnel) -> Self {
+        let (host, port) = t
+            .target
+            .as_ref()
+            .map(|(h, p)| (h.clone(), p.to_string()))
+            .unwrap_or_default();
+        Self {
+            index: Some(index),
+            kind: t.kind,
+            bind_address: t.bind_address.clone(),
+            bind_port: t.bind_port.to_string(),
+            host,
+            port,
+            error: None,
+        }
+    }
+
+    /// The forwarding this form describes, checked against the `others` of
+    /// the same session; errors name the field to focus.
+    fn tunnel(&self, others: &[Tunnel]) -> Result<Tunnel, (TunnelField, String)> {
+        let port = |field: TunnelField, text: &str| match text.trim().parse::<u16>() {
+            Ok(port) if port > 0 => Ok(port),
+            _ => Err((field, fl!("tunnel-invalid-port", value = text.trim()))),
+        };
+        let bind_address = self.bind_address.trim().to_string();
+        if !tunnels::listen_address_ok(&bind_address) {
+            return Err((
+                TunnelField::BindAddress,
+                fl!("tunnel-invalid-address", address = bind_address),
+            ));
+        }
+        let bind_port = port(TunnelField::BindPort, &self.bind_port)?;
+        let target = if self.kind == Kind::Dynamic {
+            None
+        } else {
+            let host = self.host.trim().to_string();
+            if !tunnels::host_ok(&host) {
+                return Err((TunnelField::Host, fl!("tunnel-invalid-host", host = host)));
+            }
+            Some((host, port(TunnelField::Port, &self.port)?))
+        };
+        let tunnel = Tunnel {
+            kind: self.kind,
+            bind_address,
+            bind_port,
+            target,
+        };
+        // Same rule as the stored list.
+        if others.iter().any(|o| tunnel.conflicts(o)) {
+            return Err((
+                TunnelField::BindPort,
+                fl!("tunnel-duplicate-port", port = bind_port),
+            ));
+        }
+        Ok(tunnel)
     }
 }
 
@@ -95,7 +238,7 @@ pub enum SessionsMessage {
     /// Kept as `SecUtf8` so it is redacted in `Debug` and zeroed when dropped.
     Secret(SecUtf8),
     ToggleSecretVisible,
-    RemoveSecret(bool),
+    SecretChoice(SecretAction),
     Save,
     Cancel,
     Duplicate(String),
@@ -106,9 +249,38 @@ pub enum SessionsMessage {
     /// A panel text field took focus; the app unfocuses the terminal so it
     /// stops receiving keystrokes.
     InputFocus,
-    ViewChoice(usize),
+    /// Click on a session row: selects it; a second click opens it.
+    Select(&'static str, String),
+    ToggleSection(&'static str),
+    /// A navigation key while the tree has keyboard focus.
+    Nav(Nav),
+    Scrolled(cosmic::iced::widget::scrollable::Viewport),
     StartTunnels(String),
+    /// Start a group whose listeners may be reachable from the network,
+    /// after the user confirmed it.
+    ConfirmTunnels,
     StopTunnels(String),
+    /// Show a session's group in the Tunnels view.
+    ManageTunnels(String),
+    TunnelFilter(String),
+    ToggleTunnelGroup(String),
+    ToggleTunnelDetails(String),
+    /// The add button of the Tunnels view: pick the session to configure.
+    PickTunnelSession,
+    EditTunnels(String),
+    CopyText(String),
+    TunnelAdd,
+    TunnelEdit(usize),
+    TunnelRemove(usize),
+    TunnelKind(Kind),
+    TunnelInput(TunnelField, String),
+    TunnelApply,
+    TunnelFormCancel,
+    /// Drop a stored tunnel list the editor cannot represent.
+    TunnelLegacyDiscard,
+    /// Saving changes a running group: stop it first, then save.
+    StopAndSave,
+    KeepRunning,
     OpenSftp(String),
     Sftp(SftpMessage),
     ClearHistory,
@@ -117,6 +289,9 @@ pub enum SessionsMessage {
     OpenWorkspace(String),
     DeleteWorkspace(String),
     ImportOpenSsh,
+    EditorPage(Page),
+    DiscardChanges,
+    KeepEditing,
     PickFile(Purpose),
     /// The app's file dialog returned.
     Picked(Purpose, Vec<PathBuf>),
@@ -124,6 +299,27 @@ pub enum SessionsMessage {
     Exported(Result<PathBuf, String>),
     /// Periodic while SFTP transfers run.
     Tick,
+}
+
+/// Keys the session tree handles while it has keyboard focus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Enter,
+    Rename,
+}
+
+/// A visible tree item: the same session can appear in several sections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Cursor {
+    section: &'static str,
+    folder: bool,
+    id: String,
 }
 
 /// Why the panel asked for a file dialog.
@@ -134,6 +330,8 @@ pub enum Purpose {
     ImportSecureCrt,
     Export,
     SftpUpload,
+    SftpDownloadDir,
+    IdentityFile,
 }
 
 /// What the panel asks the app to do.
@@ -159,30 +357,136 @@ pub enum Request {
     CloseSftp(String),
 }
 
-/// State of a session's tunnels, reported by the app.
+/// Why a tunnel group stopped: a short explanation and OpenSSH's own lines.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TunnelError {
+    pub summary: String,
+    pub details: String,
+}
+
+impl TunnelError {
+    pub fn new(details: String) -> Self {
+        Self {
+            summary: tunnels::summary(&details),
+            details,
+        }
+    }
+
+    /// For a group that was up: without a known cause, it says the
+    /// connection ended instead of that the tunnels could not start.
+    pub fn lost(details: String) -> Self {
+        let mut error = Self::new(details);
+        if error.summary == fl!("tunnel-error-unknown") {
+            error.summary = fl!("tunnels-lost-summary");
+        }
+        error
+    }
+}
+
+/// State of a session's tunnel group, reported by the app. No entry means
+/// stopped.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TunnelStatus {
     Starting,
+    /// Every forwarding was confirmed by OpenSSH.
     Running,
-    Failed(String),
+    Stopping,
+    /// Was running and ended on its own.
+    Lost(TunnelError),
+    /// Did not start.
+    Failed(TunnelError),
 }
 
+impl TunnelStatus {
+    /// A process exists for the group.
+    pub fn active(&self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Stopping)
+    }
+
+    fn error(&self) -> Option<&TunnelError> {
+        match self {
+            Self::Lost(e) | Self::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Side panel content, picked in the activity bar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum View {
+pub enum View {
     Sessions,
+    Files,
     Tunnels,
-    History,
+    /// Drawn by the application, which owns the terminals.
+    Broadcast,
     Workspaces,
+    History,
     Data,
 }
 
-const VIEWS: [View; 5] = [
-    View::Sessions,
-    View::Tunnels,
-    View::History,
-    View::Workspaces,
-    View::Data,
-];
+impl View {
+    pub const ALL: [Self; 7] = [
+        Self::Sessions,
+        Self::Files,
+        Self::Tunnels,
+        Self::Broadcast,
+        Self::Workspaces,
+        Self::History,
+        Self::Data,
+    ];
+
+    /// Stable name stored in the configuration.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Sessions => "sessions",
+            Self::Files => "files",
+            Self::Tunnels => "tunnels",
+            Self::Broadcast => "broadcast",
+            Self::Workspaces => "workspaces",
+            Self::History => "history",
+            Self::Data => "data",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.key() == key)
+            .unwrap_or(Self::Sessions)
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Sessions => "network-server-symbolic",
+            Self::Files => "folder-open-symbolic",
+            Self::Tunnels => "insert-link-symbolic",
+            Self::Broadcast => "mail-send-symbolic",
+            Self::Workspaces => "view-grid-symbolic",
+            Self::History => "document-open-recent-symbolic",
+            Self::Data => "mail-send-receive-symbolic",
+        }
+    }
+
+    pub fn title(self) -> String {
+        match self {
+            Self::Sessions => fl!("sessions-title"),
+            Self::Files => fl!("files-title"),
+            Self::Tunnels => fl!("tunnels-title"),
+            Self::Broadcast => fl!("broadcast-title"),
+            Self::Workspaces => fl!("workspaces-title"),
+            Self::History => fl!("history-title"),
+            Self::Data => fl!("data-title"),
+        }
+    }
+}
+
+/// Tree sections the user can collapse.
+const SECTION_FAVORITES: &str = "favorites";
+const SECTION_RECENT: &str = "recent";
+const SECTION_ALL: &str = "all";
+/// Two clicks on the same row within this time open it.
+const TREE_ID: &str = "sessions-tree";
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[derive(Clone, Debug)]
 struct Editor {
@@ -204,17 +508,89 @@ struct Editor {
     proxy_jump: String,
     keepalive: String,
     timeout: String,
-    tunnels: String,
+    tunnels: Vec<Tunnel>,
+    /// A stored list the editor cannot represent, kept as is until the user
+    /// discards it.
+    tunnels_legacy: Option<String>,
+    tunnel_form: Option<TunnelForm>,
+    /// Saving would change a running tunnel group: ask to stop it first.
+    confirm_stop: bool,
+    /// Stop was asked; save once the group has stopped.
+    save_after_stop: bool,
     /// New secret typed in this editor; empty keeps the stored one.
     secret: SecUtf8,
     secret_visible: bool,
     /// The session already has a keyring secret.
     has_secret: bool,
-    remove_secret: bool,
+    /// What happens to a stored secret; never inferred from an empty field.
+    secret_action: SecretAction,
     parents: Vec<Option<String>>,
     parent_labels: Vec<String>,
     parent: usize,
     error: Option<String>,
+    page: Page,
+    /// Something changed since the editor opened.
+    dirty: bool,
+    /// Cancel was asked with unsaved changes; the dialog asks to confirm.
+    confirm_discard: bool,
+    /// Save is running (the keyring may be waiting for the user to unlock it).
+    saving: bool,
+}
+
+/// Explicit choice for a session that already has a keyring secret.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SecretAction {
+    #[default]
+    Keep,
+    Replace,
+    Remove,
+}
+
+/// Categories of the session editor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Page {
+    #[default]
+    General,
+    Authentication,
+    Connection,
+    Tunnels,
+    Organization,
+}
+
+impl Page {
+    fn pages(ssh: bool) -> &'static [Self] {
+        if ssh {
+            &[
+                Self::General,
+                Self::Authentication,
+                Self::Connection,
+                Self::Tunnels,
+                Self::Organization,
+            ]
+        } else {
+            &[Self::General, Self::Organization]
+        }
+    }
+
+    fn title(self) -> String {
+        match self {
+            Self::General => fl!("editor-general"),
+            Self::Authentication => fl!("editor-authentication"),
+            Self::Connection => fl!("editor-connection"),
+            Self::Tunnels => fl!("editor-tunnels"),
+            Self::Organization => fl!("editor-organization"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::General => "document-properties-symbolic",
+            Self::Authentication => "dialog-password-symbolic",
+            Self::Connection => "network-wired-symbolic",
+            Self::Tunnels => "insert-link-symbolic",
+            Self::Organization => "starred-symbolic",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +602,8 @@ enum Mode {
         label: String,
         contents: usize,
     },
+    /// Starting a group with listeners that may be exposed.
+    ConfirmTunnels(String),
 }
 
 pub struct SessionsPanel {
@@ -244,9 +622,35 @@ pub struct SessionsPanel {
     mode: Mode,
     view: View,
     tunnel_status: HashMap<String, TunnelStatus>,
+    tunnel_filter: String,
+    /// Groups folded in the Tunnels view.
+    tunnel_collapsed: HashSet<String>,
+    /// Groups whose OpenSSH output is shown.
+    tunnel_details: HashSet<String>,
+    /// The Tunnels view lists sessions to add tunnels to.
+    tunnel_pick: bool,
     sftp: Option<SftpView>,
+    /// The docked SFTP panel was hidden; connection and transfers go on.
+    sftp_hidden: bool,
+    /// The bottom file manager fills the central area.
+    files_maximized: bool,
     workspace_name: String,
     data_message: Option<String>,
+    /// Session highlighted in the tree; independent of the active terminal.
+    selected: Option<String>,
+    last_click: Option<(String, std::time::Instant)>,
+    /// Highlighted row, moved by clicks and arrow keys.
+    cursor: Option<Cursor>,
+    /// The tree takes navigation keys (set by clicking it, cleared when
+    /// anything else takes focus).
+    tree_focus: bool,
+    /// Last scroll position and height of the tree, to keep the cursor visible.
+    viewport: (f32, f32),
+    /// Sessions with an established connection in some tab (set by the app).
+    connected: HashSet<String>,
+    collapsed: HashSet<String>,
+    /// Current panel width, for truncating long names.
+    width: f32,
 }
 
 fn to_app(message: SessionsMessage) -> Message {
@@ -268,10 +672,240 @@ impl SessionsPanel {
             mode: Mode::Browse,
             view: View::Sessions,
             tunnel_status: HashMap::new(),
+            tunnel_filter: String::new(),
+            tunnel_collapsed: HashSet::new(),
+            tunnel_details: HashSet::new(),
+            tunnel_pick: false,
             sftp: None,
+            sftp_hidden: false,
+            files_maximized: false,
             workspace_name: String::new(),
             data_message: None,
+            selected: None,
+            last_click: None,
+            cursor: None,
+            tree_focus: false,
+            viewport: (0.0, 0.0),
+            connected: HashSet::new(),
+            collapsed: HashSet::new(),
+            width: crate::config::PANEL_WIDTH_DEFAULT as f32,
         }
+    }
+
+    /// Restores the persisted view, expanded folders and collapsed sections.
+    pub fn restore(&mut self, view: &str, expanded: &[String], collapsed: &[String]) {
+        self.view = View::from_key(view);
+        self.expanded = expanded.iter().cloned().collect();
+        self.collapsed = collapsed.iter().cloned().collect();
+    }
+
+    pub fn current_view(&self) -> View {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+    }
+
+    pub fn set_width(&mut self, width: f32) {
+        self.width = width;
+    }
+
+    /// Expanded folders and collapsed sections, sorted, for persistence.
+    pub fn tree_state(&self) -> (Vec<String>, Vec<String>) {
+        let mut expanded: Vec<String> = self.expanded.iter().cloned().collect();
+        expanded.sort_unstable();
+        let mut collapsed: Vec<String> = self.collapsed.iter().cloned().collect();
+        collapsed.sort_unstable();
+        (expanded, collapsed)
+    }
+
+    /// Updates which sessions have an established connection. Returns
+    /// whether anything changed.
+    pub fn set_connected(&mut self, connected: HashSet<String>) -> bool {
+        if self.connected == connected {
+            return false;
+        }
+        self.connected = connected;
+        true
+    }
+
+    /// Whether navigation keys belong to the tree.
+    pub fn tree_focused(&self) -> bool {
+        self.tree_focus && matches!(self.mode, Mode::Browse) && self.view == View::Sessions
+    }
+
+    /// Something else (terminal, a field) took keyboard focus.
+    pub fn blur_tree(&mut self) {
+        self.tree_focus = false;
+    }
+
+    fn has_sections(&self) -> bool {
+        self.filter.trim().is_empty() && (!self.favorites.is_empty() || !self.recent.is_empty())
+    }
+
+    /// Rows in display order, as the tree shows them.
+    fn visible_items(&self) -> Vec<Cursor> {
+        let session = |section, id: &String| Cursor {
+            section,
+            folder: false,
+            id: id.clone(),
+        };
+        let mut items = Vec::new();
+        if self.has_sections() {
+            if !self.collapsed.contains(SECTION_FAVORITES) {
+                items.extend(
+                    self.favorites
+                        .iter()
+                        .map(|(id, _)| session(SECTION_FAVORITES, id)),
+                );
+            }
+            if !self.collapsed.contains(SECTION_RECENT) {
+                items.extend(
+                    self.recent
+                        .iter()
+                        .map(|(id, _, _)| session(SECTION_RECENT, id)),
+                );
+            }
+            if self.collapsed.contains(SECTION_ALL) {
+                return items;
+            }
+        }
+        items.extend(self.rows.iter().map(|row| match row {
+            Row::Folder { id, .. } => Cursor {
+                section: SECTION_ALL,
+                folder: true,
+                id: id.clone(),
+            },
+            Row::Session { id, .. } => session(SECTION_ALL, id),
+        }));
+        items
+    }
+
+    fn navigate(&mut self, nav: Nav) -> (Task<cosmic::Action<Message>>, Vec<Request>) {
+        let none = (Task::none(), Vec::new());
+        let items = self.visible_items();
+        if items.is_empty() {
+            return none;
+        }
+        let last = items.len() - 1;
+        let index = self
+            .cursor
+            .as_ref()
+            .and_then(|c| items.iter().position(|item| item == c));
+        let Some(i) = index else {
+            // Nothing highlighted yet: any key starts at the top.
+            return (self.move_cursor(&items, 0), Vec::new());
+        };
+        let item = items[i].clone();
+        let target = match nav {
+            Nav::Home => 0,
+            Nav::End => last,
+            Nav::Down => (i + 1).min(last),
+            Nav::Up => i.saturating_sub(1),
+            Nav::Right if item.folder => {
+                if !self.expanded.contains(&item.id) {
+                    return self.update(SessionsMessage::ToggleFolder(item.id));
+                }
+                (i + 1).min(last)
+            }
+            Nav::Left => {
+                if item.folder && self.expanded.contains(&item.id) {
+                    return self.update(SessionsMessage::ToggleFolder(item.id));
+                }
+                let parent = if item.folder {
+                    self.catalog
+                        .folder(&item.id)
+                        .and_then(|f| f.parent_id.clone())
+                } else if item.section == SECTION_ALL {
+                    self.catalog
+                        .session(&item.id)
+                        .and_then(|s| s.folder_id.clone())
+                } else {
+                    None
+                };
+                match parent
+                    .and_then(|parent| items.iter().position(|c| c.folder && c.id == parent))
+                {
+                    Some(target) => target,
+                    None => return none,
+                }
+            }
+            Nav::Right => return none,
+            Nav::Enter if item.folder => {
+                return self.update(SessionsMessage::ToggleFolder(item.id));
+            }
+            Nav::Enter => {
+                self.tree_focus = false;
+                let sessions = self
+                    .catalog
+                    .session(&item.id)
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                return self.open_specs(sessions);
+            }
+            Nav::Rename => {
+                self.tree_focus = false;
+                return self.update(if item.folder {
+                    SessionsMessage::EditFolder(item.id)
+                } else {
+                    SessionsMessage::EditSession(item.id)
+                });
+            }
+        };
+        (self.move_cursor(&items, target), Vec::new())
+    }
+
+    fn move_cursor(&mut self, items: &[Cursor], index: usize) -> Task<cosmic::Action<Message>> {
+        let item = items[index].clone();
+        if !item.folder {
+            self.selected = Some(item.id.clone());
+        }
+        self.cursor = Some(item);
+        self.scroll_to(items, index)
+    }
+
+    /// Scrolls the tree just enough to show visible item `index`. Row height
+    /// follows the density; section headers are counted in.
+    fn scroll_to(&self, items: &[Cursor], index: usize) -> Task<cosmic::Action<Message>> {
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let row = 2.0 * f32::from((spacing.space_xxs / 2).saturating_sub(1)) + 22.0;
+        let section = items[index].section;
+        let headers = if !self.has_sections() {
+            0.0
+        } else {
+            let mut n = 1.0;
+            if !self.favorites.is_empty() && section != SECTION_FAVORITES {
+                n += 1.0;
+            }
+            if !self.recent.is_empty() && section == SECTION_ALL {
+                n += 1.0;
+            }
+            n
+        };
+        let top = index as f32 * row + headers * 26.0;
+        let (offset, height) = self.viewport;
+        let y = if top < offset {
+            top
+        } else if height > 0.0 && top + row > offset + height {
+            top + row - height
+        } else {
+            return Task::none();
+        };
+        cosmic::iced::widget::scrollable::scroll_to(
+            widget::Id::new(TREE_ID),
+            cosmic::iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(y),
+            },
+        )
+    }
+
+    fn is_cursor(&self, section: &'static str, folder: bool, id: &str) -> bool {
+        self.cursor
+            .as_ref()
+            .is_some_and(|c| c.section == section && c.folder == folder && c.id == id)
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -293,23 +927,168 @@ impl SessionsPanel {
             || marked(&self.catalog.folder_path(session.folder_id.as_deref()))
     }
 
-    pub fn set_tunnel_status(&mut self, session_id: String, status: Option<TunnelStatus>) {
+    pub fn tunnel_status(&self, session_id: &str) -> Option<&TunnelStatus> {
+        self.tunnel_status.get(session_id)
+    }
+
+    /// Forwardings confirmed running, and the sessions they belong to.
+    pub fn active_tunnels(&self) -> (usize, usize) {
+        self.tunnel_status
+            .iter()
+            .filter(|(_, s)| **s == TunnelStatus::Running)
+            .filter_map(|(id, _)| self.catalog.session(id))
+            .map(|s| Tunnel::parse_list(&s.tunnels).map_or(0, |l| l.len()))
+            .fold((0, 0), |(f, n), count| (f + count, n + 1))
+    }
+
+    /// Some group has a process (starting, running or stopping).
+    pub fn tunnels_running(&self) -> bool {
+        self.tunnel_status.values().any(TunnelStatus::active)
+    }
+
+    /// Records a group's new state. An editor waiting for the group to stop
+    /// saves now.
+    pub fn set_tunnel_status(
+        &mut self,
+        session_id: String,
+        status: Option<TunnelStatus>,
+    ) -> Task<cosmic::Action<Message>> {
+        let stopped = status.is_none();
         match status {
             Some(status) => {
-                self.tunnel_status.insert(session_id, status);
+                self.tunnel_status.insert(session_id.clone(), status);
             }
             None => {
                 self.tunnel_status.remove(&session_id);
             }
         }
+        if stopped
+            && let Mode::Editing(editor) = &mut self.mode
+            && editor.save_after_stop
+            && editor.id.as_deref() == Some(session_id.as_str())
+        {
+            editor.save_after_stop = false;
+            editor.saving = false;
+            return self.save();
+        }
+        Task::none()
+    }
+
+    /// Sessions under `target` whose tunnel group has a process.
+    fn running_groups(&self, target: &Target) -> Vec<String> {
+        let ids: Vec<String> = match target {
+            Target::Session(id) => vec![id.clone()],
+            Target::Folder(id) => self
+                .catalog
+                .sessions_in_subtree(id)
+                .into_iter()
+                .map(|s| s.id.clone())
+                .collect(),
+        };
+        ids.into_iter()
+            .filter(|id| self.tunnel_status.get(id).is_some_and(TunnelStatus::active))
+            .collect()
+    }
+
+    /// Asks the app to start a session's group, once.
+    fn start_tunnels(&mut self, id: String) -> Vec<Request> {
+        if self
+            .tunnel_status
+            .get(&id)
+            .is_some_and(TunnelStatus::active)
+        {
+            return Vec::new();
+        }
+        let Some(session) = self.catalog.session(&id) else {
+            return Vec::new();
+        };
+        let Protocol::Ssh(target) = &session.protocol else {
+            return Vec::new();
+        };
+        let request = Request::StartTunnels {
+            session_id: id.clone(),
+            name: session.name.clone(),
+            target: target.clone(),
+            credential: session.credential,
+            tunnels: session.tunnels.clone(),
+        };
+        self.tunnel_details.remove(&id);
+        self.tunnel_status.insert(id, TunnelStatus::Starting);
+        vec![request]
     }
 
     /// Shows the SFTP browser for a session whose control connection is starting.
-    pub fn open_sftp(&mut self, view: SftpView) {
+    pub fn open_sftp(&mut self, mut view: SftpView) {
         if let Some(old) = &mut self.sftp {
             old.stop_all();
         }
+        view.set_production(self.is_production(&view.session_id));
         self.sftp = Some(view);
+        self.sftp_hidden = false;
+    }
+
+    /// SFTP browser to dock on the right, unless hidden or absent.
+    pub fn sftp_visible(&self) -> bool {
+        self.sftp.is_some() && !self.sftp_hidden
+    }
+
+    /// Escape inside the SFTP browser closes its open form first.
+    pub fn cancel_sftp_form(&mut self) -> bool {
+        self.sftp.as_mut().is_some_and(SftpView::cancel_form)
+    }
+
+    pub fn show_sftp(&mut self) {
+        self.sftp_hidden = false;
+    }
+
+    /// Files button with the browser docked on the right: show or hide it.
+    pub fn toggle_sftp(&mut self) {
+        self.sftp_hidden = !self.sftp_hidden;
+    }
+
+    pub fn files_maximized(&self) -> bool {
+        self.files_maximized && self.sftp_visible()
+    }
+
+    /// Bottom file manager for the given room.
+    pub fn files_bottom(
+        &self,
+        window_id: Option<window::Id>,
+        width: f32,
+    ) -> Option<Element<'_, SessionsMessage>> {
+        self.sftp.as_ref().map(|sftp| {
+            sftp.view_bottom(window_id, width, self.files_maximized)
+                .map(SessionsMessage::Sftp)
+        })
+    }
+
+    /// Shows the file manager on one of its tabs.
+    pub fn show_files(&mut self, tab: super::sftp_view::FilesTab) {
+        self.sftp_hidden = false;
+        if let Some(sftp) = &mut self.sftp {
+            sftp.show_tab(tab);
+        }
+    }
+
+    pub fn has_sftp(&self) -> bool {
+        self.sftp.is_some()
+    }
+
+    pub fn sftp_view(
+        &self,
+        window_id: Option<window::Id>,
+        width: f32,
+    ) -> Option<Element<'_, SessionsMessage>> {
+        self.sftp
+            .as_ref()
+            .map(|sftp| sftp.view(window_id, width, true).map(SessionsMessage::Sftp))
+    }
+
+    /// Name of the SFTP server and its queued or running transfers.
+    pub fn sftp_activity(&self) -> Option<(&str, usize)> {
+        self.sftp
+            .as_ref()
+            .map(|v| (v.name.as_str(), v.pending_transfers()))
     }
 
     pub fn sftp_session(&self) -> Option<&str> {
@@ -437,6 +1216,7 @@ impl SessionsPanel {
     /// Whether an editor or confirmation is shown instead of the tree.
     pub fn is_busy(&self) -> bool {
         !matches!(self.mode, Mode::Browse)
+            || self.sftp.as_ref().is_some_and(SftpView::confirming_delete)
     }
 
     /// Focus target when an editor opens.
@@ -444,11 +1224,29 @@ impl SessionsPanel {
         Field::Name.id()
     }
 
-    /// Cancels an open editor or confirmation. Returns whether there was one.
+    /// Cancels an open editor or confirmation. Returns whether there was
+    /// one. An editor with unsaved changes asks first; cancelling that
+    /// question returns to the editor.
     pub fn cancel_pending(&mut self) -> bool {
-        let pending = !matches!(self.mode, Mode::Browse);
+        match &mut self.mode {
+            Mode::Browse => return false,
+            // Inner questions and forms close first.
+            Mode::Editing(editor) if editor.confirm_stop => {
+                editor.confirm_stop = false;
+                return true;
+            }
+            Mode::Editing(editor) if editor.tunnel_form.is_some() => {
+                editor.tunnel_form = None;
+                return true;
+            }
+            Mode::Editing(editor) if editor.dirty => {
+                editor.confirm_discard = !editor.confirm_discard;
+                return true;
+            }
+            _ => {}
+        }
         self.mode = Mode::Browse;
-        pending
+        true
     }
 
     fn open_specs(
@@ -471,31 +1269,227 @@ impl SessionsPanel {
         message: SessionsMessage,
     ) -> (Task<cosmic::Action<Message>>, Vec<Request>) {
         let task = match message {
-            SessionsMessage::ViewChoice(index) => {
-                if let Some(view) = VIEWS.get(index) {
-                    self.view = *view;
+            SessionsMessage::Select(section, id) => {
+                let now = std::time::Instant::now();
+                let double = self.last_click.as_ref().is_some_and(|(last, at)| {
+                    *last == id && now.duration_since(*at) < DOUBLE_CLICK
+                });
+                self.selected = Some(id.clone());
+                self.cursor = Some(Cursor {
+                    section,
+                    folder: false,
+                    id: id.clone(),
+                });
+                if double {
+                    self.last_click = None;
+                    self.tree_focus = false;
+                    let sessions = self.catalog.session(&id).cloned().into_iter().collect();
+                    return self.open_specs(sessions);
+                }
+                self.tree_focus = true;
+                self.last_click = Some((id, now));
+                Task::none()
+            }
+            SessionsMessage::Nav(nav) => return self.navigate(nav),
+            SessionsMessage::Scrolled(viewport) => {
+                self.viewport = (viewport.absolute_offset().y, viewport.bounds().height);
+                Task::none()
+            }
+            SessionsMessage::ToggleSection(section) => {
+                if !self.collapsed.remove(section) {
+                    self.collapsed.insert(section.to_string());
                 }
                 Task::none()
             }
             SessionsMessage::StartTunnels(id) => {
-                let Some(session) = self.catalog.session(&id) else {
+                // Listeners that other machines may reach need a yes first.
+                // A remote one always may: the server's GatewayPorts can widen
+                // a loopback request, and that cannot be checked from here.
+                let exposed = self
+                    .catalog
+                    .session(&id)
+                    .and_then(|s| Tunnel::parse_list(&s.tunnels).ok())
+                    .is_some_and(|list| list.iter().any(may_be_exposed));
+                if exposed {
+                    self.mode = Mode::ConfirmTunnels(id);
+                    return (Task::none(), Vec::new());
+                }
+                return (Task::none(), self.start_tunnels(id));
+            }
+            SessionsMessage::ConfirmTunnels => {
+                let Mode::ConfirmTunnels(id) = std::mem::replace(&mut self.mode, Mode::Browse)
+                else {
                     return (Task::none(), Vec::new());
                 };
-                let Protocol::Ssh(target) = &session.protocol else {
-                    return (Task::none(), Vec::new());
-                };
-                let request = Request::StartTunnels {
-                    session_id: id.clone(),
-                    name: session.name.clone(),
-                    target: target.clone(),
-                    credential: session.credential,
-                    tunnels: session.tunnels.clone(),
-                };
-                self.tunnel_status.insert(id, TunnelStatus::Starting);
-                return (Task::none(), vec![request]);
+                return (Task::none(), self.start_tunnels(id));
             }
             SessionsMessage::StopTunnels(id) => {
+                if !self
+                    .tunnel_status
+                    .get(&id)
+                    .is_some_and(TunnelStatus::active)
+                {
+                    return (Task::none(), Vec::new());
+                }
+                self.tunnel_status
+                    .insert(id.clone(), TunnelStatus::Stopping);
                 return (Task::none(), vec![Request::StopTunnels(id)]);
+            }
+            SessionsMessage::ManageTunnels(id) => {
+                self.set_view(View::Tunnels);
+                self.tunnel_collapsed.remove(&id);
+                Task::none()
+            }
+            SessionsMessage::TunnelFilter(text) => {
+                self.tunnel_filter = text;
+                Task::none()
+            }
+            SessionsMessage::ToggleTunnelGroup(id) => {
+                if !self.tunnel_collapsed.remove(&id) {
+                    self.tunnel_collapsed.insert(id);
+                }
+                Task::none()
+            }
+            SessionsMessage::ToggleTunnelDetails(id) => {
+                if !self.tunnel_details.remove(&id) {
+                    self.tunnel_details.insert(id);
+                }
+                Task::none()
+            }
+            SessionsMessage::PickTunnelSession => {
+                self.tunnel_pick = !self.tunnel_pick;
+                Task::none()
+            }
+            SessionsMessage::EditTunnels(id) => {
+                self.tunnel_pick = false;
+                self.start_editor(Some(id), false, None);
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.page = Page::Tunnels;
+                }
+                Task::none()
+            }
+            SessionsMessage::CopyText(text) => cosmic::iced::clipboard::write(text),
+            SessionsMessage::TunnelAdd => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.tunnel_form = Some(TunnelForm::new(Kind::Local));
+                    return (
+                        widget::text_input::focus(TunnelField::BindPort.id()),
+                        Vec::new(),
+                    );
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelEdit(index) => {
+                if let Mode::Editing(editor) = &mut self.mode
+                    && let Some(tunnel) = editor.tunnels.get(index)
+                {
+                    editor.tunnel_form = Some(TunnelForm::from_tunnel(index, tunnel));
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelRemove(index) => {
+                if let Mode::Editing(editor) = &mut self.mode
+                    && index < editor.tunnels.len()
+                {
+                    editor.tunnels.remove(index);
+                    editor.dirty = true;
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelKind(kind) => {
+                if let Mode::Editing(editor) = &mut self.mode
+                    && let Some(form) = &mut editor.tunnel_form
+                    && form.kind != kind
+                {
+                    // A new forwarding takes the suggestions of its kind; one
+                    // being changed keeps what was typed.
+                    if form.index.is_none() {
+                        *form = TunnelForm::new(kind);
+                    } else {
+                        form.kind = kind;
+                        if kind == Kind::Dynamic {
+                            form.host.clear();
+                            form.port.clear();
+                        }
+                    }
+                    form.error = None;
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelInput(field, value) => {
+                if let Mode::Editing(editor) = &mut self.mode
+                    && let Some(form) = &mut editor.tunnel_form
+                {
+                    match field {
+                        TunnelField::BindAddress => form.bind_address = value,
+                        TunnelField::BindPort => form.bind_port = value,
+                        TunnelField::Host => form.host = value,
+                        TunnelField::Port => form.port = value,
+                    }
+                    form.error = None;
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelApply => {
+                if let Mode::Editing(editor) = &mut self.mode
+                    && let Some(form) = &mut editor.tunnel_form
+                {
+                    let others: Vec<Tunnel> = editor
+                        .tunnels
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| Some(*i) != form.index)
+                        .map(|(_, t)| t.clone())
+                        .collect();
+                    match form.tunnel(&others) {
+                        Ok(tunnel) => {
+                            match form.index {
+                                Some(i) if i < editor.tunnels.len() => editor.tunnels[i] = tunnel,
+                                _ => editor.tunnels.push(tunnel),
+                            }
+                            editor.tunnel_form = None;
+                            editor.dirty = true;
+                        }
+                        Err((field, error)) => {
+                            form.error = Some((field, error));
+                            return (widget::text_input::focus(field.id()), Vec::new());
+                        }
+                    }
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelFormCancel => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.tunnel_form = None;
+                }
+                Task::none()
+            }
+            SessionsMessage::TunnelLegacyDiscard => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.tunnels_legacy = None;
+                    editor.dirty = true;
+                }
+                Task::none()
+            }
+            SessionsMessage::StopAndSave => {
+                let Mode::Editing(editor) = &mut self.mode else {
+                    return (Task::none(), Vec::new());
+                };
+                editor.confirm_stop = false;
+                editor.save_after_stop = true;
+                editor.saving = true;
+                let Some(id) = editor.id.clone() else {
+                    return (Task::none(), Vec::new());
+                };
+                self.tunnel_status
+                    .insert(id.clone(), TunnelStatus::Stopping);
+                return (Task::none(), vec![Request::StopTunnels(id)]);
+            }
+            SessionsMessage::KeepRunning => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.confirm_stop = false;
+                }
+                Task::none()
             }
             SessionsMessage::OpenSftp(id) => {
                 let Some(session) = self.catalog.session(&id) else {
@@ -504,6 +1498,14 @@ impl SessionsPanel {
                 let Protocol::Ssh(target) = &session.protocol else {
                     return (Task::none(), Vec::new());
                 };
+                // Switching servers would stop transfers to the current one.
+                if let Some(old) = &self.sftp
+                    && old.session_id != id
+                    && old.pending_transfers() > 0
+                {
+                    self.error = Some(fl!("sftp-busy", name = old.name.as_str()));
+                    return (Task::none(), Vec::new());
+                }
                 let mut requests = Vec::new();
                 if let Some(old) = self.sftp_session() {
                     requests.push(Request::CloseSftp(old.to_string()));
@@ -523,6 +1525,18 @@ impl SessionsPanel {
                 let (task, request) = view.update(message);
                 let requests = match request {
                     Some(SftpRequest::PickUpload) => vec![Request::Dialog(Purpose::SftpUpload)],
+                    Some(SftpRequest::PickDownloadDir) => {
+                        vec![Request::Dialog(Purpose::SftpDownloadDir)]
+                    }
+                    Some(SftpRequest::Hide) => {
+                        self.sftp_hidden = true;
+                        self.files_maximized = false;
+                        Vec::new()
+                    }
+                    Some(SftpRequest::ToggleMaximize) => {
+                        self.files_maximized = !self.files_maximized;
+                        Vec::new()
+                    }
                     Some(SftpRequest::Close) => {
                         let id = view.session_id.clone();
                         self.sftp = None;
@@ -582,7 +1596,19 @@ impl SessionsPanel {
                     Some(view) => view.upload(paths),
                     None => Task::none(),
                 },
+                (Purpose::SftpDownloadDir, Some(dir)) => match &mut self.sftp {
+                    Some(view) => view.download_to(dir),
+                    None => Task::none(),
+                },
                 (_, None) => Task::none(),
+                (Purpose::IdentityFile, Some(path)) => {
+                    if let Mode::Editing(editor) = &mut self.mode {
+                        editor.identity_file = path.display().to_string();
+                        editor.dirty = true;
+                        editor.error = None;
+                    }
+                    Task::none()
+                }
                 (Purpose::Export, Some(path)) => {
                     let json = interchange::export(&self.catalog);
                     cosmic::task::future(async move {
@@ -658,7 +1684,10 @@ impl SessionsPanel {
             }
             SessionsMessage::Mutated(Err(error)) => {
                 match &mut self.mode {
-                    Mode::Editing(editor) => editor.error = Some(error.to_string()),
+                    Mode::Editing(editor) => {
+                        editor.saving = false;
+                        editor.error = Some(error.to_string());
+                    }
                     _ => self.error = Some(error.to_string()),
                 }
                 Task::none()
@@ -669,6 +1698,12 @@ impl SessionsPanel {
                 Task::none()
             }
             SessionsMessage::ToggleFolder(id) => {
+                self.cursor = Some(Cursor {
+                    section: SECTION_ALL,
+                    folder: true,
+                    id: id.clone(),
+                });
+                self.tree_focus = true;
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
                 }
@@ -706,6 +1741,7 @@ impl SessionsPanel {
             }
             SessionsMessage::Field(field, value) => {
                 if let Mode::Editing(editor) = &mut self.mode {
+                    editor.dirty = true;
                     match field {
                         Field::Name => editor.name = value,
                         Field::Description => editor.description = value,
@@ -719,7 +1755,6 @@ impl SessionsPanel {
                         Field::ProxyJump => editor.proxy_jump = value,
                         Field::Keepalive => editor.keepalive = value,
                         Field::Timeout => editor.timeout = value,
-                        Field::Tunnels => editor.tunnels = value,
                     }
                     editor.error = None;
                 }
@@ -727,6 +1762,7 @@ impl SessionsPanel {
             }
             SessionsMessage::Favorite(value) => {
                 if let Mode::Editing(editor) = &mut self.mode {
+                    editor.dirty = true;
                     editor.favorite = value;
                 }
                 Task::none()
@@ -735,12 +1771,14 @@ impl SessionsPanel {
                 if let Mode::Editing(editor) = &mut self.mode
                     && index < editor.parents.len()
                 {
+                    editor.dirty = true;
                     editor.parent = index;
                 }
                 Task::none()
             }
             SessionsMessage::ProtocolChoice(index) => {
                 if let Mode::Editing(editor) = &mut self.mode {
+                    editor.dirty = true;
                     editor.ssh = index == 1;
                     editor.error = None;
                 }
@@ -750,12 +1788,14 @@ impl SessionsPanel {
                 if let Mode::Editing(editor) = &mut self.mode
                     && index < AuthMethod::ALL.len()
                 {
+                    editor.dirty = true;
                     editor.auth = index;
                 }
                 Task::none()
             }
             SessionsMessage::Secret(secret) => {
                 if let Mode::Editing(editor) = &mut self.mode {
+                    editor.dirty = true;
                     editor.secret = secret;
                     editor.error = None;
                 }
@@ -767,15 +1807,38 @@ impl SessionsPanel {
                 }
                 Task::none()
             }
-            SessionsMessage::RemoveSecret(remove) => {
+            SessionsMessage::SecretChoice(action) => {
                 if let Mode::Editing(editor) = &mut self.mode {
-                    editor.remove_secret = remove;
+                    editor.dirty = true;
+                    editor.secret_action = action;
+                    if action != SecretAction::Replace {
+                        editor.secret = SecUtf8::from("");
+                    }
                 }
                 Task::none()
             }
-            SessionsMessage::Save => self.save(),
+            SessionsMessage::Save => match &self.mode {
+                Mode::Editing(editor) if editor.saving => Task::none(),
+                _ => self.save(),
+            },
             SessionsMessage::Cancel => {
+                self.cancel_pending();
+                Task::none()
+            }
+            SessionsMessage::DiscardChanges => {
                 self.mode = Mode::Browse;
+                Task::none()
+            }
+            SessionsMessage::KeepEditing => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.confirm_discard = false;
+                }
+                Task::none()
+            }
+            SessionsMessage::EditorPage(page) => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.page = page;
+                }
                 Task::none()
             }
             SessionsMessage::Duplicate(id) => {
@@ -806,14 +1869,25 @@ impl SessionsPanel {
                 let Mode::Deleting { target, .. } = self.mode.clone() else {
                     return (Task::none(), Vec::new());
                 };
-                match target {
+                // Deleted sessions take their running tunnel groups with them.
+                let stops: Vec<Request> = self
+                    .running_groups(&target)
+                    .into_iter()
+                    .map(|id| {
+                        self.tunnel_status
+                            .insert(id.clone(), TunnelStatus::Stopping);
+                        Request::StopTunnels(id)
+                    })
+                    .collect();
+                let task = match target {
                     Target::Session(id) => {
                         self.mutate_and_forget_secrets(move |c| store::delete_session(c, &id))
                     }
                     Target::Folder(id) => {
                         self.mutate_and_forget_secrets(move |c| store::delete_folder(c, &id))
                     }
-                }
+                };
+                return (task, stops);
             }
             SessionsMessage::InputFocus => Task::none(),
             SessionsMessage::Surface(action) => {
@@ -870,7 +1944,8 @@ impl SessionsPanel {
             directory: String::new(),
             tags: String::new(),
             favorite: false,
-            ssh: false,
+            // Saved sessions are mostly remote; local terminals open from the tab bar.
+            ssh: !is_folder,
             host: String::new(),
             port: String::new(),
             user: String::new(),
@@ -879,15 +1954,23 @@ impl SessionsPanel {
             proxy_jump: String::new(),
             keepalive: String::new(),
             timeout: String::new(),
-            tunnels: String::new(),
+            tunnels: Vec::new(),
+            tunnels_legacy: None,
+            tunnel_form: None,
+            confirm_stop: false,
+            save_after_stop: false,
             secret: SecUtf8::from(""),
             secret_visible: false,
             has_secret: false,
-            remove_secret: false,
+            secret_action: SecretAction::Keep,
             parents,
             parent_labels,
             parent: selected,
             error: None,
+            page: Page::General,
+            dirty: false,
+            confirm_discard: false,
+            saving: false,
         };
         if let Some(s) = session {
             editor.is_folder = false;
@@ -898,7 +1981,11 @@ impl SessionsPanel {
             editor.tags = s.tags.join(", ");
             editor.favorite = s.favorite;
             editor.has_secret = s.credential;
-            editor.tunnels = s.tunnels;
+            match Tunnel::parse_list(&s.tunnels) {
+                Ok(list) => editor.tunnels = list,
+                Err(_) => editor.tunnels_legacy = Some(s.tunnels),
+            }
+            editor.ssh = false;
             if let Protocol::Ssh(t) = s.protocol {
                 editor.ssh = true;
                 editor.host = t.host;
@@ -936,15 +2023,37 @@ impl SessionsPanel {
         let protocol = if editor.ssh {
             match ssh_target(editor) {
                 Ok(target) => Protocol::Ssh(target),
-                Err(error) => {
+                Err((field, error)) => {
+                    // Show where the problem is, even from another category.
                     editor.error = Some(error);
-                    return Task::none();
+                    editor.page = field.page();
+                    return widget::text_input::focus(field.id());
                 }
             }
         } else {
             Protocol::Local
         };
-        let new_secret = editor.ssh && !editor.secret.unsecure().is_empty();
+        let tunnels = editor
+            .tunnels_legacy
+            .clone()
+            .unwrap_or_else(|| tunnels::canonical(&editor.tunnels));
+        // A running group keeps the settings it started with; changing them
+        // under it would make the view lie about what is listening.
+        if let Some(stored) = id.as_deref().and_then(|id| self.catalog.session(id))
+            && self
+                .tunnel_status
+                .get(&stored.id)
+                .is_some_and(TunnelStatus::active)
+            && (stored.protocol != protocol
+                || Tunnel::parse_list(&stored.tunnels)
+                    .map_or_else(|_| stored.tunnels.clone(), |l| tunnels::canonical(&l))
+                    != tunnels)
+        {
+            editor.confirm_stop = true;
+            return Task::none();
+        }
+        let replacing = !editor.has_secret || editor.secret_action == SecretAction::Replace;
+        let new_secret = editor.ssh && replacing && !editor.secret.unsecure().is_empty();
         if new_secret && !credentials::AVAILABLE {
             editor.error = Some(fl!("sessions-secret-unavailable"));
             return Task::none();
@@ -955,8 +2064,8 @@ impl SessionsPanel {
         }
         // An SSH session without a new secret keeps the stored one unless asked
         // to remove it; a local session never keeps one.
-        let drop_secret =
-            editor.has_secret && (!editor.ssh || (editor.remove_secret && !new_secret));
+        let drop_secret = editor.has_secret
+            && (!editor.ssh || (editor.secret_action == SecretAction::Remove && !new_secret));
         let secret = new_secret.then(|| editor.secret.clone());
         let draft = SessionDraft {
             folder_id: parent,
@@ -967,8 +2076,9 @@ impl SessionsPanel {
             working_directory: editor.directory.clone(),
             tags: vec![editor.tags.clone()],
             protocol,
-            tunnels: editor.tunnels.clone(),
+            tunnels,
         };
+        editor.saving = true;
         let store = self.store().clone();
         cosmic::task::future(async move {
             to_app(SessionsMessage::Mutated(
@@ -979,100 +2089,538 @@ impl SessionsPanel {
 
     // ---- view ----
 
-    pub fn view(&self, window_id: Option<window::Id>) -> Element<'_, SessionsMessage> {
+    /// `sftp_docked`: the SFTP browser is shown on the right of the window,
+    /// so the Files view only points to it.
+    pub fn view(
+        &self,
+        window_id: Option<window::Id>,
+        sftp_docked: bool,
+    ) -> Element<'_, SessionsMessage> {
         let spacing = cosmic::theme::active().cosmic().spacing;
-        let body: Element<'_, SessionsMessage> = match &self.mode {
-            Mode::Editing(editor) => self.editor_view(editor),
-            Mode::Deleting {
-                target,
-                label,
-                contents,
-            } => self.delete_view(target, label, *contents),
-            Mode::Browse => match (&self.sftp, self.view) {
-                (Some(sftp), _) => sftp.view(window_id).map(SessionsMessage::Sftp),
-                (None, View::Sessions) => self.browse_view(window_id),
-                (None, View::Tunnels) => self.tools(self.tunnels_view()),
-                (None, View::History) => self.tools(self.history_view()),
-                (None, View::Workspaces) => self.tools(self.workspaces_view()),
-                (None, View::Data) => self.tools(self.data_view()),
-            },
+        // Editors and confirmations are dialogs; the panel keeps its view.
+        let body: Element<'_, SessionsMessage> = {
+            match self.view {
+                View::Sessions => self.browse_view(window_id),
+                View::Files => match &self.sftp {
+                    Some(sftp) if sftp_docked => {
+                        self.tools(View::Files, Vec::new(), self.files_docked(sftp))
+                    }
+                    Some(sftp) => sftp
+                        .view(window_id, self.width, false)
+                        .map(SessionsMessage::Sftp),
+                    None => self.tools(View::Files, Vec::new(), self.files_empty()),
+                },
+                View::Tunnels => self.tunnels_view(window_id),
+                View::Broadcast => widget::Space::new().into(),
+                View::History => self.tools(View::History, Vec::new(), self.history_view()),
+                View::Workspaces => {
+                    self.tools(View::Workspaces, Vec::new(), self.workspaces_view())
+                }
+                View::Data => self.tools(View::Data, Vec::new(), self.data_view()),
+            }
         };
         widget::container(body)
-            .padding(spacing.space_xs)
-            .width(Length::Fixed(PANEL_WIDTH))
+            .padding([spacing.space_xs, spacing.space_xs, 0, spacing.space_xs])
+            .width(Length::Fill)
             .height(Length::Fill)
-            .class(cosmic::theme::Container::custom(
-                widget::nav_bar::nav_bar_style,
-            ))
             .into()
     }
 
-    fn view_picker(&self) -> Element<'_, SessionsMessage> {
-        let labels = vec![
-            fl!("sessions-title"),
-            fl!("tunnels-title"),
-            fl!("history-title"),
-            fl!("workspaces-title"),
-            fl!("data-title"),
-        ];
-        let selected = VIEWS.iter().position(|v| *v == self.view);
-        widget::dropdown(labels, selected, SessionsMessage::ViewChoice).into()
+    /// Title row of a panel view with its icon actions on the right.
+    fn header<'a>(
+        &self,
+        view: View,
+        actions: Vec<Element<'a, SessionsMessage>>,
+    ) -> Element<'a, SessionsMessage> {
+        let mut row = widget::row::with_capacity(actions.len() + 1)
+            .push(widget::text::heading(view.title()).width(Length::Fill))
+            .align_y(Alignment::Center)
+            .height(Length::Fixed(32.0));
+        for action in actions {
+            row = row.push(action);
+        }
+        row.into()
     }
 
-    /// Picker plus a scrollable body, for the views other than the tree.
-    fn tools<'a>(&'a self, body: Element<'a, SessionsMessage>) -> Element<'a, SessionsMessage> {
+    /// Header plus a scrollable body, for the views other than the tree.
+    fn tools<'a>(
+        &'a self,
+        view: View,
+        actions: Vec<Element<'a, SessionsMessage>>,
+        body: Element<'a, SessionsMessage>,
+    ) -> Element<'a, SessionsMessage> {
         let spacing = cosmic::theme::active().cosmic().spacing;
-        widget::column::with_capacity(3)
-            .push(self.view_picker())
+        widget::column::with_capacity(2)
+            .push(self.header(view, actions))
             .push(widget::scrollable(body).height(Length::Fill))
             .spacing(spacing.space_xs)
             .into()
     }
 
-    fn tunnels_view(&self) -> Element<'_, SessionsMessage> {
+    fn files_docked<'a>(&'a self, sftp: &'a SftpView) -> Element<'a, SessionsMessage> {
+        empty_state(
+            "folder-open-symbolic",
+            fl!("files-docked", name = sftp.name.as_str()),
+        )
+    }
+
+    fn files_empty(&self) -> Element<'_, SessionsMessage> {
+        empty_state("folder-remote-symbolic", fl!("files-empty"))
+    }
+
+    /// Tunnels view: every session with forwardings, grouped, with the
+    /// group's state and its start/stop control.
+    fn tunnels_view(&self, window_id: Option<window::Id>) -> Element<'_, SessionsMessage> {
         let spacing = cosmic::theme::active().cosmic().spacing;
-        let mut list = widget::column::with_capacity(8).spacing(spacing.space_xs);
-        let mut sessions: Vec<&Session> = self
+        let header = self.header(
+            View::Tunnels,
+            vec![icon_action(
+                "list-add-symbolic",
+                fl!("tunnels-add"),
+                SessionsMessage::PickTunnelSession,
+            )],
+        );
+        let mut groups: Vec<(&Session, Vec<Tunnel>, Option<&TunnelStatus>)> = self
             .catalog
             .sessions
             .iter()
             .filter(|s| matches!(s.protocol, Protocol::Ssh(_)) && !s.tunnels.is_empty())
+            .map(|s| {
+                (
+                    s,
+                    Tunnel::parse_list(&s.tunnels).unwrap_or_default(),
+                    self.tunnel_status.get(&s.id),
+                )
+            })
+            .collect();
+        // Running groups first, then the ones that need attention.
+        let rank = |status: Option<&TunnelStatus>| match status {
+            Some(s) if s.active() => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        groups.sort_by(|a, b| {
+            rank(a.2)
+                .cmp(&rank(b.2))
+                .then_with(|| super::name_order(&a.0.name, &b.0.name))
+        });
+
+        let mut column = widget::column::with_capacity(5)
+            .push(header)
+            .spacing(spacing.space_xs);
+        if self.tunnel_pick {
+            return column
+                .push(widget::scrollable(self.tunnel_picker()).height(Length::Fill))
+                .into();
+        }
+        if groups.is_empty() {
+            return column
+                .push(
+                    widget::column::with_capacity(3)
+                        .push(empty_state(
+                            View::Tunnels.icon(),
+                            format!(
+                                "{}\n{}",
+                                fl!("tunnels-empty-title"),
+                                fl!("tunnels-empty-body")
+                            ),
+                        ))
+                        .push(
+                            widget::button::suggested(fl!("tunnels-add"))
+                                .on_press(SessionsMessage::PickTunnelSession),
+                        )
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .into();
+        }
+
+        // Forwardings by state; transitions are counted too, so the parts
+        // always add up to what is configured.
+        let (mut running, mut changing, mut stopped, mut failed) = (0, 0, 0, 0);
+        for (_, list, status) in &groups {
+            match status {
+                Some(TunnelStatus::Running) => running += list.len(),
+                Some(TunnelStatus::Lost(_) | TunnelStatus::Failed(_)) => failed += list.len(),
+                Some(TunnelStatus::Starting | TunnelStatus::Stopping) => changing += list.len(),
+                None => stopped += list.len(),
+            }
+        }
+        let mut summary = fl!(
+            "tunnels-summary",
+            running = running,
+            stopped = stopped,
+            failed = failed
+        );
+        if changing > 0 {
+            summary = format!(
+                "{summary} · {}",
+                fl!("tunnels-summary-changing", count = changing)
+            );
+        }
+        column = column
+            .push(widget::text::caption(summary).class(cosmic::theme::Text::Color(muted_color())));
+        let mut search = widget::search_input(fl!("tunnels-search"), &self.tunnel_filter)
+            .on_input(SessionsMessage::TunnelFilter)
+            .on_focus(SessionsMessage::InputFocus);
+        // The clear button only appears once there is something to clear.
+        if !self.tunnel_filter.is_empty() {
+            search = search.on_clear(SessionsMessage::TunnelFilter(String::new()));
+        }
+        column = column.push(search);
+
+        let needle = self.tunnel_filter.trim().to_lowercase();
+        let mut list = widget::column::with_capacity(groups.len() + 1).spacing(spacing.space_s);
+        let mut shown = 0;
+        for (session, tunnels, status) in groups {
+            if !needle.is_empty()
+                && !session.name.to_lowercase().contains(&needle)
+                && !session.tunnels.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            shown += 1;
+            list = list.push(self.tunnel_group(session, tunnels, status, window_id));
+        }
+        if shown == 0 {
+            list = list.push(
+                widget::column::with_capacity(2)
+                    .push(empty_state(
+                        "edit-find-symbolic",
+                        format!(
+                            "{}\n{}",
+                            fl!("tunnels-no-match-title"),
+                            fl!("tunnels-no-match-body")
+                        ),
+                    ))
+                    .push(
+                        widget::button::standard(fl!("tunnels-clear-search"))
+                            .on_press(SessionsMessage::TunnelFilter(String::new())),
+                    )
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
+            );
+        }
+        column
+            .push(
+                widget::scrollable(list.padding(cosmic::iced::Padding::ZERO.right(10)))
+                    .height(Length::Fill),
+            )
+            .into()
+    }
+
+    /// SSH sessions to add forwardings to, from the add button.
+    fn tunnel_picker(&self) -> Element<'_, SessionsMessage> {
+        let mut sessions: Vec<&Session> = self
+            .catalog
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.protocol, Protocol::Ssh(_)))
             .collect();
         sessions.sort_by(|a, b| super::name_order(&a.name, &b.name));
-        if sessions.is_empty() {
-            list = list.push(widget::text::caption(fl!("tunnels-empty")));
-        }
+        let mut column = widget::column::with_capacity(sessions.len() + 2)
+            .push(
+                widget::text::caption(fl!("tunnels-pick-session"))
+                    .class(cosmic::theme::Text::Color(muted_color())),
+            )
+            .spacing(2);
+        let fit = self.fit(0, 40.0);
         for session in sessions {
-            let status = self.tunnel_status.get(&session.id);
-            let (label, running) = match status {
-                None => (fl!("tunnels-stopped"), false),
-                Some(TunnelStatus::Starting) => (fl!("tunnels-starting"), true),
-                Some(TunnelStatus::Running) => (fl!("tunnels-running"), true),
-                Some(TunnelStatus::Failed(error)) => {
-                    (fl!("tunnels-failed", error = error.as_str()), false)
-                }
-            };
-            let exposed = crate::connections::tunnels::Tunnel::parse_list(&session.tunnels)
-                .map(|list| list.iter().any(|t| !t.is_loopback()))
-                .unwrap_or(false);
-            let mut card = widget::column::with_capacity(5)
-                .push(widget::text::heading(session.name.clone()))
-                .push(widget::text::caption(session.tunnels.replace(", ", "\n")))
-                .push(widget::text::caption(label))
-                .spacing(2);
-            if exposed {
-                card = card.push(widget::text::caption(fl!("tunnels-exposed")));
+            let name = crate::design::truncate_middle(&session.name, fit)
+                .unwrap_or_else(|| session.name.clone());
+            let mut row = widget::row::with_capacity(3)
+                .push(muted_icon("network-server-symbolic"))
+                .push(widget::text::body(name).width(Length::Fill))
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if self.is_production(&session.id) {
+                row = row.push(production_badge());
             }
-            card = card.push(if running {
-                widget::button::standard(fl!("tunnels-stop"))
-                    .on_press(SessionsMessage::StopTunnels(session.id.clone()))
-            } else {
-                widget::button::suggested(fl!("tunnels-start"))
-                    .on_press(SessionsMessage::StartTunnels(session.id.clone()))
-            });
-            list = list.push(card);
+            column = column.push(
+                widget::button::custom(row)
+                    .on_press(SessionsMessage::EditTunnels(session.id.clone()))
+                    .class(crate::design::list_row(false))
+                    .padding([4, 8])
+                    .width(Length::Fill),
+            );
         }
-        list.into()
+        column = column
+            .push(widget::button::text(fl!("cancel")).on_press(SessionsMessage::PickTunnelSession));
+        column.into()
+    }
+
+    /// One session's forwardings: they start and stop together, since one
+    /// `ssh` process carries them all.
+    fn tunnel_group<'a>(
+        &'a self,
+        session: &'a Session,
+        tunnels: Vec<Tunnel>,
+        status: Option<&'a TunnelStatus>,
+        window_id: Option<window::Id>,
+    ) -> Element<'a, SessionsMessage> {
+        let id = session.id.clone();
+        let collapsed = self.tunnel_collapsed.contains(&id);
+        let (state, color) = match status {
+            None => (fl!("tunnels-stopped"), muted_color()),
+            Some(TunnelStatus::Starting) => {
+                (fl!("tunnels-starting"), crate::design::warning_text())
+            }
+            Some(TunnelStatus::Running) => (fl!("tunnels-running"), crate::design::success_text()),
+            Some(TunnelStatus::Stopping) => (fl!("tunnels-stopping"), muted_color()),
+            Some(TunnelStatus::Lost(_)) => (fl!("tunnels-lost"), crate::design::warning_text()),
+            Some(TunnelStatus::Failed(_)) => (fl!("tunnels-failed"), crate::design::error_text()),
+        };
+        let (action_icon, action_label, action) = match status {
+            Some(TunnelStatus::Starting) => (
+                "process-stop-symbolic",
+                fl!("tunnels-cancel"),
+                Some(SessionsMessage::StopTunnels(id.clone())),
+            ),
+            Some(TunnelStatus::Running) => (
+                "media-playback-stop-symbolic",
+                fl!("tunnels-stop"),
+                Some(SessionsMessage::StopTunnels(id.clone())),
+            ),
+            Some(TunnelStatus::Stopping) => (
+                "media-playback-stop-symbolic",
+                fl!("tunnels-stopping"),
+                None,
+            ),
+            Some(TunnelStatus::Lost(_)) => (
+                "view-refresh-symbolic",
+                fl!("tunnels-reconnect"),
+                Some(SessionsMessage::StartTunnels(id.clone())),
+            ),
+            Some(TunnelStatus::Failed(_)) => (
+                "view-refresh-symbolic",
+                fl!("tunnels-retry"),
+                Some(SessionsMessage::StartTunnels(id.clone())),
+            ),
+            None => (
+                "media-playback-start-symbolic",
+                fl!("tunnels-start"),
+                Some(SessionsMessage::StartTunnels(id.clone())),
+            ),
+        };
+        // Name, badge and count never overlap: the name takes what the fixed
+        // parts leave (chevron, icon, PROD, count, paddings ≈ 128 px), and
+        // the action sits on the state line below it.
+        let production = self.is_production(&id);
+        // Below 230 px "PROD" becomes "P", like in the session tree.
+        let short = self.width < 230.0;
+        let fixed = match (production, short) {
+            (false, _) => 88.0,
+            (true, true) => 108.0,
+            (true, false) => 128.0,
+        };
+        let fit = (((self.width - 24.0 - fixed) / 8.4).floor() as usize).max(6);
+        let name = crate::design::truncate_middle(&session.name, fit);
+        let truncated = name.is_some();
+        let name = name.unwrap_or_else(|| session.name.clone());
+        let mut title = widget::row::with_capacity(5)
+            .push(muted_icon("network-server-symbolic"))
+            .push(
+                widget::container(
+                    widget::text::heading(name)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            )
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if production {
+            title = title.push(
+                widget::container(
+                    widget::text::caption_heading(if short {
+                        fl!("sessions-production-badge-short")
+                    } else {
+                        fl!("sessions-production-badge")
+                    })
+                    .size(10),
+                )
+                .padding([0, 5])
+                .class(cosmic::theme::Container::custom(crate::design::badge_style)),
+            );
+        }
+        title = title.push(
+            widget::text::caption(tunnels.len().to_string())
+                .class(cosmic::theme::Text::Color(muted_color())),
+        );
+        let title: Element<'a, SessionsMessage> = widget::tooltip(
+            title,
+            widget::text::caption(if truncated {
+                format!(
+                    "{}\n{}",
+                    session.name,
+                    fl!("tunnels-count", count = tunnels.len())
+                )
+            } else {
+                fl!("tunnels-count", count = tunnels.len())
+            }),
+            widget::tooltip::Position::Bottom,
+        )
+        .into();
+        let head = widget::button::custom(
+            widget::row::with_capacity(2)
+                .push(muted_icon(chevron(!collapsed)))
+                .push(widget::container(title).width(Length::Fill))
+                .spacing(4)
+                .align_y(Alignment::Center),
+        )
+        .on_press(SessionsMessage::ToggleTunnelGroup(id.clone()))
+        .class(crate::design::list_row(false))
+        .padding([6, 4])
+        .width(Length::Fill);
+
+        let mut menu: Vec<MenuEntry> = vec![Some((
+            action_icon,
+            action_label.clone(),
+            action
+                .clone()
+                .unwrap_or(SessionsMessage::ManageTunnels(id.clone())),
+        ))];
+        menu.push(Some((
+            "edit-symbolic",
+            fl!("tunnels-edit"),
+            SessionsMessage::EditTunnels(id.clone()),
+        )));
+        menu.push(Some((
+            "edit-copy-symbolic",
+            fl!("tunnels-copy-config"),
+            SessionsMessage::CopyText(session.tunnels.clone()),
+        )));
+        if status.and_then(TunnelStatus::error).is_some() {
+            menu.push(Some((
+                "dialog-information-symbolic",
+                fl!("tunnels-details"),
+                SessionsMessage::ToggleTunnelDetails(id.clone()),
+            )));
+        }
+        // State line under the name: the group's state and its one action.
+        // After a failure the notice below carries the actions instead.
+        let mut state_row = widget::row::with_capacity(4)
+            .push(widget::text::caption("●").class(cosmic::theme::Text::Color(color)))
+            .push(
+                widget::text::caption(state)
+                    .class(cosmic::theme::Text::Color(color))
+                    .width(Length::Fill),
+            )
+            .height(Length::Fixed(28.0))
+            .spacing(6)
+            .padding([0, 0, 0, 24])
+            .align_y(Alignment::Center);
+        if status.and_then(TunnelStatus::error).is_none() {
+            let mut action_button =
+                widget::button::icon(widget::icon::from_name(action_icon).size(16)).padding(6);
+            if let Some(action) = action {
+                action_button = action_button.on_press(action);
+            }
+            state_row = state_row.push(widget::tooltip(
+                action_button,
+                widget::text::caption(action_label),
+                widget::tooltip::Position::Bottom,
+            ));
+        }
+
+        let mut group = widget::column::with_capacity(tunnels.len() + 4)
+            .push(with_menu(
+                head.into(),
+                menu,
+                window_id,
+                SessionsMessage::Surface,
+            ))
+            .push(state_row)
+            .spacing(4);
+        if let Some(error) = status.and_then(TunnelStatus::error) {
+            let lost = matches!(status, Some(TunnelStatus::Lost(_)));
+            group = group.push(self.tunnel_error(&id, error, lost));
+        }
+        if !collapsed {
+            for tunnel in &tunnels {
+                group = group.push(tunnel_card(tunnel, self.width < 230.0));
+            }
+        }
+        group.into()
+    }
+
+    /// What went wrong, OpenSSH's own words on request, and the way out.
+    fn tunnel_error<'a>(
+        &'a self,
+        id: &str,
+        error: &'a TunnelError,
+        lost: bool,
+    ) -> Element<'a, SessionsMessage> {
+        let open = self.tunnel_details.contains(id);
+        // Amber for a connection that dropped, red for one that never came up.
+        let color = if lost {
+            crate::design::warning_text()
+        } else {
+            crate::design::error_text()
+        };
+        let mut column = widget::column::with_capacity(4)
+            .push(
+                widget::text::body(error.summary.clone()).class(cosmic::theme::Text::Color(color)),
+            )
+            .spacing(6);
+        if !error.details.is_empty() {
+            column = column.push(
+                widget::button::text(if open {
+                    fl!("tunnels-details-hide")
+                } else {
+                    fl!("tunnels-details")
+                })
+                .on_press(SessionsMessage::ToggleTunnelDetails(id.to_string()))
+                .padding([2, 0]),
+            );
+            if open {
+                column = column.push(
+                    widget::column::with_capacity(2)
+                        .push(
+                            widget::text::monotext(error.details.clone())
+                                .size(12)
+                                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+                        )
+                        .push(
+                            widget::button::text(fl!("tunnels-copy-details"))
+                                .on_press(SessionsMessage::CopyText(error.details.clone()))
+                                .padding([2, 0]),
+                        )
+                        .spacing(4),
+                );
+            }
+        }
+        // Recovery first; wraps instead of clipping in a narrow panel.
+        let label = if lost {
+            fl!("tunnels-reconnect")
+        } else {
+            fl!("tunnels-retry")
+        };
+        // A filled button does not fit a narrow panel without wrapping.
+        let retry = if self.width < 230.0 {
+            widget::button::text(label).padding([4, 0])
+        } else {
+            widget::button::standard(label)
+        };
+        column = column.push(
+            widget::flex_row(vec![
+                retry
+                    .on_press(SessionsMessage::StartTunnels(id.to_string()))
+                    .into(),
+                widget::button::text(fl!("tunnels-edit"))
+                    .on_press(SessionsMessage::EditTunnels(id.to_string()))
+                    .into(),
+            ])
+            .row_spacing(6)
+            .column_spacing(8),
+        );
+        widget::container(column)
+            .padding(8)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(
+                crate::design::notice_style(lost),
+            ))
+            .into()
     }
 
     fn history_view(&self) -> Element<'_, SessionsMessage> {
@@ -1204,25 +2752,26 @@ impl SessionsPanel {
 
     fn browse_view(&self, window_id: Option<window::Id>) -> Element<'_, SessionsMessage> {
         let spacing = cosmic::theme::active().cosmic().spacing;
-        let header = widget::row::with_capacity(3)
-            .push(widget::text::heading(fl!("sessions-title")).width(Length::Fill))
-            .push(
-                widget::button::text(fl!("sessions-new-session"))
-                    .on_press(SessionsMessage::NewSession(None)),
-            )
-            .push(
-                widget::button::text(fl!("sessions-new-folder"))
-                    .on_press(SessionsMessage::NewFolder(None)),
-            )
-            .align_y(Alignment::Center)
-            .spacing(0);
-
-        let search = widget::search_input(fl!("sessions-search"), &self.filter)
+        let actions = vec![
+            icon_action(
+                "document-new-symbolic",
+                fl!("sessions-new-session-tooltip"),
+                SessionsMessage::NewSession(self.selected_folder()),
+            ),
+            icon_action(
+                "folder-new-symbolic",
+                fl!("sessions-new-folder-tooltip"),
+                SessionsMessage::NewFolder(self.selected_folder()),
+            ),
+        ];
+        let mut search = widget::search_input(fl!("sessions-search"), &self.filter)
             .on_input(SessionsMessage::Filter)
-            .on_clear(SessionsMessage::Filter(String::new()))
             .on_focus(SessionsMessage::InputFocus);
+        if !self.filter.is_empty() {
+            search = search.on_clear(SessionsMessage::Filter(String::new()));
+        }
 
-        let mut list = widget::column::with_capacity(16).spacing(2);
+        let mut list = widget::column::with_capacity(16).spacing(1);
         let filtering = !self.filter.trim().is_empty();
 
         if !self.loaded && self.error.is_none() {
@@ -1232,193 +2781,540 @@ impl SessionsPanel {
             list = list.push(widget::text::caption(error.clone()));
         }
 
-        if !filtering {
+        let sections = !filtering && (!self.favorites.is_empty() || !self.recent.is_empty());
+        if sections {
             if !self.favorites.is_empty() {
-                list = list.push(widget::text::caption(fl!("sessions-favorites")));
-                for (id, name) in &self.favorites {
-                    list = list.push(self.session_row(id, name, true, 0, false, window_id));
+                list = list.push(self.section(
+                    SECTION_FAVORITES,
+                    fl!("sessions-favorites"),
+                    self.favorites.len(),
+                ));
+                if !self.collapsed.contains(SECTION_FAVORITES) {
+                    for (id, name) in &self.favorites {
+                        list = list.push(self.session_row(
+                            SECTION_FAVORITES,
+                            id,
+                            name,
+                            false,
+                            0,
+                            window_id,
+                        ));
+                    }
                 }
             }
             if !self.recent.is_empty() {
-                list = list.push(widget::text::caption(fl!("sessions-recent")));
-                for (id, name, favorite) in &self.recent {
-                    list = list.push(self.session_row(id, name, *favorite, 0, true, window_id));
+                list = list.push(self.section(
+                    SECTION_RECENT,
+                    fl!("sessions-recent"),
+                    self.recent.len(),
+                ));
+                if !self.collapsed.contains(SECTION_RECENT) {
+                    for (id, name, _) in &self.recent {
+                        list = list.push(self.session_row(
+                            SECTION_RECENT,
+                            id,
+                            name,
+                            false,
+                            0,
+                            window_id,
+                        ));
+                    }
                 }
             }
-            if !self.favorites.is_empty() || !self.recent.is_empty() {
-                list = list.push(widget::text::caption(fl!("sessions-all")));
-            }
+            list = list.push(self.section(
+                SECTION_ALL,
+                fl!("sessions-all"),
+                self.catalog.sessions.len(),
+            ));
         }
 
         let rows = &self.rows;
         if rows.is_empty() && self.loaded {
-            list = list.push(widget::text::caption(if filtering {
-                fl!("sessions-no-match")
+            list = list.push(if filtering {
+                Element::from(widget::text::caption(fl!("sessions-no-match")))
             } else {
-                fl!("sessions-empty")
-            }));
+                empty_state("network-server-symbolic", fl!("sessions-empty"))
+            });
         }
-        for row in rows {
-            match row.clone() {
-                Row::Folder {
-                    id,
-                    depth,
-                    name,
-                    expanded,
-                    sessions,
-                } => {
-                    let glyph = if expanded { "\u{25BE}" } else { "\u{25B8}" };
-                    let label = format!("{glyph}  {name}  ({sessions})");
-                    let menu = vec![
-                        (
-                            fl!("sessions-new-session"),
-                            SessionsMessage::NewSession(Some(id.clone())),
-                        ),
-                        (
-                            fl!("sessions-new-folder"),
-                            SessionsMessage::NewFolder(Some(id.clone())),
-                        ),
-                        (
-                            fl!("sessions-open-all"),
-                            SessionsMessage::OpenFolder(id.clone()),
-                        ),
-                        (
-                            fl!("sessions-edit"),
-                            SessionsMessage::EditFolder(id.clone()),
-                        ),
-                        (
-                            fl!("sessions-delete"),
-                            SessionsMessage::AskDelete(Target::Folder(id.clone())),
-                        ),
-                    ];
-                    list = list.push(self.item(
-                        label,
+        if !sections || !self.collapsed.contains(SECTION_ALL) {
+            for row in rows {
+                match row.clone() {
+                    Row::Folder {
+                        id,
                         depth,
-                        SessionsMessage::ToggleFolder(id),
-                        menu,
-                        window_id,
-                    ));
-                }
-                Row::Session {
-                    id,
-                    depth,
-                    name,
-                    favorite,
-                } => {
-                    list =
-                        list.push(self.session_row(&id, &name, favorite, depth, true, window_id));
+                        name,
+                        expanded,
+                        sessions,
+                    } => {
+                        list = list
+                            .push(self.folder_row(id, depth, name, expanded, sessions, window_id))
+                    }
+                    Row::Session {
+                        id,
+                        depth,
+                        name,
+                        favorite,
+                    } => {
+                        list = list.push(self.session_row(
+                            SECTION_ALL,
+                            &id,
+                            &name,
+                            favorite,
+                            depth,
+                            window_id,
+                        ));
+                    }
                 }
             }
         }
 
-        widget::column::with_capacity(4)
-            .push(self.view_picker())
-            .push(header)
+        widget::column::with_capacity(3)
+            .push(self.header(View::Sessions, actions))
             .push(search)
-            .push(widget::scrollable(list).height(Length::Fill))
+            // Room on the right so the overlay scrollbar never covers counts.
+            .push(
+                widget::scrollable(list.padding([0, 10, 0, 0]))
+                    .id(widget::Id::new(TREE_ID))
+                    .on_scroll(SessionsMessage::Scrolled)
+                    .height(Length::Fill),
+            )
             .spacing(spacing.space_xs)
             .into()
     }
 
+    /// Folder of the selected session, as the default parent for new items.
+    fn selected_folder(&self) -> Option<String> {
+        self.selected
+            .as_deref()
+            .and_then(|id| self.catalog.session(id))
+            .and_then(|s| s.folder_id.clone())
+    }
+
+    /// Collapsible section header: chevron, small caps label and count.
+    fn section(
+        &self,
+        key: &'static str,
+        label: String,
+        count: usize,
+    ) -> Element<'_, SessionsMessage> {
+        let collapsed = self.collapsed.contains(key);
+        let row = widget::row::with_capacity(3)
+            .push(
+                widget::icon::from_name(chevron(!collapsed))
+                    .size(12)
+                    .icon()
+                    .opacity(0.7),
+            )
+            .push(
+                widget::text::caption_heading(label.to_uppercase())
+                    .class(cosmic::theme::Text::Color(muted_color()))
+                    .width(Length::Fill),
+            )
+            .push(
+                widget::text::caption(count.to_string())
+                    .class(cosmic::theme::Text::Color(muted_color())),
+            )
+            .spacing(6)
+            .align_y(Alignment::Center);
+        widget::button::custom(row)
+            .on_press(SessionsMessage::ToggleSection(key))
+            .class(crate::design::list_row(false))
+            .padding([6, 6, 2, 6])
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// Characters that fit next to the icons at this depth with `trailing`
+    /// pixels of badges. Approximate (no text measuring API is used): the UI
+    /// font averages under 8 px per character at 14 px.
+    fn fit(&self, depth: usize, trailing: f32) -> usize {
+        // Panel and row padding, chevron and type icons with their spacing.
+        let used = 26.0 + 12.0 + self.indent() * depth as f32 + 16.0 + 16.0 + 12.0 + trailing;
+        (((self.width - used) / 8.8).floor() as usize).max(4)
+    }
+
+    /// Indentation per tree level: narrower panels indent less so deep
+    /// trees keep room for names.
+    fn indent(&self) -> f32 {
+        if self.width < 230.0 {
+            8.0
+        } else if self.width < 280.0 {
+            10.0
+        } else {
+            12.0
+        }
+    }
+
+    fn folder_row(
+        &self,
+        id: String,
+        depth: usize,
+        name: String,
+        expanded: bool,
+        sessions: usize,
+        window_id: Option<window::Id>,
+    ) -> Element<'_, SessionsMessage> {
+        let menu = vec![
+            Some((
+                "media-playback-start-symbolic",
+                fl!("sessions-open-all"),
+                SessionsMessage::OpenFolder(id.clone()),
+            )),
+            None,
+            Some((
+                "document-new-symbolic",
+                fl!("sessions-new-session"),
+                SessionsMessage::NewSession(Some(id.clone())),
+            )),
+            Some((
+                "folder-new-symbolic",
+                fl!("sessions-new-folder"),
+                SessionsMessage::NewFolder(Some(id.clone())),
+            )),
+            Some((
+                "edit-symbolic",
+                fl!("sessions-edit"),
+                SessionsMessage::EditFolder(id.clone()),
+            )),
+            None,
+            Some((
+                "edit-delete-symbolic",
+                fl!("sessions-delete"),
+                SessionsMessage::AskDelete(Target::Folder(id.clone())),
+            )),
+        ];
+        let count = sessions.to_string();
+        let shown =
+            crate::design::truncate_middle(&name, self.fit(depth, 6.0 + 8.0 * count.len() as f32));
+        let content = widget::row::with_capacity(5)
+            .push(muted_icon(chevron(expanded)))
+            .push(muted_icon(if expanded {
+                "folder-open-symbolic"
+            } else {
+                "folder-symbolic"
+            }))
+            .push(name_label(
+                shown.clone().unwrap_or_else(|| name.clone()),
+                false,
+            ))
+            .push(widget::text::caption(count))
+            .spacing(6)
+            .align_y(Alignment::Center);
+        self.item(
+            content.into(),
+            shown.map(|_| name),
+            depth,
+            self.is_cursor(SECTION_ALL, true, &id),
+            SessionsMessage::ToggleFolder(id.clone()),
+            menu,
+            window_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn session_row(
         &self,
+        section: &'static str,
         id: &str,
         name: &str,
         favorite: bool,
         depth: usize,
-        show_star: bool,
         window_id: Option<window::Id>,
     ) -> Element<'_, SessionsMessage> {
-        let star = if favorite && show_star {
-            "\u{2605} "
+        let session = self.catalog.session(id);
+        let ssh = session.is_some_and(|s| matches!(s.protocol, Protocol::Ssh(_)));
+        let production = self.is_production(id);
+        let tunnels = matches!(self.tunnel_status.get(id), Some(TunnelStatus::Running));
+        let connected = self.connected.contains(id);
+
+        // Badges carry text or a tooltip, so state never depends on color alone.
+        let mut trailing: Vec<Element<'_, SessionsMessage>> = Vec::new();
+        let mut trailing_width = 0.0;
+        if favorite {
+            trailing.push(widget::icon::from_name("starred-symbolic").size(12).into());
+            trailing_width += 18.0;
+        }
+        // Explained in the row's tooltip: a tooltip of its own would show
+        // next to the row's one.
+        if tunnels {
+            trailing.push(
+                widget::icon::from_name(View::Tunnels.icon())
+                    .size(14)
+                    .into(),
+            );
+            trailing_width += 20.0;
+        }
+        // The connection dot has a fixed column so badges line up.
+        // Widths include the 6 px row spacing before each item.
+        const DOT: f32 = 14.0;
+        const PROD_FULL: f32 = 48.0;
+        const PROD_SHORT: f32 = 26.0;
+        if production {
+            // "PROD" unless it would leave the name too little room; "P"
+            // keeps the marker textual either way.
+            let short = self.fit(depth, trailing_width + PROD_FULL + DOT) < 10
+                && name.chars().count() > self.fit(depth, trailing_width + PROD_FULL + DOT);
+            trailing.push(
+                widget::container(
+                    widget::text::caption_heading(if short {
+                        fl!("sessions-production-badge-short")
+                    } else {
+                        fl!("sessions-production-badge")
+                    })
+                    .size(10),
+                )
+                .padding([0, 5])
+                .class(cosmic::theme::Container::custom(crate::design::badge_style))
+                .into(),
+            );
+            trailing_width += if short { PROD_SHORT } else { PROD_FULL };
+        }
+        let dot: Element<'_, SessionsMessage> = if connected {
+            widget::container(widget::Space::new().width(8).height(8))
+                .class(cosmic::theme::Container::custom(crate::design::dot_style))
+                .into()
         } else {
-            ""
+            widget::Space::new().width(8).height(8).into()
         };
-        // Markers are text, so state never depends on color alone.
-        let mut label = format!("{star}{name}");
-        if self.is_production(id) {
-            label.push_str(" · ");
-            label.push_str(&fl!("sessions-production-marker"));
+        trailing.push(dot);
+        trailing_width += DOT;
+
+        let shown = crate::design::truncate_middle(name, self.fit(depth, trailing_width));
+        let selected = self.is_cursor(section, false, id);
+        let mut content = widget::row::with_capacity(4 + trailing.len())
+            .push(widget::Space::new().width(16).height(16))
+            .push(muted_icon(if ssh {
+                "network-server-symbolic"
+            } else {
+                "utilities-terminal-symbolic"
+            }))
+            .push(name_label(
+                shown.clone().unwrap_or_else(|| name.to_string()),
+                selected,
+            ))
+            .spacing(6)
+            .align_y(Alignment::Center);
+        for badge in trailing {
+            content = content.push(badge);
         }
-        if matches!(self.tunnel_status.get(id), Some(TunnelStatus::Running)) {
-            label.push_str(" · ");
-            label.push_str(&fl!("sessions-tunnels-marker"));
-        }
+
         let id = id.to_string();
-        let mut menu = vec![(fl!("sessions-open"), SessionsMessage::Open(id.clone()))];
-        if let Some(session) = self.catalog.session(&id)
-            && matches!(session.protocol, Protocol::Ssh(_))
-        {
-            menu.push((fl!("sftp-open"), SessionsMessage::OpenSftp(id.clone())));
-            if !session.tunnels.is_empty() {
-                menu.push(match self.tunnel_status.get(&id) {
-                    Some(TunnelStatus::Starting | TunnelStatus::Running) => (
-                        fl!("tunnels-stop"),
-                        SessionsMessage::StopTunnels(id.clone()),
-                    ),
-                    _ => (
-                        fl!("tunnels-start"),
-                        SessionsMessage::StartTunnels(id.clone()),
-                    ),
-                });
+        // Connection actions, organisation, then the destructive one apart.
+        let mut menu = vec![Some((
+            "media-playback-start-symbolic",
+            fl!("sessions-open"),
+            SessionsMessage::Open(id.clone()),
+        ))];
+        if ssh {
+            menu.push(Some((
+                "folder-open-symbolic",
+                fl!("sftp-open"),
+                SessionsMessage::OpenSftp(id.clone()),
+            )));
+            if session.is_some_and(|s| !s.tunnels.is_empty()) {
+                menu.push(Some(
+                    if self
+                        .tunnel_status
+                        .get(&id)
+                        .is_some_and(TunnelStatus::active)
+                    {
+                        (
+                            "media-playback-stop-symbolic",
+                            fl!("tunnels-stop"),
+                            SessionsMessage::StopTunnels(id.clone()),
+                        )
+                    } else {
+                        (
+                            "media-playback-start-symbolic",
+                            fl!("tunnels-start"),
+                            SessionsMessage::StartTunnels(id.clone()),
+                        )
+                    },
+                ));
             }
+            menu.push(Some((
+                View::Tunnels.icon(),
+                fl!("tunnels-manage"),
+                if session.is_some_and(|s| !s.tunnels.is_empty()) {
+                    SessionsMessage::ManageTunnels(id.clone())
+                } else {
+                    SessionsMessage::EditTunnels(id.clone())
+                },
+            )));
         }
+        let is_favorite = session.is_some_and(|s| s.favorite);
         menu.extend([
-            (
-                if favorite {
+            None,
+            Some((
+                if is_favorite {
+                    "non-starred-symbolic"
+                } else {
+                    "starred-symbolic"
+                },
+                if is_favorite {
                     fl!("sessions-unfavorite")
                 } else {
                     fl!("sessions-favorite")
                 },
                 SessionsMessage::ToggleFavorite(id.clone()),
-            ),
-            (
+            )),
+            Some((
+                "edit-symbolic",
                 fl!("sessions-edit"),
                 SessionsMessage::EditSession(id.clone()),
-            ),
-            (
+            )),
+            Some((
+                "edit-copy-symbolic",
                 fl!("sessions-duplicate"),
                 SessionsMessage::Duplicate(id.clone()),
-            ),
-            (
+            )),
+            None,
+            Some((
+                "edit-delete-symbolic",
                 fl!("sessions-delete"),
                 SessionsMessage::AskDelete(Target::Session(id.clone())),
-            ),
+            )),
         ]);
-        self.item(label, depth, SessionsMessage::Open(id), menu, window_id)
+        // Full name, environment and folder: also for names that fit, since
+        // the badges are abbreviated.
+        let details = session.map(|s| {
+            let mut text = s.name.clone();
+            if production {
+                text.push_str(" · ");
+                text.push_str(&fl!("sessions-production-marker"));
+            }
+            let path = self.catalog.folder_path(s.folder_id.as_deref());
+            if !path.is_empty() {
+                text.push('\n');
+                text.push_str(&path);
+            }
+            if connected {
+                text.push('\n');
+                text.push_str(&fl!("sessions-connected-marker"));
+            }
+            if tunnels {
+                let count = Tunnel::parse_list(&s.tunnels).map_or(0, |l| l.len());
+                text.push('\n');
+                text.push_str(&fl!("tunnels-tree-marker", count = count));
+            }
+            text
+        });
+        let _ = shown;
+        self.item(
+            content.into(),
+            details,
+            depth,
+            selected,
+            SessionsMessage::Select(section, id),
+            menu,
+            window_id,
+        )
     }
 
-    fn item(
-        &self,
-        label: String,
+    #[allow(clippy::too_many_arguments)]
+    fn item<'a>(
+        &'a self,
+        content: Element<'a, SessionsMessage>,
+        full_name: Option<String>,
         depth: usize,
+        selected: bool,
         on_press: SessionsMessage,
-        menu: Vec<(String, SessionsMessage)>,
+        menu: Vec<MenuEntry>,
         window_id: Option<window::Id>,
-    ) -> Element<'_, SessionsMessage> {
-        let button = widget::button::custom(widget::text::body(label))
+    ) -> Element<'a, SessionsMessage> {
+        let spacing = cosmic::theme::active().cosmic().spacing;
+        let button = widget::button::custom(content)
             .on_press(on_press)
-            .class(style::Button::MenuItem)
-            .padding([4, 8 + 14 * depth as u16])
+            .class(crate::design::list_row(selected))
+            // 24 / 28 / 34 px rows in compact / standard / spacious density.
+            .padding([
+                (spacing.space_xxs / 2).saturating_sub(1),
+                8,
+                (spacing.space_xxs / 2).saturating_sub(1),
+                4 + self.indent() as u16 * depth as u16,
+            ])
             .width(Length::Fill);
+        // Truncated names show in full on hover.
+        let button: Element<'a, SessionsMessage> = match full_name {
+            Some(name) => widget::tooltip(
+                button,
+                widget::text::body(name),
+                widget::tooltip::Position::Right,
+            )
+            .into(),
+            None => button.into(),
+        };
+        with_menu(button, menu, window_id, SessionsMessage::Surface)
+    }
+}
+
+/// `content` with a right-click menu; `None` entries are separators.
+pub fn with_menu<'a, M: Clone + 'static>(
+    content: Element<'a, M>,
+    menu: Vec<MenuEntry<M>>,
+    window_id: Option<window::Id>,
+    surface: fn(cosmic::surface::Action<M>) -> M,
+) -> Element<'a, M> {
+    let button = content;
+    {
+        let last = menu.len().saturating_sub(1);
         let items = menu
             .into_iter()
-            .map(|(label, message)| {
-                widget::menu::Tree::new(Element::from(
-                    widget::menu::menu_button(vec![widget::text(label).into()]).on_press(message),
-                ))
+            .enumerate()
+            .filter_map(|(i, entry)| match entry {
+                Some((icon, label, message)) => Some(widget::menu::Tree::new(Element::from(
+                    widget::menu::menu_button(vec![
+                        widget::icon::from_name(icon)
+                            .size(16)
+                            .icon()
+                            .opacity(0.7)
+                            .into(),
+                        widget::Space::new().width(8).height(1).into(),
+                        widget::text(label).into(),
+                    ])
+                    .on_press(message),
+                ))),
+                None if i != 0 && i != last => Some(widget::menu::Tree::new(Element::from(
+                    widget::divider::horizontal::light(),
+                ))),
+                None => None,
             })
             .collect();
         let mut context = widget::context_menu(button, Some(items))
-            .item_width(widget::menu::ItemWidth::Uniform(200))
-            .on_surface_action(SessionsMessage::Surface);
+            .item_width(widget::menu::ItemWidth::Uniform(240))
+            .on_surface_action(surface);
         if let Some(window_id) = window_id {
             context = context.window_id(window_id);
         }
         context.into()
     }
+}
 
-    fn editor_view<'a>(&'a self, editor: &'a Editor) -> Element<'a, SessionsMessage> {
+impl SessionsPanel {
+    /// The modal for the current editor or confirmation, if any.
+    /// `max_height` is the room the window leaves for it.
+    pub fn dialog(&self, max_height: f32) -> Option<Element<'_, SessionsMessage>> {
+        match &self.mode {
+            Mode::Browse => self
+                .sftp
+                .as_ref()
+                .and_then(SftpView::delete_dialog)
+                .map(|d| d.map(SessionsMessage::Sftp)),
+            Mode::Editing(editor) => Some(self.editor_dialog(editor, max_height)),
+            Mode::Deleting {
+                target,
+                label,
+                contents,
+            } => Some(self.delete_dialog(target, label, *contents)),
+            Mode::ConfirmTunnels(id) => Some(self.exposure_dialog(id)),
+        }
+    }
+
+    fn editor_dialog<'a>(
+        &'a self,
+        editor: &'a Editor,
+        max_height: f32,
+    ) -> Element<'a, SessionsMessage> {
         let spacing = cosmic::theme::active().cosmic().spacing;
         let title = match (editor.is_folder, editor.id.is_some()) {
             (true, false) => fl!("sessions-create-folder"),
@@ -1430,15 +3326,15 @@ impl SessionsPanel {
             widget::column::with_capacity(2)
                 .push(widget::text::caption(label))
                 .push(
-                    widget::text_input("", value)
+                    widget::text_input(field.placeholder(), value)
                         .on_input(move |v| SessionsMessage::Field(field, v))
                         .id(field.id())
                         .on_focus(SessionsMessage::InputFocus),
                 )
-                .spacing(2)
+                .spacing(4)
+                .width(Length::Fill)
                 .into()
         };
-        // Radio buttons: few options, all visible, and reachable with the keyboard.
         let choice = |label: String,
                       options: Vec<String>,
                       selected: usize,
@@ -1446,7 +3342,7 @@ impl SessionsPanel {
          -> Element<'a, SessionsMessage> {
             let mut column = widget::column::with_capacity(options.len() + 1)
                 .push(widget::text::caption(label))
-                .spacing(4);
+                .spacing(6);
             for (index, option) in options.into_iter().enumerate() {
                 column = column.push(widget::radio(
                     widget::text::body(option),
@@ -1457,70 +3353,120 @@ impl SessionsPanel {
             }
             column.into()
         };
+        let folder = widget::column::with_capacity(2)
+            .push(widget::text::caption(fl!("sessions-folder")))
+            .push(
+                widget::dropdown(
+                    editor.parent_labels.clone(),
+                    Some(editor.parent),
+                    SessionsMessage::ParentChoice,
+                )
+                .width(Length::Fill),
+            )
+            .spacing(4);
 
-        let mut rows: Vec<Element<'a, SessionsMessage>> = Vec::with_capacity(20);
-        rows.push(widget::text::heading(title).into());
-        rows.push(field(fl!("sessions-name"), &editor.name, Field::Name));
-        if !editor.is_folder {
-            rows.push(field(
-                fl!("sessions-description"),
-                &editor.description,
-                Field::Description,
-            ));
-            rows.push(choice(
-                fl!("sessions-protocol"),
-                vec![fl!("sessions-protocol-local"), fl!("sessions-protocol-ssh")],
-                usize::from(editor.ssh),
-                SessionsMessage::ProtocolChoice,
-            ));
-            if editor.ssh {
-                rows.push(field(fl!("sessions-host"), &editor.host, Field::Host));
-                rows.push(field(fl!("sessions-port"), &editor.port, Field::Port));
-                rows.push(field(fl!("sessions-user"), &editor.user, Field::User));
-                rows.push(choice(
-                    fl!("sessions-auth"),
-                    vec![
-                        fl!("sessions-auth-auto"),
-                        fl!("sessions-auth-key"),
-                        fl!("sessions-auth-password"),
-                    ],
-                    editor.auth,
-                    SessionsMessage::AuthChoice,
-                ));
-                rows.push(field(
-                    fl!("sessions-identity-file"),
-                    &editor.identity_file,
-                    Field::IdentityFile,
-                ));
-                rows.push(field(
-                    fl!("sessions-proxy-jump"),
-                    &editor.proxy_jump,
-                    Field::ProxyJump,
-                ));
-                rows.push(field(
-                    fl!("sessions-keepalive"),
-                    &editor.keepalive,
-                    Field::Keepalive,
-                ));
-                rows.push(field(
-                    fl!("sessions-timeout"),
-                    &editor.timeout,
-                    Field::Timeout,
-                ));
-                rows.push(field(
-                    fl!("sessions-tunnels"),
-                    &editor.tunnels,
-                    Field::Tunnels,
-                ));
-                if credentials::AVAILABLE {
+        let mut rows: Vec<Element<'a, SessionsMessage>> = Vec::with_capacity(12);
+        if editor.is_folder {
+            rows.push(field(fl!("sessions-name"), &editor.name, Field::Name));
+            rows.push(folder.into());
+        } else {
+            match editor.page {
+                Page::General => {
+                    rows.push(field(fl!("sessions-name"), &editor.name, Field::Name));
+                    rows.push(field(
+                        fl!("sessions-description"),
+                        &editor.description,
+                        Field::Description,
+                    ));
+                    rows.push(choice(
+                        fl!("sessions-protocol"),
+                        vec![fl!("editor-protocol-local"), fl!("editor-protocol-ssh")],
+                        usize::from(editor.ssh),
+                        SessionsMessage::ProtocolChoice,
+                    ));
+                    if editor.ssh {
+                        rows.push(
+                            widget::row::with_capacity(2)
+                                .push(field(fl!("editor-host"), &editor.host, Field::Host))
+                                .push(
+                                    widget::container(field(
+                                        fl!("editor-port"),
+                                        &editor.port,
+                                        Field::Port,
+                                    ))
+                                    .width(Length::Fixed(120.0)),
+                                )
+                                .spacing(spacing.space_s)
+                                .into(),
+                        );
+                        rows.push(field(fl!("editor-user"), &editor.user, Field::User));
+                    } else {
+                        rows.push(field(
+                            fl!("editor-command"),
+                            &editor.command,
+                            Field::Command,
+                        ));
+                        rows.push(field(
+                            fl!("sessions-directory"),
+                            &editor.directory,
+                            Field::Directory,
+                        ));
+                    }
+                    rows.push(folder.into());
+                }
+                Page::Authentication => {
+                    rows.push(choice(
+                        fl!("sessions-auth"),
+                        vec![
+                            fl!("sessions-auth-auto"),
+                            fl!("sessions-auth-key"),
+                            fl!("sessions-auth-password"),
+                        ],
+                        editor.auth,
+                        SessionsMessage::AuthChoice,
+                    ));
                     rows.push(
-                        widget::column::with_capacity(2)
-                            .push(widget::text::caption(if editor.has_secret {
-                                fl!("sessions-secret-stored")
-                            } else {
-                                fl!("sessions-secret")
-                            }))
+                        widget::row::with_capacity(2)
+                            .push(field(
+                                fl!("editor-identity-file"),
+                                &editor.identity_file,
+                                Field::IdentityFile,
+                            ))
                             .push(
+                                widget::button::standard(fl!("editor-browse"))
+                                    .on_press(SessionsMessage::PickFile(Purpose::IdentityFile)),
+                            )
+                            .spacing(spacing.space_xs)
+                            .align_y(Alignment::End)
+                            .into(),
+                    );
+                    if credentials::AVAILABLE {
+                        // One stored secret: its label follows the method so it
+                        // never looks like two independent credentials.
+                        let label = match AuthMethod::ALL.get(editor.auth) {
+                            Some(AuthMethod::Password) => fl!("editor-secret-password"),
+                            Some(AuthMethod::PublicKey) => fl!("editor-secret-passphrase"),
+                            _ => fl!("editor-secret-any"),
+                        };
+                        let mut secret = widget::column::with_capacity(4)
+                            .push(widget::text::caption(label))
+                            .spacing(6);
+                        if editor.has_secret {
+                            for (action, text) in [
+                                (SecretAction::Keep, fl!("editor-secret-keep")),
+                                (SecretAction::Replace, fl!("editor-secret-replace")),
+                                (SecretAction::Remove, fl!("editor-secret-remove")),
+                            ] {
+                                secret = secret.push(widget::radio(
+                                    widget::text::body(text),
+                                    action,
+                                    Some(editor.secret_action),
+                                    SessionsMessage::SecretChoice,
+                                ));
+                            }
+                        }
+                        if !editor.has_secret || editor.secret_action == SecretAction::Replace {
+                            secret = secret.push(
                                 widget::secure_input(
                                     "",
                                     editor.secret.unsecure(),
@@ -1528,75 +3474,307 @@ impl SessionsPanel {
                                     !editor.secret_visible,
                                 )
                                 .on_input(|v| SessionsMessage::Secret(SecUtf8::from(v))),
-                            )
-                            .spacing(2)
-                            .into(),
-                    );
-                    if editor.has_secret {
-                        rows.push(
-                            widget::checkbox(editor.remove_secret)
-                                .label(fl!("sessions-secret-remove"))
-                                .on_toggle(SessionsMessage::RemoveSecret)
-                                .into(),
+                            );
+                        }
+                        secret = secret.push(
+                            widget::text::caption(fl!("editor-secret-keyring"))
+                                .class(cosmic::theme::Text::Color(muted_color())),
                         );
+                        rows.push(secret.into());
+                    } else {
+                        rows.push(widget::text::caption(fl!("sessions-secret-unavailable")).into());
                     }
                 }
-            } else {
-                rows.push(field(
-                    fl!("sessions-command"),
-                    &editor.command,
-                    Field::Command,
-                ));
-                rows.push(field(
-                    fl!("sessions-directory"),
-                    &editor.directory,
-                    Field::Directory,
-                ));
+                Page::Connection => {
+                    rows.push(field(
+                        fl!("editor-jump"),
+                        &editor.proxy_jump,
+                        Field::ProxyJump,
+                    ));
+                    rows.push(
+                        widget::row::with_capacity(2)
+                            .push(field(
+                                fl!("editor-keepalive"),
+                                &editor.keepalive,
+                                Field::Keepalive,
+                            ))
+                            .push(field(
+                                fl!("editor-timeout"),
+                                &editor.timeout,
+                                Field::Timeout,
+                            ))
+                            .spacing(spacing.space_s)
+                            .into(),
+                    );
+                }
+                Page::Tunnels => rows.extend(match &editor.tunnel_form {
+                    Some(form) => tunnel_form_view(form, &form_others(editor, form)),
+                    None => tunnel_list_view(editor),
+                }),
+                Page::Organization => {
+                    rows.push(field(fl!("editor-tags"), &editor.tags, Field::Tags));
+                    rows.push(
+                        widget::checkbox(editor.favorite)
+                            .label(fl!("editor-favorite"))
+                            .on_toggle(SessionsMessage::Favorite)
+                            .into(),
+                    );
+                }
             }
-            rows.push(field(fl!("sessions-tags"), &editor.tags, Field::Tags));
-            rows.push(
-                widget::checkbox(editor.favorite)
-                    .label(fl!("sessions-favorite"))
-                    .on_toggle(SessionsMessage::Favorite)
-                    .into(),
-            );
         }
-        rows.push(
-            widget::column::with_capacity(2)
-                .push(widget::text::caption(fl!("sessions-folder")))
-                .push(widget::dropdown(
-                    editor.parent_labels.clone(),
-                    Some(editor.parent),
-                    SessionsMessage::ParentChoice,
-                ))
-                .spacing(2)
-                .into(),
-        );
-        if let Some(error) = &editor.error {
-            rows.push(widget::text::caption(error.clone()).into());
-        }
-        rows.push(
-            widget::row::with_capacity(2)
-                .push(widget::button::suggested(fl!("save")).on_press(SessionsMessage::Save))
-                .push(widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel))
-                .spacing(spacing.space_xs)
-                .into(),
-        );
+
         let form = widget::column::with_children(rows)
-            .spacing(spacing.space_xs)
+            .spacing(spacing.space_s)
             // Room for the scrollbar, which overlays the content.
             .padding(cosmic::iced::Padding::ZERO.right(spacing.space_s));
-        widget::scrollable(form).height(Length::Fill).into()
+        // Dialog chrome (title, identity, actions, padding) takes about
+        // 230 px; 24 more keep a margin from the window edges.
+        let body_height = (max_height - 254.0).clamp(160.0, 460.0);
+        let mut content = widget::column::with_capacity(2).spacing(spacing.space_s);
+        if let Some(error) = &editor.error {
+            content = content.push(
+                widget::container(
+                    widget::row::with_capacity(2)
+                        .push(widget::icon::from_name("dialog-error-symbolic").size(16))
+                        .push(widget::text::body(error.clone()).width(Length::Fill))
+                        .spacing(spacing.space_xs)
+                        .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(
+                    crate::design::error_banner_style,
+                )),
+            );
+        }
+        // The banner takes its room from the form, so the dialog keeps its
+        // size and the buttons stay put.
+        let form_height = if editor.error.is_some() {
+            body_height - 44.0
+        } else {
+            body_height
+        };
+        content = content.push(
+            widget::scrollable(form)
+                .height(Length::Fixed(form_height))
+                .width(Length::Fill),
+        );
+        let control: Element<'a, SessionsMessage> = if editor.is_folder {
+            content.into()
+        } else {
+            // Which session is being edited stays visible on every category.
+            let mut identity = widget::row::with_capacity(4)
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if !editor.name.trim().is_empty() {
+                identity = identity.push(widget::text::heading(editor.name.clone()));
+            }
+            if editor
+                .id
+                .as_deref()
+                .is_some_and(|id| self.is_production(id))
+            {
+                identity = identity.push(
+                    widget::container(
+                        widget::text::caption_heading(fl!("sessions-production-badge")).size(10),
+                    )
+                    .padding([0, 5])
+                    .class(cosmic::theme::Container::custom(crate::design::badge_style)),
+                );
+            }
+            identity = identity.push(
+                widget::text::caption(if editor.ssh {
+                    fl!("editor-protocol-ssh")
+                } else {
+                    fl!("editor-protocol-local")
+                })
+                .class(cosmic::theme::Text::Color(muted_color())),
+            );
+            let mut nav = widget::column::with_capacity(5).spacing(2);
+            for &page in Page::pages(editor.ssh) {
+                let active = editor.page == page;
+                let label = widget::text::body(page.title());
+                nav = nav.push(
+                    widget::button::custom(
+                        widget::row::with_capacity(2)
+                            .push(
+                                widget::icon::from_name(page.icon())
+                                    .size(16)
+                                    .icon()
+                                    .opacity(0.7),
+                            )
+                            .push(if active {
+                                label.font(cosmic::font::semibold())
+                            } else {
+                                label
+                            })
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                    )
+                    .on_press(SessionsMessage::EditorPage(page))
+                    .class(crate::design::list_row(active))
+                    .padding([6, 8])
+                    .width(Length::Fill),
+                );
+            }
+            let body = widget::row::with_capacity(3)
+                .push(widget::container(nav).width(Length::Fixed(150.0)))
+                .push(
+                    widget::container(widget::Space::new().width(1).height(body_height)).class(
+                        cosmic::theme::Container::custom(|t| {
+                            cosmic::iced::widget::container::Style {
+                                background: Some(
+                                    cosmic::iced::Color::from(t.cosmic().background(false).divider)
+                                        .into(),
+                                ),
+                                ..Default::default()
+                            }
+                        }),
+                    ),
+                )
+                .push(content)
+                .spacing(spacing.space_m);
+            widget::column::with_capacity(2)
+                .push(identity)
+                .push(body)
+                .spacing(spacing.space_s)
+                .into()
+        };
+
+        let dialog = widget::dialog()
+            .title(title)
+            .control(control)
+            .width(Length::Fixed(if editor.is_folder { 460.0 } else { 720.0 }));
+        if editor.confirm_stop {
+            dialog
+                .tertiary_action(
+                    widget::text::body(fl!("tunnels-edit-running")).width(Length::Fixed(330.0)),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(SessionsMessage::KeepRunning),
+                )
+                .primary_action(
+                    widget::button::destructive(fl!("tunnels-stop-and-save"))
+                        .on_press(SessionsMessage::StopAndSave),
+                )
+                .into()
+        } else if let Some(form) = &editor.tunnel_form {
+            let mut apply = widget::button::suggested(if form.index.is_some() {
+                fl!("tunnels-form-apply")
+            } else {
+                fl!("tunnels-add")
+            });
+            if form.tunnel(&form_others(editor, form)).is_ok() {
+                apply = apply.on_press(SessionsMessage::TunnelApply);
+            }
+            dialog
+                .secondary_action(
+                    widget::button::standard(fl!("tunnels-form-back"))
+                        .on_press(SessionsMessage::TunnelFormCancel),
+                )
+                .primary_action(apply)
+                .into()
+        } else if editor.confirm_discard {
+            dialog
+                .tertiary_action(widget::text::body(fl!("editor-discard-question")))
+                .secondary_action(
+                    widget::button::standard(fl!("editor-keep-editing"))
+                        .on_press(SessionsMessage::KeepEditing),
+                )
+                .primary_action(
+                    widget::button::destructive(fl!("editor-discard"))
+                        .on_press(SessionsMessage::DiscardChanges),
+                )
+                .into()
+        } else {
+            dialog
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel),
+                )
+                .primary_action(if editor.saving {
+                    widget::button::suggested(fl!("editor-saving"))
+                } else if editor.tunnel_form.is_some() {
+                    // The open forwarding form is applied or cancelled first.
+                    widget::button::suggested(fl!("save"))
+                } else {
+                    widget::button::suggested(fl!("save")).on_press(SessionsMessage::Save)
+                })
+                .into()
+        }
     }
 
-    fn delete_view<'a>(
+    /// Asks before starting a group whose listeners may be reachable from
+    /// other machines.
+    fn exposure_dialog<'a>(&'a self, id: &'a str) -> Element<'a, SessionsMessage> {
+        let session = self.catalog.session(id);
+        let name = session.map(|s| s.name.clone()).unwrap_or_default();
+        let list = session
+            .and_then(|s| Tunnel::parse_list(&s.tunnels).ok())
+            .unwrap_or_default();
+        let mut identity = widget::row::with_capacity(2)
+            .push(widget::text::heading(name))
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if self.is_production(id) {
+            identity = identity.push(production_badge());
+        }
+        let mut body = widget::column::with_capacity(list.len() + 3)
+            .push(identity)
+            .spacing(8);
+        for tunnel in list.iter().filter(|t| may_be_exposed(t)) {
+            body = body.push(
+                widget::container(
+                    widget::column::with_capacity(2)
+                        .push(widget::text::body(format!(
+                            "{} · {}",
+                            kind_label(tunnel.kind),
+                            listen_label(tunnel.kind)
+                        )))
+                        .push(widget::text::monotext(endpoint(
+                            &tunnel.bind_address,
+                            tunnel.bind_port,
+                        )))
+                        .spacing(2),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(
+                    crate::design::table_header_style,
+                )),
+            );
+        }
+        if list.iter().any(|t| !t.is_loopback()) {
+            body = body.push(widget::text::body(fl!("tunnels-exposed-risk")));
+        }
+        if list.iter().any(|t| t.kind == Kind::Remote) {
+            body = body.push(widget::text::body(fl!("tunnels-remote-unverified")));
+        }
+        if list
+            .iter()
+            .any(|t| !t.is_loopback() && t.kind == Kind::Dynamic)
+        {
+            body = body.push(widget::text::body(fl!("tunnels-socks-open")));
+        }
+        widget::dialog()
+            .title(fl!("tunnels-exposed-title"))
+            .control(body)
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel),
+            )
+            .primary_action(
+                widget::button::destructive(fl!("tunnels-start"))
+                    .on_press(SessionsMessage::ConfirmTunnels),
+            )
+            .into()
+    }
+
+    fn delete_dialog<'a>(
         &'a self,
         target: &'a Target,
         label: &'a str,
         contents: usize,
     ) -> Element<'a, SessionsMessage> {
-        let spacing = cosmic::theme::active().cosmic().spacing;
-        let body = match target {
+        let mut body = match target {
             Target::Session(_) => fl!("sessions-delete-session-body", name = label),
             Target::Folder(_) => fl!(
                 "sessions-delete-folder-body",
@@ -1604,19 +3782,19 @@ impl SessionsPanel {
                 count = contents
             ),
         };
-        widget::column::with_capacity(3)
-            .push(widget::text::heading(fl!("sessions-delete")))
-            .push(widget::text::body(body))
-            .push(
-                widget::row::with_capacity(2)
-                    .push(
-                        widget::button::destructive(fl!("sessions-delete"))
-                            .on_press(SessionsMessage::ConfirmDelete),
-                    )
-                    .push(widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel))
-                    .spacing(spacing.space_xs),
+        if !self.running_groups(target).is_empty() {
+            body = format!("{body}\n\n{}", fl!("tunnels-delete-running"));
+        }
+        widget::dialog()
+            .title(fl!("sessions-delete"))
+            .body(body)
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel),
             )
-            .spacing(spacing.space_xs)
+            .primary_action(
+                widget::button::destructive(fl!("sessions-delete"))
+                    .on_press(SessionsMessage::ConfirmDelete),
+            )
             .into()
     }
 }
@@ -1632,11 +3810,22 @@ fn optional_number<T: std::str::FromStr>(
     text.parse().map(Some).map_err(|_| error())
 }
 
-fn ssh_target(editor: &Editor) -> Result<SshTarget, String> {
-    let invalid = |field: String| move || fl!("sessions-number-invalid", field = field.clone());
-    Ok(SshTarget {
+/// The editor's target, checked like a connection would check it. Errors
+/// name the field so the editor can show it.
+fn ssh_target(editor: &Editor) -> Result<SshTarget, (Field, String)> {
+    fn number<T: std::str::FromStr>(
+        field: Field,
+        text: &str,
+        label: String,
+    ) -> Result<Option<T>, (Field, String)> {
+        optional_number(text, || {
+            fl!("sessions-number-invalid", field = label.clone())
+        })
+        .map_err(|e| (field, e))
+    }
+    let target = SshTarget {
         host: editor.host.clone(),
-        port: optional_number(&editor.port, invalid(fl!("sessions-port")))?,
+        port: number(Field::Port, &editor.port, fl!("editor-port"))?,
         user: editor.user.clone(),
         auth: AuthMethod::ALL
             .get(editor.auth)
@@ -1644,8 +3833,25 @@ fn ssh_target(editor: &Editor) -> Result<SshTarget, String> {
             .unwrap_or_default(),
         identity_file: editor.identity_file.clone(),
         proxy_jump: editor.proxy_jump.clone(),
-        keepalive: optional_number(&editor.keepalive, invalid(fl!("sessions-keepalive")))?,
-        connect_timeout: optional_number(&editor.timeout, invalid(fl!("sessions-timeout")))?,
+        keepalive: number(
+            Field::Keepalive,
+            &editor.keepalive,
+            fl!("sessions-keepalive"),
+        )?,
+        connect_timeout: number(Field::Timeout, &editor.timeout, fl!("sessions-timeout"))?,
+    };
+    target.validated().map(|_| target).map_err(|e| {
+        use crate::connections::ssh::TargetField;
+        let field = match e.field {
+            TargetField::Host => Field::Host,
+            TargetField::User => Field::User,
+            TargetField::Port => Field::Port,
+            TargetField::IdentityFile => Field::IdentityFile,
+            TargetField::ProxyJump => Field::ProxyJump,
+            TargetField::Keepalive => Field::Keepalive,
+            TargetField::Timeout => Field::Timeout,
+        };
+        (field, e.message)
     })
 }
 
@@ -1709,4 +3915,692 @@ fn write_private(path: &std::path::Path, contents: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     file.write_all(contents.as_bytes())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A context menu action (icon, label, message); `None` separates groups.
+type MenuEntry<M = SessionsMessage> = Option<(&'static str, String, M)>;
+
+/// Tree icons in a softer tone than the names they accompany.
+fn muted_icon<'a>(name: &'static str) -> Element<'a, SessionsMessage> {
+    widget::icon::from_name(name)
+        .size(16)
+        .icon()
+        .opacity(0.7)
+        .into()
+}
+
+fn muted_color() -> cosmic::iced::Color {
+    let theme = cosmic::theme::active();
+    cosmic::iced::Color::from(theme.cosmic().primary(false).on).scale_alpha(0.68)
+}
+
+/// A row's name: one line, clipped to its column so it can never run into
+/// the badges even when the width estimate is off.
+fn name_label<'a>(text: String, selected: bool) -> Element<'a, SessionsMessage> {
+    let label = widget::text::body(text).wrapping(cosmic::iced::widget::text::Wrapping::None);
+    let label = if selected {
+        label.font(cosmic::font::semibold())
+    } else {
+        label
+    };
+    widget::container(label)
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+}
+
+fn chevron(expanded: bool) -> &'static str {
+    if expanded {
+        "pan-down-symbolic"
+    } else {
+        "pan-end-symbolic"
+    }
+}
+
+/// Icon-only header action with a tooltip.
+fn icon_action<'a>(
+    icon: &'static str,
+    tooltip: String,
+    message: SessionsMessage,
+) -> Element<'a, SessionsMessage> {
+    widget::tooltip(
+        widget::button::icon(widget::icon::from_name(icon).size(16))
+            .on_press(message)
+            .padding(6),
+        widget::text::caption(tooltip),
+        widget::tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn production_badge<'a>() -> Element<'a, SessionsMessage> {
+    widget::container(widget::text::caption_heading(fl!("sessions-production-badge")).size(10))
+        .padding([0, 5])
+        .class(cosmic::theme::Container::custom(crate::design::badge_style))
+        .into()
+}
+
+/// Listens somewhere other machines may reach: off loopback, or on the
+/// server, whose GatewayPorts setting may widen even a loopback request.
+fn may_be_exposed(tunnel: &Tunnel) -> bool {
+    !tunnel.is_loopback() || tunnel.kind == Kind::Remote
+}
+
+fn kind_label(kind: Kind) -> String {
+    match kind {
+        Kind::Local => fl!("tunnel-kind-local"),
+        Kind::Remote => fl!("tunnel-kind-remote"),
+        Kind::Dynamic => fl!("tunnel-kind-dynamic"),
+    }
+}
+
+/// Which machine opens the port.
+fn listen_label(kind: Kind) -> String {
+    match kind {
+        Kind::Local | Kind::Dynamic => fl!("tunnel-listen-local"),
+        Kind::Remote => fl!("tunnel-listen-remote"),
+    }
+}
+
+/// Which machine reaches the destination.
+fn target_label(kind: Kind) -> String {
+    match kind {
+        Kind::Local => fl!("tunnel-target-via-server"),
+        Kind::Remote | Kind::Dynamic => fl!("tunnel-target-via-local"),
+    }
+}
+
+/// `host:port`, with IPv6 addresses in brackets.
+fn endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Listen line, destination line (or the SOCKS note) of a forwarding.
+fn tunnel_lines(tunnel: &Tunnel) -> (String, String) {
+    let target = match &tunnel.target {
+        Some((host, port)) => format!("→ {}", endpoint(host, *port)),
+        None => fl!("tunnel-socks"),
+    };
+    (endpoint(&tunnel.bind_address, tunnel.bind_port), target)
+}
+
+/// One forwarding in the Tunnels view: kind, where it listens, where it
+/// leads. The group's state applies to all of them.
+fn tunnel_card<'a>(tunnel: &Tunnel, narrow: bool) -> Element<'a, SessionsMessage> {
+    let (listen, target) = tunnel_lines(tunnel);
+    // Two or three lines: kind and side, where it listens, where it leads.
+    // The full explanation is in the tooltip and in the editor.
+    let side = match tunnel.kind {
+        Kind::Local => fl!("tunnel-side-local"),
+        Kind::Remote => fl!("tunnel-side-remote"),
+        Kind::Dynamic => fl!("tunnel-socks"),
+    };
+    // A narrow panel keeps the kind only; the side is in the tooltip.
+    let mut kind = widget::row::with_capacity(2)
+        .push(widget::text::body(kind_label(tunnel.kind)).font(cosmic::font::semibold()))
+        .spacing(6)
+        .align_y(Alignment::Center);
+    if !narrow {
+        kind = kind.push(
+            widget::text::caption(format!("· {side}"))
+                .class(cosmic::theme::Text::Color(muted_color())),
+        );
+    }
+    let mut column = widget::column::with_capacity(4)
+        .push(kind)
+        .push(widget::text::monotext(listen.clone()).size(13))
+        .spacing(2);
+    if tunnel.kind != Kind::Dynamic {
+        column = column.push(
+            widget::text::monotext(target.clone())
+                .size(13)
+                .class(cosmic::theme::Text::Color(muted_color())),
+        );
+    }
+    if !tunnel.is_loopback() {
+        column = column.push(warning_line(fl!("tunnels-exposed-short")));
+    }
+    let mut details = format!("{}: {listen}", listen_label(tunnel.kind));
+    if tunnel.kind != Kind::Dynamic {
+        details.push_str(&format!(
+            "\n{}: {}",
+            target_label(tunnel.kind),
+            target.trim_start_matches("→ ")
+        ));
+    }
+    details.push('\n');
+    details.push_str(&tunnel.spec());
+    widget::tooltip(
+        widget::container(column)
+            .padding(8)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(
+                crate::design::table_header_style,
+            )),
+        widget::text::caption(details),
+        widget::tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn warning_line<'a>(text: String) -> Element<'a, SessionsMessage> {
+    widget::row::with_capacity(2)
+        .push(
+            widget::icon::from_name("dialog-warning-symbolic")
+                .size(14)
+                .icon()
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|t| {
+                    cosmic::iced::widget::svg::Style {
+                        color: Some(t.cosmic().warning_text_color().into()),
+                    }
+                }))),
+        )
+        .push(
+            widget::text::caption(text)
+                .class(cosmic::theme::Text::Color(crate::design::warning_text()))
+                .width(Length::Fill),
+        )
+        .spacing(6)
+        .into()
+}
+
+/// The Tunnels category of the session editor: the configured forwardings.
+fn tunnel_list_view(editor: &Editor) -> Vec<Element<'_, SessionsMessage>> {
+    let mut rows: Vec<Element<'_, SessionsMessage>> = vec![
+        widget::column::with_capacity(2)
+            .push(widget::text::heading(fl!("tunnels-forwardings")))
+            .push(
+                widget::text::caption(fl!("tunnels-forwardings-help"))
+                    .class(cosmic::theme::Text::Color(muted_color())),
+            )
+            .spacing(2)
+            .into(),
+    ];
+    if let Some(legacy) = &editor.tunnels_legacy {
+        rows.push(warning_line(fl!("tunnels-legacy", text = legacy.as_str())));
+        rows.push(
+            widget::button::standard(fl!("tunnels-legacy-discard"))
+                .on_press(SessionsMessage::TunnelLegacyDiscard)
+                .into(),
+        );
+        return rows;
+    }
+    if editor.tunnels.is_empty() {
+        rows.push(
+            widget::text::body(fl!("tunnels-none"))
+                .class(cosmic::theme::Text::Color(muted_color()))
+                .into(),
+        );
+    }
+    for (index, tunnel) in editor.tunnels.iter().enumerate() {
+        let (listen, target) = tunnel_lines(tunnel);
+        let mut info = widget::column::with_capacity(4)
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text::body(kind_label(tunnel.kind)).font(cosmic::font::semibold()),
+                    )
+                    .push(
+                        widget::text::caption(format!("· {}", listen_label(tunnel.kind)))
+                            .class(cosmic::theme::Text::Color(muted_color())),
+                    )
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .push(widget::text::monotext(listen))
+            .push(widget::text::caption(target).class(cosmic::theme::Text::Color(muted_color())))
+            .spacing(2)
+            .width(Length::Fill);
+        if !tunnel.is_loopback() {
+            info = info.push(warning_line(fl!("tunnels-exposed-warning")));
+        }
+        rows.push(
+            widget::container(
+                widget::row::with_capacity(3)
+                    .push(info)
+                    .push(icon_action(
+                        "edit-symbolic",
+                        fl!("tunnels-edit-one"),
+                        SessionsMessage::TunnelEdit(index),
+                    ))
+                    .push(icon_action(
+                        "edit-delete-symbolic",
+                        fl!("tunnels-remove-one"),
+                        SessionsMessage::TunnelRemove(index),
+                    ))
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(
+                crate::design::table_header_style,
+            ))
+            .into(),
+        );
+    }
+    rows.push(
+        widget::button::standard(fl!("tunnels-add"))
+            .leading_icon(widget::icon::from_name("list-add-symbolic").size(16))
+            .on_press(SessionsMessage::TunnelAdd)
+            .into(),
+    );
+    rows.push(
+        widget::text::caption(fl!("tunnels-group-note"))
+            .class(cosmic::theme::Text::Color(muted_color()))
+            .into(),
+    );
+    rows
+}
+
+/// The forwardings a form must not collide with: all but the one it edits.
+fn form_others(editor: &Editor, form: &TunnelForm) -> Vec<Tunnel> {
+    editor
+        .tunnels
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != form.index)
+        .map(|(_, t)| t.clone())
+        .collect()
+}
+
+/// Adding or changing one forwarding, in place of the list. Its actions are
+/// the dialog's footer, so they stay visible however long the form is.
+fn tunnel_form_view<'a>(
+    form: &'a TunnelForm,
+    others: &[Tunnel],
+) -> Vec<Element<'a, SessionsMessage>> {
+    let input = |label: String,
+                 placeholder: &'static str,
+                 value: &str,
+                 field: TunnelField|
+     -> Element<'_, SessionsMessage> {
+        widget::column::with_capacity(2)
+            .push(widget::text::caption(label))
+            .push(
+                widget::text_input(placeholder, value.to_string())
+                    .on_input(move |v| SessionsMessage::TunnelInput(field, v))
+                    .on_submit(|_| SessionsMessage::TunnelApply)
+                    .id(field.id())
+                    .on_focus(SessionsMessage::InputFocus),
+            )
+            .spacing(4)
+            .width(Length::Fill)
+            .into()
+    };
+    let pair = |address: Element<'static, SessionsMessage>,
+                port: Element<'static, SessionsMessage>| {
+        widget::row::with_capacity(2)
+            .push(address)
+            .push(widget::container(port).width(Length::Fixed(120.0)))
+            .spacing(12)
+    };
+    let mut kinds = widget::row::with_capacity(3).spacing(16);
+    for kind in [Kind::Local, Kind::Remote, Kind::Dynamic] {
+        kinds = kinds.push(widget::radio(
+            widget::text::body(kind_label(kind)),
+            kind,
+            Some(form.kind),
+            SessionsMessage::TunnelKind,
+        ));
+    }
+    let section = |text: String| -> Element<'static, SessionsMessage> {
+        widget::text::caption_heading(text)
+            .class(cosmic::theme::Text::Color(muted_color()))
+            .into()
+    };
+    let mut rows: Vec<Element<'_, SessionsMessage>> = vec![
+        widget::text::heading(if form.index.is_some() {
+            fl!("tunnels-form-edit")
+        } else {
+            fl!("tunnels-form-add")
+        })
+        .into(),
+        widget::column::with_capacity(2)
+            .push(widget::text::caption(fl!("tunnels-form-kind")))
+            .push(kinds)
+            .spacing(6)
+            .into(),
+        widget::text::body(match form.kind {
+            Kind::Local => fl!("tunnel-explain-local"),
+            Kind::Remote => fl!("tunnel-explain-remote"),
+            Kind::Dynamic => fl!("tunnel-explain-dynamic"),
+        })
+        .into(),
+        section(listen_label(form.kind)),
+        pair(
+            input(
+                fl!("tunnels-form-address"),
+                "127.0.0.1",
+                &form.bind_address,
+                TunnelField::BindAddress,
+            ),
+            input(
+                fl!("editor-port"),
+                "",
+                &form.bind_port,
+                TunnelField::BindPort,
+            ),
+        )
+        .into(),
+    ];
+    // Notes on the listener sit under it and follow what is typed.
+    let exposed = Tunnel {
+        kind: form.kind,
+        bind_address: form.bind_address.trim().to_string(),
+        bind_port: 1,
+        target: None,
+    };
+    let open = tunnels::listen_address_ok(exposed.bind_address.as_str()) && !exposed.is_loopback();
+    let muted_note = |text: String| -> Element<'static, SessionsMessage> {
+        widget::text::caption(text)
+            .class(cosmic::theme::Text::Color(muted_color()))
+            .into()
+    };
+    // One note per situation: never two saying the same thing.
+    rows.push(match (form.kind, open) {
+        (Kind::Dynamic, true) => warning_line(fl!("tunnels-socks-exposed")),
+        (_, true) => warning_line(fl!("tunnels-exposed-warning")),
+        // The server's GatewayPorts may widen what is asked for: the
+        // requested address is all that can be stated.
+        (Kind::Remote, false) => muted_note(fl!(
+            "tunnels-remote-requested",
+            address = exposed.bind_address.clone()
+        )),
+        (Kind::Dynamic, false) => muted_note(fl!("tunnels-socks-no-auth")),
+        (Kind::Local, false) => muted_note(fl!("tunnels-loopback-local")),
+    });
+    if form.kind == Kind::Remote && open {
+        rows.push(muted_note(fl!("tunnels-gateway-ports")));
+    }
+    if form.kind != Kind::Dynamic {
+        rows.push(section(target_label(form.kind)));
+        rows.push(
+            pair(
+                input(
+                    fl!("tunnels-form-host"),
+                    "localhost",
+                    &form.host,
+                    TunnelField::Host,
+                ),
+                input(fl!("editor-port"), "", &form.port, TunnelField::Port),
+            )
+            .into(),
+        );
+    }
+    // Checked as it is typed; the apply button stays off while invalid.
+    // Empty ports are not reported yet: they are still being filled in.
+    let filled = !form.bind_port.trim().is_empty()
+        && (form.kind == Kind::Dynamic || !form.port.trim().is_empty());
+    match form.tunnel(others) {
+        Ok(tunnel) => rows.push(
+            widget::column::with_capacity(2)
+                .push(
+                    widget::text::caption(fl!("tunnels-form-saved-as"))
+                        .class(cosmic::theme::Text::Color(muted_color())),
+                )
+                .push(widget::text::monotext(tunnel.spec()))
+                .spacing(2)
+                .into(),
+        ),
+        Err((_, error)) if filled || form.error.is_some() => rows.push(
+            widget::text::body(error)
+                .class(cosmic::theme::Text::Color(crate::design::error_text()))
+                .into(),
+        ),
+        Err(_) => {}
+    }
+    rows
+}
+
+/// Centered icon and explanation for a view without content.
+fn empty_state<'a>(icon: &'static str, text: String) -> Element<'a, SessionsMessage> {
+    widget::column::with_capacity(2)
+        .push(widget::icon::from_name(icon).size(32))
+        .push(
+            widget::text::caption(text)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .width(Length::Fill),
+        )
+        .spacing(8)
+        .align_x(Alignment::Center)
+        .padding([24, 8])
+        .width(Length::Fill)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel() -> SessionsPanel {
+        let session = |id: &str, folder: Option<&str>| Session {
+            id: id.into(),
+            folder_id: folder.map(Into::into),
+            name: id.into(),
+            description: String::new(),
+            favorite: false,
+            command: String::new(),
+            working_directory: String::new(),
+            tags: Vec::new(),
+            last_opened_at: None,
+            protocol: Protocol::Local,
+            credential: false,
+            tunnels: String::new(),
+        };
+        let mut panel = SessionsPanel::new();
+        panel.catalog = Catalog {
+            folders: vec![
+                crate::sessions::Folder {
+                    id: "a".into(),
+                    parent_id: None,
+                    name: "Production".into(),
+                },
+                crate::sessions::Folder {
+                    id: "b".into(),
+                    parent_id: Some("a".into()),
+                    name: "Databases".into(),
+                },
+            ],
+            sessions: vec![session("s1", Some("a")), session("s2", None)],
+            ..Catalog::default()
+        };
+        panel.loaded = true;
+        panel.refresh();
+        panel
+    }
+
+    fn cursor(panel: &SessionsPanel) -> (bool, &str) {
+        let c = panel.cursor.as_ref().expect("a highlighted row");
+        (c.folder, c.id.as_str())
+    }
+
+    #[test]
+    fn arrows_walk_visible_rows_and_fold_folders() {
+        let mut p = panel();
+        let _ = p.update(SessionsMessage::Nav(Nav::Down));
+        assert_eq!(cursor(&p), (true, "a"));
+        // Right expands, then enters the folder.
+        let _ = p.update(SessionsMessage::Nav(Nav::Right));
+        assert!(p.expanded.contains("a"));
+        assert_eq!(cursor(&p), (true, "a"));
+        let _ = p.update(SessionsMessage::Nav(Nav::Right));
+        assert_eq!(cursor(&p), (true, "b"));
+        // Left on a collapsed folder goes to its parent, then collapses it.
+        let _ = p.update(SessionsMessage::Nav(Nav::Left));
+        assert_eq!(cursor(&p), (true, "a"));
+        let _ = p.update(SessionsMessage::Nav(Nav::Left));
+        assert!(!p.expanded.contains("a"));
+        // Only visible rows: s1 is hidden inside the collapsed folder.
+        let _ = p.update(SessionsMessage::Nav(Nav::End));
+        assert_eq!(cursor(&p), (false, "s2"));
+        assert_eq!(p.selected.as_deref(), Some("s2"));
+        let _ = p.update(SessionsMessage::Nav(Nav::Up));
+        assert_eq!(cursor(&p), (true, "a"));
+        // Enter on a folder toggles it instead of opening anything.
+        let (_, requests) = p.update(SessionsMessage::Nav(Nav::Enter));
+        assert!(requests.is_empty());
+        assert!(p.expanded.contains("a"));
+    }
+
+    #[test]
+    fn tree_keeps_keys_only_while_focused_and_browsing() {
+        let mut p = panel();
+        assert!(!p.tree_focused());
+        let _ = p.update(SessionsMessage::Select(SECTION_ALL, "s2".into()));
+        assert!(p.tree_focused());
+        p.set_view(View::History);
+        assert!(!p.tree_focused());
+        p.set_view(View::Sessions);
+        let _ = p.update(SessionsMessage::EditSession("s2".into()));
+        assert!(!p.tree_focused(), "an open editor owns the keyboard");
+        assert!(p.cancel_pending());
+        p.blur_tree();
+        assert!(!p.tree_focused());
+    }
+
+    #[test]
+    fn sftp_target_does_not_switch_while_transfers_run() {
+        let mut p = panel();
+        let mut ssh = p.catalog.session("s2").cloned().expect("fixture session");
+        ssh.id = "remote".into();
+        ssh.protocol = Protocol::Ssh(SshTarget::default());
+        p.catalog.sessions.push(ssh);
+        let mut view = SftpView::new(
+            "s1".into(),
+            "web-01".into(),
+            SshTarget::default(),
+            "/x".into(),
+        );
+        view.queue_for_test();
+        p.open_sftp(view);
+        let (_, requests) = p.update(SessionsMessage::OpenSftp("remote".into()));
+        assert!(requests.is_empty(), "no new SFTP connection was requested");
+        assert_eq!(p.sftp_session(), Some("s1"));
+        assert!(p.error.is_some());
+    }
+
+    /// `panel()` plus an SSH session `t` with the given tunnels.
+    fn with_tunnels(tunnels: &str) -> SessionsPanel {
+        let mut p = panel();
+        let mut s = p.catalog.session("s2").cloned().expect("fixture session");
+        s.id = "t".into();
+        s.name = "t".into();
+        s.protocol = Protocol::Ssh(SshTarget {
+            host: "h".into(),
+            ..SshTarget::default()
+        });
+        s.tunnels = tunnels.into();
+        p.catalog.sessions.push(s);
+        p
+    }
+
+    #[test]
+    fn tunnel_form_validates_and_rejects_same_side_ports() {
+        let others = Tunnel::parse_list("L 127.0.0.1:8080:db:5432").unwrap();
+        let mut form = TunnelForm::new(Kind::Local);
+        assert_eq!(form.bind_port, "8080", "suggested port");
+        form.port = "80".into();
+        let error = form.tunnel(&others).unwrap_err();
+        assert_eq!(error.0, TunnelField::BindPort, "same local port twice");
+        form.bind_port = "9090".into();
+        form.host = "-oProxyCommand=x".into();
+        assert_eq!(form.tunnel(&others).unwrap_err().0, TunnelField::Host);
+        form.host = "web".into();
+        form.port = "0".into();
+        assert_eq!(form.tunnel(&others).unwrap_err().0, TunnelField::Port);
+        form.port = "80".into();
+        form.bind_address = "not an ip".into();
+        assert_eq!(
+            form.tunnel(&others).unwrap_err().0,
+            TunnelField::BindAddress
+        );
+        form.bind_address = "127.0.0.1".into();
+        assert_eq!(
+            form.tunnel(&others).unwrap().spec(),
+            "L 127.0.0.1:9090:web:80"
+        );
+        // The same port on the server side does not collide with a local one.
+        let mut remote = TunnelForm::new(Kind::Remote);
+        remote.bind_port = "8080".into();
+        remote.port = "3000".into();
+        assert!(remote.tunnel(&others).is_ok());
+    }
+
+    #[test]
+    fn editor_keeps_unreadable_tunnels_and_saves_canonical_ones() {
+        let mut p = with_tunnels("L 8080:db:5432, D 1080");
+        let _ = p.update(SessionsMessage::EditSession("t".into()));
+        let Mode::Editing(editor) = &p.mode else {
+            panic!("editor open")
+        };
+        assert_eq!(editor.tunnels.len(), 2);
+        assert_eq!(
+            tunnels::canonical(&editor.tunnels),
+            "L 127.0.0.1:8080:db:5432, D 127.0.0.1:1080"
+        );
+        let mut p = with_tunnels("L 8080 db 5432");
+        let _ = p.update(SessionsMessage::EditSession("t".into()));
+        let Mode::Editing(editor) = &p.mode else {
+            panic!("editor open")
+        };
+        assert!(editor.tunnels.is_empty());
+        assert_eq!(editor.tunnels_legacy.as_deref(), Some("L 8080 db 5432"));
+    }
+
+    #[test]
+    fn exposed_tunnels_ask_before_starting_and_start_once() {
+        let mut p = with_tunnels("D 0.0.0.0:1080");
+        let (_, requests) = p.update(SessionsMessage::StartTunnels("t".into()));
+        assert!(requests.is_empty(), "nothing starts before the answer");
+        assert!(matches!(p.mode, Mode::ConfirmTunnels(_)));
+        let (_, requests) = p.update(SessionsMessage::ConfirmTunnels);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(p.tunnel_status("t"), Some(&TunnelStatus::Starting));
+        let (_, requests) = p.update(SessionsMessage::StartTunnels("t".into()));
+        assert!(requests.is_empty(), "one process per group");
+        let mut p = with_tunnels("D 1080");
+        let (_, requests) = p.update(SessionsMessage::StartTunnels("t".into()));
+        assert_eq!(requests.len(), 1, "loopback starts without asking");
+        // The server decides where a remote forwarding really listens.
+        let mut p = with_tunnels("R 127.0.0.1:9000:localhost:3000");
+        let (_, requests) = p.update(SessionsMessage::StartTunnels("t".into()));
+        assert!(requests.is_empty());
+        assert!(matches!(p.mode, Mode::ConfirmTunnels(_)));
+    }
+
+    #[test]
+    fn changing_a_running_group_asks_to_stop_it_first() {
+        let mut p = with_tunnels("D 1080");
+        let _ = p.set_tunnel_status("t".into(), Some(TunnelStatus::Running));
+        let _ = p.update(SessionsMessage::EditSession("t".into()));
+        let _ = p.update(SessionsMessage::TunnelRemove(0));
+        let _ = p.update(SessionsMessage::Save);
+        let Mode::Editing(editor) = &p.mode else {
+            panic!("still editing")
+        };
+        assert!(
+            editor.confirm_stop,
+            "the running group is not changed silently"
+        );
+        let (_, requests) = p.update(SessionsMessage::StopAndSave);
+        assert!(matches!(requests.as_slice(), [Request::StopTunnels(id)] if id == "t"));
+        assert_eq!(p.tunnel_status("t"), Some(&TunnelStatus::Stopping));
+    }
+
+    #[test]
+    fn cancelling_a_changed_editor_asks_first() {
+        let mut p = panel();
+        let _ = p.update(SessionsMessage::EditSession("s2".into()));
+        let _ = p.update(SessionsMessage::Field(Field::Name, "renamed".into()));
+        assert!(p.cancel_pending());
+        assert!(p.is_busy(), "unsaved changes keep the editor open");
+        let _ = p.update(SessionsMessage::DiscardChanges);
+        assert!(!p.is_busy());
+        assert_eq!(p.catalog.session("s2").map(|s| s.name.as_str()), Some("s2"));
+    }
 }

@@ -183,9 +183,7 @@ sessions-favorite = Favorita
 sessions-unfavorite = Remover dos favoritos
 sessions-name = Nome
 sessions-description = Descrição
-sessions-command = Comando (vazio: shell padrão)
 sessions-directory = Diretório de trabalho
-sessions-tags = Tags (separadas por vírgula)
 sessions-folder = Pasta
 sessions-top-level = (Nível superior)
 sessions-delete-session-body = Excluir a sessão “{ $name }”? Isso não pode ser desfeito.
@@ -194,48 +192,98 @@ sessions-delete-folder-body = Excluir a pasta “{ $name }” e { $count ->
    *[other] as suas { $count } sessões
 }? Isso não pode ser desfeito.
 sessions-protocol = Tipo de conexão
-sessions-protocol-local = Shell ou comando local
-sessions-protocol-ssh = SSH (OpenSSH)
-sessions-host = Host (nome, IP ou alias do ssh_config)
-sessions-port = Porta (vazio: padrão)
-sessions-user = Usuário (vazio: padrão)
 sessions-auth = Autenticação
 sessions-auth-auto = Automática (agente, chaves, senha)
 sessions-auth-key = Somente chave pública
 sessions-auth-password = Somente senha
-sessions-identity-file = Arquivo de chave privada (opcional)
-sessions-proxy-jump = Jump hosts (usuário@host:porta, separados por vírgula)
 sessions-keepalive = Intervalo de keepalive, segundos (opcional)
 sessions-timeout = Tempo limite de conexão, segundos (opcional)
-sessions-secret = Senha ou passphrase da chave (guardada no keyring do sistema)
-sessions-secret-stored = Há um segredo no keyring; digite para substituí-lo
-sessions-secret-remove = Remover o segredo guardado
 sessions-secret-unavailable = Armazenamento seguro indisponível nesta build
 sessions-secret-invalid = O segredo não pode conter quebras de linha
 sessions-number-invalid = { $field }: informe um número inteiro
-ssh-connecting = Conectando a { $target }…
-ssh-connected = Conectado a { $target }
-ssh-connected-in = Conectado a { $target } em { $ms } ms
-ssh-unverified = SSH para { $target } (estado da conexão não observável)
-ssh-closed = Sessão encerrada
-ssh-failed = Não foi possível conectar a { $target } (código de saída do ssh { $code }); veja a saída acima
-ssh-lost = Conexão com { $target } perdida
-ssh-killed = O ssh foi encerrado
 ssh-reconnect = Reconectar
-ssh-close = Fechar aba
-sessions-tunnels = Túneis: L 8080:host:80, R 9000:localhost:3000, D 1080 (separados por vírgula; escutam em 127.0.0.1 salvo endereço explícito)
-toggle-broadcast = Broadcast para vários terminais
-tunnels-title = Túneis
-tunnels-empty = Nenhuma sessão SSH tem túneis. Adicione-os no editor da sessão.
+toggle-broadcast = Broadcast para terminais SSH
+tunnels-title = Túneis SSH
 tunnels-stopped = Parado
 tunnels-starting = Iniciando…
 tunnels-running = Ativo
-tunnels-failed = Falhou: { $error }
-tunnels-ended = A conexão do túnel terminou
+tunnels-stopping = Parando…
+tunnels-lost = Conexão perdida
+tunnels-lost-summary = A conexão dos túneis foi encerrada inesperadamente.
+tunnels-failed = Falhou
+tunnels-ended = A conexão dos túneis terminou
 tunnels-exit-error = o ssh terminou com erro
-tunnels-exposed = ⚠ Escuta em endereço que não é loopback: acessível por outras máquinas
+tunnels-summary-changing = { $count } em transição
+tunnels-reconnect = Reconectar
+tunnels-unmanaged = A configuração do OpenSSH contém encaminhamentos ou opções não gerenciados pelo Termora. Revise a configuração SSH antes de iniciar estes túneis.
+tunnels-start-timeout = Os encaminhamentos não foram confirmados a tempo. O processo SSH foi encerrado.
+tunnel-side-local = escuta aqui
+tunnel-side-remote = no servidor
+tunnels-exposed-short = Exposto à rede
+tunnels-tree-marker = { $count ->
+        [one] Túneis ativos: 1 encaminhamento
+       *[other] Túneis ativos: { $count } encaminhamentos
+    }
+tunnels-socks-exposed = Este proxy pode ficar acessível a outros dispositivos da rede, sem autenticação própria.
+tunnels-remote-requested = Endereço de escuta solicitado: { $address }. A exposição efetiva depende da configuração do servidor SSH.
+tunnels-form-back = Voltar à lista
 tunnels-start = Iniciar túneis
 tunnels-stop = Parar túneis
+tunnels-cancel = Cancelar início
+tunnels-retry = Tentar novamente
+tunnels-manage = Gerenciar túneis
+tunnels-edit = Editar túneis
+tunnels-copy-config = Copiar configuração
+tunnels-details = Detalhes técnicos
+tunnels-details-hide = Ocultar detalhes técnicos
+tunnels-copy-details = Copiar detalhes
+tunnels-add = Adicionar túnel
+tunnels-search = Buscar túneis…
+tunnels-summary = { $running } { $running ->
+        [0] ativos
+        [one] ativo
+       *[other] ativos
+    } · { $stopped } { $stopped ->
+        [0] parados
+        [one] parado
+       *[other] parados
+    } · { $failed } com falha
+tunnels-count = { $count ->
+        [one] 1 encaminhamento
+       *[other] { $count } encaminhamentos
+    }
+tunnels-empty-title = Nenhum túnel configurado
+tunnels-empty-body = Configure encaminhamentos SSH para acessar serviços locais ou remotos com segurança.
+tunnels-no-match-title = Nenhum túnel encontrado
+tunnels-no-match-body = Tente buscar por outra sessão, endereço ou porta.
+tunnels-clear-search = Limpar busca
+tunnels-pick-session = Escolha a sessão SSH que receberá o túnel:
+tunnels-exposed-warning = Este encaminhamento pode ficar acessível a outros dispositivos da rede.
+tunnels-socks-open = Outros dispositivos poderão utilizar o proxy sem autenticação própria.
+tunnels-exposed-title = Iniciar túneis expostos à rede?
+tunnels-exposed-risk = Estes encaminhamentos não escutam só no loopback: outros dispositivos da rede poderão se conectar a eles enquanto estiverem ativos.
+tunnels-remote-unverified = Encaminhamentos remotos: o servidor SSH decide onde escutam. Com GatewayPorts habilitado, até um pedido em loopback pode ficar acessível pela rede do servidor, e isso não pode ser verificado daqui.
+tunnels-delete-running = Os túneis SSH ativos desta sessão serão parados.
+tunnels-edit-running = Os túneis desta sessão estão ativos. Pare-os antes de alterar a configuração.
+tunnels-stop-and-save = Parar túneis e salvar
+tunnels-forwardings = Encaminhamentos de portas
+tunnels-forwardings-help = Configure os túneis associados a esta sessão.
+tunnels-none = Nenhum túnel configurado.
+tunnels-group-note = Os encaminhamentos desta sessão são iniciados e interrompidos em conjunto.
+tunnels-edit-one = Editar túnel
+tunnels-remove-one = Remover da configuração
+tunnels-legacy = A configuração salva não pôde ser lida pelo editor e será mantida como está: { $text }
+tunnels-legacy-discard = Descartar e configurar de novo
+tunnels-form-add = Adicionar túnel SSH
+tunnels-form-edit = Editar túnel SSH
+tunnels-form-apply = Aplicar
+tunnels-form-kind = Tipo de encaminhamento
+tunnels-form-address = Endereço de escuta
+tunnels-form-host = Host de destino
+tunnels-form-saved-as = Configuração gerada
+tunnels-loopback-local = Escuta restrita ao seu computador.
+tunnels-gateway-ports = A exposição efetiva depende da política GatewayPorts do servidor.
+tunnels-socks-no-auth = O proxy SOCKS não possui autenticação própria.
 history-title = Histórico
 history-empty = Nenhuma conexão registrada ainda.
 history-clear = Limpar histórico
@@ -263,8 +311,6 @@ data-imported = { $count ->
 } em “{ $folder }”.
 data-exported = Salvo em { $path }
 sftp-open = Arquivos (SFTP)
-sftp-title = SFTP · { $name }
-sftp-close = Fechar
 sftp-connecting = Conectando…
 sftp-connection-closed = A conexão SFTP foi encerrada. Abra a sessão no terminal uma vez para aceitar a chave do host ou digitar a senha, ou guarde a senha na sessão.
 sftp-mkdir = Nova pasta
@@ -276,8 +322,6 @@ sftp-chmod = Permissões
 sftp-rename-label = Novo nome para “{ $name }”
 sftp-mkdir-label = Nome da pasta
 sftp-chmod-label = Modo de “{ $name }” (atual { $mode }), ex.: 644
-sftp-delete-file-body = Excluir o arquivo remoto “{ $name }”?
-sftp-delete-dir-body = Excluir a pasta remota “{ $name }”? Só pastas vazias podem ser excluídas.
 sftp-invalid-name = Informe um nome sem “/”
 sftp-invalid-mode = Informe um modo octal como 644 ou 0755
 sftp-queued = na fila
@@ -285,25 +329,96 @@ sftp-uploading = enviando { $size }
 sftp-done = concluído
 sftp-cancelled = cancelado
 sftp-clear = Limpar concluídos
-broadcast-all = Todos
-broadcast-none = Nenhum
-broadcast-pane = Este painel
-broadcast-placeholder = Comando para enviar aos terminais selecionados
-broadcast-confirm-production = Enviar para produção
-broadcast-send = Enviar para { $count }
-broadcast-off = Desligar
-broadcast-active = BROADCAST LIGADO → { $count ->
-    [one] 1 terminal
-   *[other] { $count } terminais
+broadcast-title = Broadcast
+broadcast-connected = { $count ->
+    [0] 0 conectados
+    [one] 1 conectado
+   *[other] { $count } conectados
 }
-broadcast-sent = enviado para { $count }
+broadcast-selected = { $count ->
+    [0] 0 selecionados
+    [one] 1 selecionado
+   *[other] { $count } selecionados
+}
+broadcast-search = Buscar terminais...
+broadcast-no-match = Nenhum terminal encontrado
+broadcast-section-connected = TERMINAIS CONECTADOS
+broadcast-section-unavailable = INDISPONÍVEIS
+broadcast-target-details = { $address } · painel { $pane }, aba { $tab }
+broadcast-empty-title = Nenhum terminal SSH aberto
+broadcast-empty-body = Abra sessões SSH em abas ou painéis e escolha aqui quais recebem o comando.
+broadcast-select-others = Selecionar sem tag PROD
+broadcast-select-others-short = + sem PROD
+broadcast-select-others-tooltip = Seleciona os terminais conectados sem a tag PROD. A falta da tag não garante que o ambiente seja seguro.
+broadcast-clear = Limpar
+broadcast-history = Histórico de envios
+broadcast-history-short = Histórico
+broadcast-history-empty = Nenhum comando enviado nesta execução
+broadcast-history-note = Somente em memória: é apagado ao fechar o Termora. “Enfileirado” não confirma a entrega nem a execução.
+broadcast-history-clear = Limpar histórico
+broadcast-reuse = Copiar para o campo de comando
+broadcast-hide = Ocultar painel (mantém rascunho e destinos)
+broadcast-no-targets = Nenhum destino selecionado. Escolha os terminais na barra lateral.
+broadcast-targets = { $count ->
+    [one] 1 terminal selecionado
+   *[other] { $count } terminais selecionados
+}
+broadcast-production-count = { $count } PROD
+broadcast-placeholder = Digite um comando...
+broadcast-hint = Ctrl+Enter para enviar
+broadcast-problem-lines = O broadcast envia uma linha por vez. Remova as quebras de linha.
+broadcast-problem-control = O texto contém caracteres de controle ou tabulações. Remova-os para enviar.
+broadcast-problem-invisible = O texto contém caracteres invisíveis que mudam sua leitura. Remova-os para enviar.
+broadcast-problem-long = O comando excede o limite de 4095 bytes de uma linha de terminal.
+broadcast-send-none = Enviar comando
+broadcast-send = { $count ->
+    [one] Enviar para 1 terminal
+   *[other] Enviar para { $count } terminais
+}
+broadcast-removed = Fora dos destinos, conexão encerrada: { $names }
+broadcast-review-cancelled = Envio cancelado: a conexão de { $names } foi encerrada. Nada foi enviado.
+broadcast-review-changed = Envio cancelado: os destinos mudaram durante a revisão. Nada foi enviado.
+broadcast-last = ÚLTIMO ENVIO
+broadcast-total-queued = { $count ->
+    [0] 0 enfileirados
+    [one] 1 enfileirado
+   *[other] { $count } enfileirados
+}
+broadcast-total-failed = { $count ->
+    [one] 1 falha
+   *[other] { $count } falhas
+}
+broadcast-total-skipped = { $count ->
+    [one] 1 ignorado
+   *[other] { $count } ignorados
+}
+broadcast-queued = Enfileirado
+broadcast-failed = Falha no envio
+broadcast-skipped = Ignorado
+broadcast-confirm-title = Enviar comando para produção?
+broadcast-confirm-body = O comando será enviado para { $count ->
+    [one] 1 terminal, de produção.
+   *[other] { $count } terminais, incluindo { $production } de produção.
+}
+broadcast-confirm-targets = DESTINOS
+broadcast-confirm-note = Revise o comando e certifique-se de que todos os terminais estão no contexto correto.
+broadcast-confirm = Confirmar envio
+broadcast-context = Verifique se os terminais selecionados estão prontos para receber comandos.
+broadcast-context-short = Terminais prontos? · Ctrl+Enter envia
+broadcast-locate = Localizar terminal
+broadcast-production-tag = Marcado como produção
+broadcast-review = Revisar destinos
+broadcast-review-title = Os destinos mudaram. Enviar mesmo assim?
+broadcast-review-body = O comando será enviado para { $count ->
+    [one] 1 terminal.
+   *[other] { $count } terminais.
+}
 density = Densidade da interface
 density-description = Espaçamento de painéis, listas e diálogos. A grade do terminal não muda.
 density-compact = Compacta
 density-standard = Padrão
 density-spacious = Espaçosa
 sessions-production-marker = produção
-sessions-tunnels-marker = túneis ativos
 ssh-invalid-host = O host deve ser um nome, endereço IP ou alias do ssh_config, sem espaços
 ssh-invalid-user = O usuário não pode começar com "-" nem conter espaços
 ssh-invalid-port = A porta deve estar entre 1 e 65535
@@ -313,8 +428,141 @@ tunnel-invalid-fields = "{ $spec }" tem número errado de campos
 tunnel-invalid-host = "{ $host }" não é um host de destino válido
 tunnel-duplicate-port = A porta { $port } é usada por dois túneis
 tunnel-invalid-address = "{ $address }" não é um endereço válido
-tunnel-port-busy = { $address }:{ $port } já está em uso ({ $error })
+tunnel-kind-local = Local (-L)
+tunnel-kind-remote = Remoto (-R)
+tunnel-kind-dynamic = Dinâmico (-D)
+tunnel-listen-local = Escuta no seu computador
+tunnel-listen-remote = Escuta no servidor SSH
+tunnel-target-via-server = Destino acessado pelo servidor SSH
+tunnel-target-via-local = Destino acessado pelo seu computador
+tunnel-socks = Proxy SOCKS4/5
+tunnel-explain-local = Acesse um serviço remoto através de uma porta no seu computador.
+tunnel-explain-remote = Disponibilize um serviço local através de uma porta no servidor SSH.
+tunnel-explain-dynamic = Utilize o servidor SSH como proxy SOCKS4/5.
+tunnel-error-port-busy = Porta local ocupada.
+tunnel-error-port-busy-at = Porta local ocupada: { $address } já está em uso.
+tunnel-error-remote = Não foi possível estabelecer o encaminhamento remoto.
+tunnel-error-auth = Falha de autenticação SSH.
+tunnel-error-refused = Conexão recusada pelo servidor.
+tunnel-error-timeout = Tempo limite de conexão excedido.
+tunnel-error-resolve = Não foi possível localizar o servidor.
+tunnel-error-host-key = Não foi possível verificar a identidade do servidor.
+tunnel-error-unknown = Não foi possível iniciar os túneis SSH.
+status-tunnels = { $count ->
+        [one] 1 túnel ativo
+       *[other] { $count } túneis ativos
+    }
+status-tunnels-groups = { $count } túneis · { $groups } sessões
+status-tunnels-tooltip = Encaminhamentos SSH confirmados como ativos. Clique para gerenciar.
+exit-tunnels-title = Encerrar o Termora?
+exit-tunnels-body = Há túneis SSH em execução. Ao sair, todos os encaminhamentos serão encerrados.
+exit-tunnels-confirm = Sair e encerrar túneis
 ssh-invalid-jump = Jump host inválido "{ $hop }": use [usuário@]host[:porta], separados por vírgula
 ssh-invalid-seconds = Keepalive e tempo limite devem estar entre 1 e { $max } segundos
 sftp-up = Pasta acima
 sftp-refresh = Atualizar
+files-title = Arquivos
+files-empty = Abra "Arquivos (SFTP)" no menu de uma sessão para navegar nos arquivos remotos aqui.
+sessions-new-session-tooltip = Nova sessão
+sessions-new-folder-tooltip = Nova pasta
+sessions-production-badge = PROD
+sessions-connected-marker = Conectada
+activity-settings = Configurações
+sessions-production-badge-short = P
+status-connected = Conectado
+status-connecting = Conectando…
+status-unverified = Em execução (estado não observável)
+status-failed = Falha na conexão
+status-lost = Conexão perdida
+status-closed = Desconectado
+status-local = Terminal local
+status-connected-in = Conectado em { $ms } ms
+status-broadcast = { $count ->
+    [one] Broadcast · 1 destino
+   *[other] Broadcast · { $count } destinos
+}
+status-broadcast-tooltip = Terminais selecionados para broadcast. Clique para abrir o painel.
+editor-general = Geral
+editor-authentication = Autenticação
+editor-connection = Conexão
+editor-tunnels = Túneis SSH
+editor-port = Porta
+editor-browse = Procurar…
+editor-discard-question = Descartar alterações não salvas?
+editor-discard = Descartar
+editor-keep-editing = Continuar editando
+editor-organization = Organização
+editor-protocol-local = Terminal local
+editor-protocol-ssh = SSH
+editor-host = Host
+editor-user = Usuário
+editor-command = Comando
+editor-identity-file = Chave privada
+editor-jump = Servidores intermediários (jump hosts)
+editor-keepalive = Keepalive (s)
+editor-timeout = Timeout de conexão (s)
+editor-tags = Tags
+editor-favorite = Adicionar aos favoritos
+editor-host-placeholder = nome, IP ou alias do ssh_config
+editor-openssh-default = padrão do OpenSSH
+editor-command-placeholder = shell padrão
+editor-directory-placeholder = diretório pessoal
+editor-jump-placeholder = usuário@host:porta, separados por vírgula
+editor-optional = opcional
+editor-tags-placeholder = separadas por vírgula
+editor-secret-any = Credencial de autenticação (senha ou passphrase da chave)
+editor-secret-password = Senha
+editor-secret-passphrase = Passphrase da chave privada
+editor-secret-keep = Manter a credencial salva
+editor-secret-replace = Substituir
+editor-secret-remove = Remover
+editor-secret-keyring = Guardada no chaveiro do sistema, nunca nos arquivos do Termora.
+ssh-close-terminal = Fechar terminal
+editor-saving = Salvando…
+sftp-hide = Ocultar painel (as transferências continuam)
+sftp-disconnect = Desconectar
+sftp-state-error = Erro
+sftp-edit-path = Digitar caminho
+sftp-hide-hidden = Ocultar arquivos ocultos
+sftp-empty = Pasta vazia
+sftp-download-to = Baixar para…
+sftp-transfers = Transferências
+sftp-transfers-pending = { $count } em andamento
+sftp-busy = Ainda há transferências para { $name }; aguarde ou cancele antes.
+files-docked = Os arquivos de { $name } estão abertos no gerenciador de arquivos (Ctrl+Shift+E mostra ou oculta).
+status-transfers = { $count ->
+    [one] 1 transferência · { $server }
+   *[other] { $count } transferências · { $server }
+}
+sftp-name-exists = “{ $name }” já existe aqui; escolha outro nome
+sftp-disconnect-body = { $count ->
+    [one] Desconectar cancela 1 transferência em andamento.
+   *[other] Desconectar cancela { $count } transferências em andamento.
+}
+sftp-disconnect-tooltip = Desconectar SFTP
+sftp-delete-file-title = Excluir arquivo remoto?
+sftp-delete-dir-title = Excluir pasta remota?
+sftp-delete-file-note = O arquivo será excluído permanentemente do servidor remoto.
+sftp-delete-dir-note = A pasta será excluída do servidor remoto; só pastas vazias podem ser excluídas.
+sftp-delete-file-action = Excluir arquivo
+sftp-delete-dir-action = Excluir pasta
+sftp-remote-files = Arquivos remotos
+sftp-column-name = Nome
+sftp-column-size = Tamanho
+sftp-cancel-transfer = Cancelar transferência
+files-maximize = Maximizar
+files-restore = Restaurar tamanho
+sftp-no-transfers = Nenhuma transferência ainda
+sftp-column-modified = Modificado
+sftp-column-permissions = Permissões
+sftp-column-owner = Proprietário
+sftp-column-group = Grupo
+sftp-no-match = Nenhum arquivo corresponde ao filtro
+sftp-filter = Filtrar arquivos…
+sftp-items = { $count ->
+    [one] 1 item
+   *[other] { $count } itens
+}
+files-position = Gerenciador de arquivos à direita
+files-position-description = Lista compacta ao lado do terminal em vez da tabela abaixo dele
+sftp-items-filtered = { $count } de { $total } itens

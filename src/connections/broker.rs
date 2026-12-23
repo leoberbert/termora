@@ -32,6 +32,8 @@ use std::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Established(u64),
+    /// Every forwarding of a background tunnel group is set up.
+    Ready(u64),
     /// A background `ssh`/`sftp` process ended; `message` is its last stderr
     /// lines (OpenSSH diagnostics, never secrets).
     Exited {

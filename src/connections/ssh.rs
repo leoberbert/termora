@@ -77,24 +77,47 @@ fn hop_ok(hop: &str) -> bool {
     }
 }
 
+/// The target field a validation error is about, so editors can point at it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetField {
+    Host,
+    User,
+    Port,
+    IdentityFile,
+    ProxyJump,
+    Keepalive,
+    Timeout,
+}
+
+/// A rejected target: which field and a localized explanation.
+#[derive(Clone, Debug)]
+pub struct Invalid {
+    pub field: TargetField,
+    pub message: String,
+}
+
 impl SshTarget {
     /// Trims the fields and rejects values OpenSSH could read as options or
     /// that cannot be a host, user, path or hop list.
-    pub fn validated(&self) -> Result<Self, String> {
+    pub fn validated(&self) -> Result<Self, Invalid> {
+        let invalid = |field, message| Err(Invalid { field, message });
         let host = self.host.trim().to_string();
         if !host_ok(&host) {
-            return Err(crate::fl!("ssh-invalid-host"));
+            return invalid(TargetField::Host, crate::fl!("ssh-invalid-host"));
         }
         let user = self.user.trim().to_string();
         if !user_ok(&user) {
-            return Err(crate::fl!("ssh-invalid-user"));
+            return invalid(TargetField::User, crate::fl!("ssh-invalid-user"));
         }
         if self.port == Some(0) {
-            return Err(crate::fl!("ssh-invalid-port"));
+            return invalid(TargetField::Port, crate::fl!("ssh-invalid-port"));
         }
         let identity_file = self.identity_file.trim().to_string();
         if identity_file.len() > 4096 || identity_file.chars().any(char::is_control) {
-            return Err(crate::fl!("ssh-invalid-identity"));
+            return invalid(
+                TargetField::IdentityFile,
+                crate::fl!("ssh-invalid-identity"),
+            );
         }
         let proxy_jump = self
             .proxy_jump
@@ -103,11 +126,17 @@ impl SshTarget {
             .filter(|hop| !hop.is_empty())
             .collect::<Vec<_>>();
         if let Some(hop) = proxy_jump.iter().find(|hop| !hop_ok(hop)) {
-            return Err(crate::fl!("ssh-invalid-jump", hop = hop.to_string()));
+            return invalid(
+                TargetField::ProxyJump,
+                crate::fl!("ssh-invalid-jump", hop = hop.to_string()),
+            );
         }
-        for value in [self.keepalive, self.connect_timeout].into_iter().flatten() {
-            if value == 0 || value > MAX_SECONDS {
-                return Err(crate::fl!("ssh-invalid-seconds", max = MAX_SECONDS));
+        for (field, value) in [
+            (TargetField::Keepalive, self.keepalive),
+            (TargetField::Timeout, self.connect_timeout),
+        ] {
+            if value.is_some_and(|v| v == 0 || v > MAX_SECONDS) {
+                return invalid(field, crate::fl!("ssh-invalid-seconds", max = MAX_SECONDS));
             }
         }
         Ok(Self {

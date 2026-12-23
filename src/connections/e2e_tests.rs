@@ -74,11 +74,17 @@ fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
 fn tunnel_args(target: &SshTarget, tunnels: &[Tunnel]) -> Vec<String> {
     let mut args = target.args(None);
     let destination = args.split_off(args.len() - 2);
+    // Same options as the app's tunnel groups.
     args.extend([
+        "-v".into(),
         "-N".into(),
         "-T".into(),
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
     ]);
     for t in tunnels {
         args.extend(t.args());
@@ -107,18 +113,17 @@ fn e2e_tunnels_forward_and_stop() {
         &tunnel_args(&target, &tunnels),
         &HashMap::new(),
         tx,
+        Some(background::Readiness::new(1, 0)),
     )
     .unwrap();
 
-    // -L
-    let body = eventually(|| {
-        TcpStream::connect(("127.0.0.1", local))
-            .ok()
-            .map(http_get)
-            .filter(|r| r.contains("hello"))
-    });
+    // Ready is reported once every forwarding, the remote one included, is
+    // up: no retries are needed after it.
+    assert_eq!(eventually(|| rx.try_recv().ok()), Event::Ready(1));
     println!("tunnel ready after {:?}", started.elapsed());
-    assert!(body.starts_with("HTTP/1.0 200"));
+    // -L
+    let body = http_get(TcpStream::connect(("127.0.0.1", local)).unwrap());
+    assert!(body.starts_with("HTTP/1.0 200"), "{body:?}");
     // The listener is taken now: a second start must be refused.
     assert!(tunnels[0].check_local_port().is_err());
     // -D: SOCKS5 CONNECT 127.0.0.1:18080
@@ -135,13 +140,7 @@ fn e2e_tunnels_forward_and_stop() {
     assert_eq!(reply[1], 0, "SOCKS connect failed");
     assert!(http_get(socks).contains("hello"));
     // -R (the server is this machine, so its listener is reachable here)
-    assert!(
-        eventually(|| TcpStream::connect(("127.0.0.1", remote))
-            .ok()
-            .map(http_get)
-            .filter(|r| r.contains("hello")))
-        .contains("hello")
-    );
+    assert!(http_get(TcpStream::connect(("127.0.0.1", remote)).unwrap()).contains("hello"));
 
     background::stop(pid);
     let event = eventually(|| rx.try_recv().ok());
@@ -164,17 +163,242 @@ fn e2e_tunnel_conflict_fails_instead_of_half_working() {
         &tunnel_args(&target, &tunnels),
         &HashMap::new(),
         tx,
+        Some(background::Readiness::new(0, 0)),
     )
     .unwrap();
+    // Never reported ready: the first event is the exit.
     let event = eventually(|| rx.try_recv().ok());
     let Event::Exited {
         success, message, ..
     } = event
     else {
-        panic!()
+        panic!("{event:?}")
     };
     assert!(!success);
-    assert!(message.to_lowercase().contains("forward"), "{message}");
+    assert_eq!(
+        super::tunnels::summary(&message),
+        crate::fl!(
+            "tunnel-error-port-busy-at",
+            address = format!("127.0.0.1:{port}")
+        ),
+        "{message}"
+    );
+    // The -v trace stays out of the details shown to the user.
+    assert!(!message.contains("debug1"), "{message}");
+}
+
+#[test]
+#[ignore]
+fn e2e_remote_forward_refused_is_reported() {
+    let Some((_, target)) = setup() else { return };
+    // The test server's own port is taken on the server side.
+    let port = target.port.unwrap_or(22);
+    let tunnels = Tunnel::parse_list(&format!("R {port}:127.0.0.1:18080")).unwrap();
+    let (tx, mut rx) = mpsc::unbounded();
+    background::spawn(
+        4,
+        "ssh",
+        &tunnel_args(&target, &tunnels),
+        &HashMap::new(),
+        tx,
+        Some(background::Readiness::new(1, 0)),
+    )
+    .unwrap();
+    let event = eventually(|| rx.try_recv().ok());
+    let Event::Exited { message, .. } = event else {
+        panic!("{event:?}")
+    };
+    assert_eq!(
+        super::tunnels::summary(&message),
+        crate::fl!("tunnel-error-remote"),
+        "{message}"
+    );
+}
+
+/// Waits for the next event, failing after 10 s.
+fn next_event(rx: &mut mpsc::UnboundedReceiver<Event>) -> Event {
+    eventually(|| rx.try_recv().ok())
+}
+
+/// No process is left in the group `pid` led.
+fn group_gone(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks for existence.
+    unsafe { libc::kill(-(pid as i32), 0) != 0 }
+}
+
+#[test]
+#[ignore]
+fn e2e_jump_host_ready_means_the_destination_and_stop_ends_the_chain() {
+    let Some((_, target)) = setup() else { return };
+    // Through the test server to itself, under another name (OpenSSH
+    // refuses a jump to the same name as the destination).
+    let target = SshTarget {
+        host: "localhost".into(),
+        proxy_jump: "127.0.0.1:22222".into(),
+        ..target
+    };
+    let local = free_port();
+    let tunnels = Tunnel::parse_list(&format!("L {local}:127.0.0.1:18080")).unwrap();
+    let mut args = tunnel_args(&target, &tunnels);
+    let at = args.len() - 2;
+    args.splice(
+        at..at,
+        ["-o".into(), "HostKeyAlias=[127.0.0.1]:22222".into()],
+    );
+    let (tx, mut rx) = mpsc::unbounded();
+    let pid = background::spawn(
+        5,
+        "ssh",
+        &args,
+        &HashMap::new(),
+        tx,
+        Some(background::Readiness::new(0, 1)),
+    )
+    .unwrap();
+    assert_eq!(next_event(&mut rx), Event::Ready(5));
+    // Ready only after the destination's own listener is up.
+    assert!(http_get(TcpStream::connect(("127.0.0.1", local)).unwrap()).contains("hello"));
+    background::stop(pid);
+    assert!(matches!(next_event(&mut rx), Event::Exited { id: 5, .. }));
+    eventually(|| group_gone(pid).then_some(()));
+    assert!(
+        TcpListener::bind(("127.0.0.1", local)).is_ok(),
+        "port released"
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_rejected_login_is_reported_as_an_authentication_failure() {
+    let Some((_, target)) = setup() else { return };
+    // A user the server does not have: every key is refused.
+    let target = SshTarget {
+        user: "termora-no-such-user".into(),
+        ..target
+    };
+    let tunnels = Tunnel::parse_list(&format!("D {}", free_port())).unwrap();
+    let (tx, mut rx) = mpsc::unbounded();
+    let env = HashMap::from([("SSH_ASKPASS_REQUIRE".to_string(), "never".to_string())]);
+    background::spawn(
+        6,
+        "ssh",
+        &tunnel_args(&target, &tunnels),
+        &env,
+        tx,
+        Some(background::Readiness::new(0, 0)),
+    )
+    .unwrap();
+    let Event::Exited { message, .. } = next_event(&mut rx) else {
+        panic!("never ready without a login")
+    };
+    assert_eq!(
+        super::tunnels::summary(&message),
+        crate::fl!("tunnel-error-auth"),
+        "{message}"
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_unknown_host_key_is_reported_and_not_accepted() {
+    let Some((_, target)) = setup() else { return };
+    let tunnels = Tunnel::parse_list(&format!("D {}", free_port())).unwrap();
+    let mut args = tunnel_args(&target, &tunnels);
+    let at = args.len() - 2;
+    // A name with no known_hosts entry, under strict checking (the fixture's).
+    args.splice(
+        at..at,
+        ["-o".into(), "HostKeyAlias=termora-unknown-host".into()],
+    );
+    let (tx, mut rx) = mpsc::unbounded();
+    background::spawn(
+        8,
+        "ssh",
+        &args,
+        &HashMap::new(),
+        tx,
+        Some(background::Readiness::new(0, 0)),
+    )
+    .unwrap();
+    let Event::Exited { message, .. } = next_event(&mut rx) else {
+        panic!("never ready with an unverified server")
+    };
+    assert_eq!(
+        super::tunnels::summary(&message),
+        crate::fl!("tunnel-error-host-key"),
+        "{message}"
+    );
+}
+
+#[test]
+#[ignore]
+fn e2e_forwardings_from_the_ssh_config_are_found_before_starting() {
+    let Some((dir, target)) = setup() else { return };
+    let tmp = std::env::temp_dir().join(format!("termora-e2e-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let config = tmp.join("config");
+    let base = std::fs::read_to_string(dir.join("ssh_config")).unwrap();
+    std::fs::write(
+        &config,
+        format!("{base}\n  LocalForward 15555 127.0.0.1:80\n"),
+    )
+    .unwrap();
+    let wrapper = tmp.join("ssh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/ssh -F {} \"$@\"\n",
+            config.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = block_on(super::tunnels::check_effective_config(
+        wrapper.display().to_string(),
+        &target,
+    ))
+    .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("localforward"), "{found:?}");
+    // The plain fixture configuration has none.
+    assert!(
+        block_on(super::tunnels::check_effective_config(
+            "ssh".into(),
+            &target
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore]
+fn e2e_ipv6_loopback_forward() {
+    let Some((_, target)) = setup() else { return };
+    let Ok(probe) = TcpListener::bind("[::1]:0") else {
+        println!("IPv6 loopback unavailable: skipped");
+        return;
+    };
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let tunnels = Tunnel::parse_list(&format!("L [::1]:{port}:127.0.0.1:18080")).unwrap();
+    assert!(tunnels[0].is_loopback());
+    let (tx, mut rx) = mpsc::unbounded();
+    let pid = background::spawn(
+        7,
+        "ssh",
+        &tunnel_args(&target, &tunnels),
+        &HashMap::new(),
+        tx,
+        Some(background::Readiness::new(0, 0)),
+    )
+    .unwrap();
+    assert_eq!(next_event(&mut rx), Event::Ready(7));
+    assert!(http_get(TcpStream::connect(("::1", port)).unwrap()).contains("hello"));
+    background::stop(pid);
+    assert!(matches!(next_event(&mut rx), Event::Exited { id: 7, .. }));
 }
 
 #[test]
@@ -190,6 +414,7 @@ fn e2e_sftp_browse_edit_and_transfer() {
         &sftp::master_args(&target, &control, None),
         &HashMap::new(),
         tx,
+        None,
     )
     .unwrap();
     eventually(|| control.exists().then_some(()));

@@ -177,9 +177,7 @@ sessions-favorite = Favorite
 sessions-unfavorite = Remove from favorites
 sessions-name = Name
 sessions-description = Description
-sessions-command = Command (empty: default shell)
 sessions-directory = Working directory
-sessions-tags = Tags (comma separated)
 sessions-folder = Folder
 sessions-top-level = (Top level)
 sessions-delete-session-body = Delete the session “{ $name }”? This cannot be undone.
@@ -188,48 +186,90 @@ sessions-delete-folder-body = Delete the folder “{ $name }” and { $count ->
    *[other] its { $count } sessions
 }? This cannot be undone.
 sessions-protocol = Connection type
-sessions-protocol-local = Local shell or command
-sessions-protocol-ssh = SSH (OpenSSH)
-sessions-host = Host (name, IP or ssh_config alias)
-sessions-port = Port (empty: default)
-sessions-user = User (empty: default)
 sessions-auth = Authentication
 sessions-auth-auto = Automatic (agent, keys, password)
 sessions-auth-key = Public key only
 sessions-auth-password = Password only
-sessions-identity-file = Private key file (optional)
-sessions-proxy-jump = Jump hosts (user@host:port, comma separated)
 sessions-keepalive = Keepalive interval, seconds (optional)
 sessions-timeout = Connect timeout, seconds (optional)
-sessions-secret = Password or key passphrase (stored in the system keyring)
-sessions-secret-stored = A secret is stored in the keyring; type to replace it
-sessions-secret-remove = Remove the stored secret
 sessions-secret-unavailable = Secure storage is not available in this build
 sessions-secret-invalid = The secret cannot contain line breaks
 sessions-number-invalid = { $field }: enter a whole number
-ssh-connecting = Connecting to { $target }…
-ssh-connected = Connected to { $target }
-ssh-connected-in = Connected to { $target } in { $ms } ms
-ssh-unverified = SSH to { $target } (connection state not observable)
-ssh-closed = Session closed
-ssh-failed = Could not connect to { $target } (ssh exit code { $code }); see the output above
-ssh-lost = Connection to { $target } lost
-ssh-killed = ssh was terminated
 ssh-reconnect = Reconnect
-ssh-close = Close tab
-sessions-tunnels = Tunnels: L 8080:host:80, R 9000:localhost:3000, D 1080 (comma separated; listen on 127.0.0.1 unless an address is given)
-toggle-broadcast = Broadcast to several terminals
-tunnels-title = Tunnels
-tunnels-empty = No SSH session has tunnels. Add them in the session editor.
+toggle-broadcast = Broadcast to SSH terminals
+tunnels-title = SSH tunnels
 tunnels-stopped = Stopped
 tunnels-starting = Starting…
-tunnels-running = Running
-tunnels-failed = Failed: { $error }
+tunnels-running = Active
+tunnels-stopping = Stopping…
+tunnels-lost = Connection lost
+tunnels-lost-summary = The tunnel connection ended unexpectedly.
+tunnels-failed = Failed
 tunnels-ended = The tunnel connection ended
 tunnels-exit-error = ssh exited with an error
-tunnels-exposed = ⚠ Listens on a non-loopback address: reachable from other machines
+tunnels-summary-changing = { $count } changing
+tunnels-reconnect = Reconnect
+tunnels-unmanaged = The OpenSSH configuration has forwardings or options Termora does not manage. Review the SSH configuration before starting these tunnels.
+tunnels-start-timeout = The forwardings were not confirmed in time. The SSH process was stopped.
+tunnel-side-local = listens here
+tunnel-side-remote = on the server
+tunnels-exposed-short = Exposed to the network
+tunnels-tree-marker = { $count ->
+        [one] Active tunnels: 1 forwarding
+       *[other] Active tunnels: { $count } forwardings
+    }
+tunnels-socks-exposed = This proxy may be reachable from other devices on the network, without authentication of its own.
+tunnels-remote-requested = Requested listen address: { $address }. The actual exposure depends on the SSH server configuration.
+tunnels-form-back = Back to the list
 tunnels-start = Start tunnels
 tunnels-stop = Stop tunnels
+tunnels-cancel = Cancel start
+tunnels-retry = Try again
+tunnels-manage = Manage tunnels
+tunnels-edit = Edit tunnels
+tunnels-copy-config = Copy configuration
+tunnels-details = Technical details
+tunnels-details-hide = Hide technical details
+tunnels-copy-details = Copy details
+tunnels-add = Add tunnel
+tunnels-search = Search tunnels…
+tunnels-summary = { $running } active · { $stopped } stopped · { $failed } failed
+tunnels-count = { $count ->
+        [one] 1 forwarding
+       *[other] { $count } forwardings
+    }
+tunnels-empty-title = No tunnels configured
+tunnels-empty-body = Set up SSH forwardings to reach local or remote services securely.
+tunnels-no-match-title = No tunnels found
+tunnels-no-match-body = Try another session, address or port.
+tunnels-clear-search = Clear search
+tunnels-pick-session = Choose the SSH session for the new tunnel:
+tunnels-exposed-warning = This forwarding may be reachable from other devices on the network.
+tunnels-socks-open = Other devices could use the proxy, which has no authentication of its own.
+tunnels-exposed-title = Start tunnels exposed to the network?
+tunnels-exposed-risk = These forwardings do not listen on loopback only: other devices on the network can connect to them while they run.
+tunnels-remote-unverified = Remote forwardings: the SSH server decides where they listen. With GatewayPorts enabled even a loopback request may be reachable from the server's network, and that cannot be checked from here.
+tunnels-delete-running = The active SSH tunnels of this session will be stopped.
+tunnels-edit-running = This session's tunnels are active. Stop them before changing the configuration.
+tunnels-stop-and-save = Stop tunnels and save
+tunnels-forwardings = Port forwardings
+tunnels-forwardings-help = Configure the tunnels of this session.
+tunnels-none = No tunnels configured.
+tunnels-group-note = This session's forwardings start and stop together.
+tunnels-edit-one = Edit tunnel
+tunnels-remove-one = Remove from configuration
+tunnels-legacy = The saved configuration could not be read by the editor and is kept as is: { $text }
+tunnels-legacy-discard = Discard and configure again
+tunnels-form-add = Add SSH tunnel
+tunnels-form-edit = Edit SSH tunnel
+tunnels-form-apply = Apply
+tunnels-form-kind = Forwarding type
+tunnels-form-address = Listen address
+tunnels-form-host = Destination host
+tunnels-form-saved-as = Generated configuration
+tunnels-loopback-local = Listens on this computer only.
+tunnels-gateway-ports = The actual exposure depends on the server's GatewayPorts policy.
+tunnels-socks-no-auth = The SOCKS proxy has no authentication of its own.
 history-title = History
 history-empty = No connections recorded yet.
 history-clear = Clear history
@@ -257,8 +297,6 @@ data-imported = Imported { $count ->
 } into “{ $folder }”.
 data-exported = Saved to { $path }
 sftp-open = Files (SFTP)
-sftp-title = SFTP · { $name }
-sftp-close = Close
 sftp-connecting = Connecting…
 sftp-connection-closed = The SFTP connection closed. Open the session in a terminal once to accept the host key or type the password, or store it in the session.
 sftp-mkdir = New folder
@@ -270,8 +308,6 @@ sftp-chmod = Permissions
 sftp-rename-label = New name for “{ $name }”
 sftp-mkdir-label = Folder name
 sftp-chmod-label = Mode for “{ $name }” (now { $mode }), e.g. 644
-sftp-delete-file-body = Delete the remote file “{ $name }”?
-sftp-delete-dir-body = Delete the remote folder “{ $name }”? Only empty folders can be deleted.
 sftp-invalid-name = Enter a name without “/”
 sftp-invalid-mode = Enter an octal mode such as 644 or 0755
 sftp-queued = queued
@@ -279,25 +315,78 @@ sftp-uploading = uploading { $size }
 sftp-done = done
 sftp-cancelled = cancelled
 sftp-clear = Clear finished
-broadcast-all = All
-broadcast-none = None
-broadcast-pane = This pane
-broadcast-placeholder = Command to send to the selected terminals
-broadcast-confirm-production = Send to production
-broadcast-send = Send to { $count }
-broadcast-off = Turn off
-broadcast-active = BROADCAST ON → { $count ->
-    [one] 1 terminal
-   *[other] { $count } terminals
+broadcast-title = Broadcast
+broadcast-connected = { $count } connected
+broadcast-selected = { $count } selected
+broadcast-search = Search terminals...
+broadcast-no-match = No terminal found
+broadcast-section-connected = CONNECTED TERMINALS
+broadcast-section-unavailable = UNAVAILABLE
+broadcast-target-details = { $address } · pane { $pane }, tab { $tab }
+broadcast-empty-title = No SSH terminal open
+broadcast-empty-body = Open SSH sessions in tabs or panes, then choose here which ones receive the command.
+broadcast-select-others = Select without PROD tag
+broadcast-select-others-short = + no PROD
+broadcast-select-others-tooltip = Selects connected terminals without the PROD tag. A missing tag does not make an environment safe.
+broadcast-clear = Clear
+broadcast-history = Sent commands
+broadcast-history-short = Sent
+broadcast-history-empty = No command sent since Termora started
+broadcast-history-note = In memory only: erased when Termora closes. “Queued” does not confirm delivery or execution.
+broadcast-history-clear = Clear history
+broadcast-reuse = Copy to the command field
+broadcast-hide = Hide panel (keeps draft and destinations)
+broadcast-no-targets = No destination selected. Choose terminals in the side panel.
+broadcast-targets = { $count ->
+    [one] 1 terminal selected
+   *[other] { $count } terminals selected
 }
-broadcast-sent = sent to { $count }
+broadcast-production-count = { $count } PROD
+broadcast-placeholder = Type a command...
+broadcast-hint = Ctrl+Enter to send
+broadcast-problem-lines = Broadcast sends one line at a time. Remove the line breaks.
+broadcast-problem-control = The text contains control characters or tabs. Remove them to send.
+broadcast-problem-invisible = The text contains invisible characters that change how it reads. Remove them to send.
+broadcast-problem-long = The command exceeds the 4095 bytes of a terminal line.
+broadcast-send-none = Send command
+broadcast-send = { $count ->
+    [one] Send to 1 terminal
+   *[other] Send to { $count } terminals
+}
+broadcast-removed = No longer a destination, connection ended: { $names }
+broadcast-review-cancelled = Not sent: the connection to { $names } ended.
+broadcast-review-changed = Not sent: the destinations changed during the review.
+broadcast-last = LAST COMMAND
+broadcast-total-queued = { $count } queued
+broadcast-total-failed = { $count } failed
+broadcast-total-skipped = { $count } skipped
+broadcast-queued = Queued
+broadcast-failed = Not sent
+broadcast-skipped = Skipped
+broadcast-confirm-title = Send command to production?
+broadcast-confirm-body = The command will be sent to { $count ->
+    [one] 1 production terminal.
+   *[other] { $count } terminals, { $production } of them production.
+}
+broadcast-confirm-targets = DESTINATIONS
+broadcast-confirm-note = Review the command and make sure every terminal is in the right context.
+broadcast-confirm = Confirm and send
+broadcast-context = Make sure the selected terminals are ready to receive commands.
+broadcast-context-short = Terminals ready? · Ctrl+Enter sends
+broadcast-locate = Locate terminal
+broadcast-production-tag = Marked as production
+broadcast-review = Review destinations
+broadcast-review-title = The destinations changed. Send anyway?
+broadcast-review-body = The command will be sent to { $count ->
+    [one] 1 terminal.
+   *[other] { $count } terminals.
+}
 density = Interface density
 density-description = Spacing of panels, lists and dialogs. The terminal grid is not affected.
 density-compact = Compact
 density-standard = Standard
 density-spacious = Spacious
 sessions-production-marker = production
-sessions-tunnels-marker = tunnels on
 ssh-invalid-host = The host must be a host name, IP address or ssh_config alias without spaces
 ssh-invalid-user = The user name cannot start with "-" or contain spaces
 ssh-invalid-port = The port must be between 1 and 65535
@@ -307,8 +396,141 @@ tunnel-invalid-fields = "{ $spec }" has the wrong number of fields
 tunnel-invalid-host = "{ $host }" is not a valid destination host
 tunnel-duplicate-port = Port { $port } is used by two tunnels
 tunnel-invalid-address = "{ $address }" is not a valid address
-tunnel-port-busy = { $address }:{ $port } is already in use ({ $error })
+tunnel-kind-local = Local (-L)
+tunnel-kind-remote = Remote (-R)
+tunnel-kind-dynamic = Dynamic (-D)
+tunnel-listen-local = Listens on your computer
+tunnel-listen-remote = Listens on the SSH server
+tunnel-target-via-server = Destination reached by the SSH server
+tunnel-target-via-local = Destination reached by your computer
+tunnel-socks = SOCKS4/5 proxy
+tunnel-explain-local = Reach a remote service through a port on your computer.
+tunnel-explain-remote = Offer a local service through a port on the SSH server.
+tunnel-explain-dynamic = Use the SSH server as a SOCKS4/5 proxy.
+tunnel-error-port-busy = Local port in use.
+tunnel-error-port-busy-at = Local port in use: { $address } is already taken.
+tunnel-error-remote = The remote forwarding could not be set up.
+tunnel-error-auth = SSH authentication failed.
+tunnel-error-refused = The server refused the connection.
+tunnel-error-timeout = The connection timed out.
+tunnel-error-resolve = The server could not be found.
+tunnel-error-host-key = The server's identity could not be verified.
+tunnel-error-unknown = The SSH tunnels could not be started.
+status-tunnels = { $count ->
+        [one] 1 active tunnel
+       *[other] { $count } active tunnels
+    }
+status-tunnels-groups = { $count } tunnels · { $groups } sessions
+status-tunnels-tooltip = SSH forwardings confirmed active. Click to manage.
+exit-tunnels-title = Quit Termora?
+exit-tunnels-body = SSH tunnels are running. Quitting ends all of their forwardings.
+exit-tunnels-confirm = Quit and stop tunnels
 ssh-invalid-jump = Invalid jump host "{ $hop }": use [user@]host[:port], separated by commas
 ssh-invalid-seconds = Keepalive and timeout must be between 1 and { $max } seconds
 sftp-up = Parent folder
 sftp-refresh = Refresh
+files-title = Files
+files-empty = Open "Files (SFTP)" from a session's menu to browse its remote files here.
+sessions-new-session-tooltip = New session
+sessions-new-folder-tooltip = New folder
+sessions-production-badge = PROD
+sessions-connected-marker = Connected
+activity-settings = Settings
+sessions-production-badge-short = P
+status-connected = Connected
+status-connecting = Connecting…
+status-unverified = Running (state not observable)
+status-failed = Connection failed
+status-lost = Connection lost
+status-closed = Disconnected
+status-local = Local terminal
+status-connected-in = Connected in { $ms } ms
+status-broadcast = { $count ->
+    [one] Broadcast · 1 destination
+   *[other] Broadcast · { $count } destinations
+}
+status-broadcast-tooltip = Terminals selected for broadcast. Click to open the panel.
+editor-general = General
+editor-authentication = Authentication
+editor-connection = Connection
+editor-tunnels = SSH tunnels
+editor-port = Port
+editor-browse = Browse…
+editor-discard-question = Discard unsaved changes?
+editor-discard = Discard
+editor-keep-editing = Keep editing
+editor-organization = Organization
+editor-protocol-local = Local terminal
+editor-protocol-ssh = SSH
+editor-host = Host
+editor-user = User
+editor-command = Command
+editor-identity-file = Private key
+editor-jump = Jump hosts
+editor-keepalive = Keepalive (s)
+editor-timeout = Connection timeout (s)
+editor-tags = Tags
+editor-favorite = Add to favorites
+editor-host-placeholder = name, IP or ssh_config alias
+editor-openssh-default = OpenSSH default
+editor-command-placeholder = default shell
+editor-directory-placeholder = home directory
+editor-jump-placeholder = user@host:port, separated by commas
+editor-optional = optional
+editor-tags-placeholder = separated by commas
+editor-secret-any = Authentication credential (password or key passphrase)
+editor-secret-password = Password
+editor-secret-passphrase = Private key passphrase
+editor-secret-keep = Keep the saved credential
+editor-secret-replace = Replace it
+editor-secret-remove = Remove it
+editor-secret-keyring = Stored in the system keyring, never in Termora's files.
+ssh-close-terminal = Close terminal
+editor-saving = Saving…
+sftp-hide = Hide panel (transfers continue)
+sftp-disconnect = Disconnect
+sftp-state-error = Error
+sftp-edit-path = Type a path
+sftp-hide-hidden = Hide hidden files
+sftp-empty = Empty folder
+sftp-download-to = Download to…
+sftp-transfers = Transfers
+sftp-transfers-pending = { $count } in progress
+sftp-busy = Transfers to { $name } are still running; wait or cancel them first.
+files-docked = Files of { $name } are open in the file manager (Ctrl+Shift+E shows or hides it).
+status-transfers = { $count ->
+    [one] 1 transfer · { $server }
+   *[other] { $count } transfers · { $server }
+}
+sftp-name-exists = "{ $name }" already exists here; choose another name
+sftp-disconnect-body = { $count ->
+    [one] Disconnecting cancels 1 transfer in progress.
+   *[other] Disconnecting cancels { $count } transfers in progress.
+}
+sftp-disconnect-tooltip = Disconnect SFTP
+sftp-delete-file-title = Delete remote file?
+sftp-delete-dir-title = Delete remote folder?
+sftp-delete-file-note = The file is removed permanently from the remote server.
+sftp-delete-dir-note = The folder is removed from the remote server; only empty folders can be deleted.
+sftp-delete-file-action = Delete file
+sftp-delete-dir-action = Delete folder
+sftp-remote-files = Remote files
+sftp-column-name = Name
+sftp-column-size = Size
+sftp-cancel-transfer = Cancel transfer
+files-maximize = Maximize
+files-restore = Restore size
+sftp-no-transfers = No transfers yet
+sftp-column-modified = Modified
+sftp-column-permissions = Permissions
+sftp-column-owner = Owner
+sftp-column-group = Group
+sftp-no-match = No file matches the filter
+sftp-filter = Filter files…
+sftp-items = { $count ->
+    [one] 1 item
+   *[other] { $count } items
+}
+files-position = File manager on the right
+files-position-description = Compact list beside the terminal instead of a table below it
+sftp-items-filtered = { $count } of { $total } items

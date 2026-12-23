@@ -37,3 +37,11 @@ Mapear tokens para classes/estilos e tema público do libcosmic antes de tocar a
 | Traduções longas | pt-BR quebra linha no painel sem cortar | Captura em pt-BR |
 
 Limites: com densidade diferente de Padrão, "seguir o sistema" vira uma cópia do tema do desktop no momento da escolha (mudanças posteriores do desktop só entram ao reabrir ou trocar o tema). Escala fracionária e alto contraste do sistema não foram validados (exigiriam mudar a saída do compositor em uso). Ícones próprios do app não foram desenhados; os de estado vêm do tema de ícones do sistema.
+
+## Painel inferior compartilhado
+
+Arquivos, Transferências, Broadcast e Histórico de envios são abas de um único painel sob o terminal: mesmo divisor, maximizar e ocultar. A altura é lembrada por ferramenta (35 % para Arquivos, 28 % para Broadcast; no máximo 65 %). A barra lateral escolhe, o painel inferior opera e a área central executa; uma ferramenta nova entra como aba, não como outro painel.
+
+- Âmbar marca atenção e produção (`warning_button`, `badge_style`); vermelho fica para ações destrutivas e falhas.
+- Estados só afirmam o que o aplicativo observa ("Enfileirado", não "Executado").
+- Um campo de painel com foco retém Ctrl+C, colar e selecionar tudo; com um diálogo aberto, nem o terminal nem os atalhos do aplicativo respondem.

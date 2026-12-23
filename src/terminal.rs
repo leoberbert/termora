@@ -460,6 +460,14 @@ impl Terminal {
         self.notifier.notify(input);
     }
 
+    /// Queues input like typing does and reports whether the terminal still
+    /// accepts it. Queued bytes are written in order by the PTY thread.
+    pub fn try_input(&self, input: Vec<u8>) -> bool {
+        let queued = self.notifier.0.send(Msg::Input(input.into())).is_ok();
+        self.scroll(TerminalScroll::Bottom);
+        queued
+    }
+
     /// Pid of the process started in the PTY.
     pub fn shell_pid(&self) -> Option<u32> {
         self.shell_pid

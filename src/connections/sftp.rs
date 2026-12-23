@@ -24,7 +24,33 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: u64,
     pub mode: String,
+    pub owner: String,
+    pub group: String,
+    /// As the server prints it (`Dec 22 14:10` or `Dec 22  2025`).
     pub modified: String,
+    /// Orders `modified`: entries with a time (the last six months) after
+    /// those with a year; then month, day and time.
+    pub modified_key: u64,
+}
+
+/// Sort key of an `ls -l` date; unknown parts sort first.
+fn date_key(month: &str, day: &str, time_or_year: &str) -> u64 {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let month = MONTHS
+        .iter()
+        .position(|m| month.to_lowercase().starts_with(m))
+        .map_or(0, |m| m as u64 + 1);
+    let day: u64 = day.parse().unwrap_or(0);
+    let (year, minutes) = match time_or_year.split_once(':') {
+        Some((h, m)) => (
+            9999,
+            h.parse::<u64>().unwrap_or(0) * 60 + m.parse::<u64>().unwrap_or(0),
+        ),
+        None => (time_or_year.parse().unwrap_or(0), 0),
+    };
+    ((year * 13 + month) * 32 + day) * 1440 + minutes
 }
 
 /// Arguments of the control connection. `control` is the socket path.
@@ -107,7 +133,10 @@ pub fn parse_listing(output: &str) -> Vec<Entry> {
             is_dir: bytes[0] == b'd',
             size: columns[4].parse().unwrap_or(0),
             mode: columns[0].to_string(),
+            owner: columns[2].to_string(),
+            group: columns[3].to_string(),
             modified: format!("{} {} {}", columns[5], columns[6], columns[7]),
+            modified_key: date_key(columns[5], columns[6], columns[7]),
         });
     }
     entries.sort_by(|a, b| {
@@ -222,20 +251,37 @@ pub fn start_transfer(args: Vec<String>, command: String) -> io::Result<Transfer
 }
 
 /// Local path for a download: `dir/name`, or `dir/name (n)` if taken.
-pub fn free_local_path(dir: &Path, name: &str) -> PathBuf {
+/// A local path for `name` in `dir` that neither exists nor is `reserved`
+/// (destinations of transfers that have not created their file yet).
+pub fn free_local_path(dir: &Path, name: &str, reserved: impl Fn(&Path) -> bool) -> PathBuf {
+    let free = |p: &Path| !p.exists() && !reserved(p);
     let candidate = dir.join(name);
-    if !candidate.exists() {
+    if free(&candidate) {
         return candidate;
     }
     (2..)
         .map(|n| dir.join(format!("{name} ({n})")))
-        .find(|p| !p.exists())
+        .find(|p| free(p))
         .unwrap_or(candidate)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_reads_owner_group_and_orders_dates() {
+        let out = "drwxr-xr-x    2 alice    devs         4096 Dec 22 14:10 logs\n\
+                   -rw-r--r--    1 root     root           22 Jan  3  2024 old.conf\n";
+        let entries = parse_listing(out);
+        assert_eq!(
+            (entries[0].owner.as_str(), entries[0].group.as_str()),
+            ("alice", "devs")
+        );
+        assert_eq!(entries[1].owner, "root");
+        // A time (recent) sorts after a year.
+        assert!(entries[0].modified_key > entries[1].modified_key);
+    }
 
     #[test]
     fn listing_keeps_names_with_spaces_and_sorts_dirs_first() {

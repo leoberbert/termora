@@ -292,7 +292,11 @@ fn validate_draft(draft: &SessionDraft) -> Result<SessionDraft, StoreError> {
         }
         // Local command and directory do not apply to SSH sessions.
         Protocol::Ssh(target) => (
-            Protocol::Ssh(target.validated().map_err(StoreError::Invalid)?),
+            Protocol::Ssh(
+                target
+                    .validated()
+                    .map_err(|e| StoreError::Invalid(e.message))?,
+            ),
             String::new(),
             String::new(),
         ),

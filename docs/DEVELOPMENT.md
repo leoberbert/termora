@@ -25,7 +25,7 @@ Não usar `~/.ssh`, o keyring pessoal nem servidores reais. O teste da Fase 3 us
 
 ### Túneis e SFTP
 
-`cargo test --release e2e_ -- --ignored --test-threads=1` com `TERMORA_E2E_DIR` apontando para a mesma estrutura descrita em `src/connections/e2e_tests.rs` (sshd sem root em 127.0.0.1:22222, wrapper de `ssh`, servidor HTTP em 127.0.0.1:18080). Sem a variável os testes não fazem nada.
+`cargo test --release e2e_ -- --ignored --test-threads=1` com `TERMORA_E2E_DIR` apontando para a mesma estrutura descrita em `src/connections/e2e_tests.rs` (sshd sem root em 127.0.0.1:22222, wrapper de `ssh`, servidor HTTP em 127.0.0.1:18080 servindo `$TERMORA_E2E_DIR/remote`). Sem a variável os testes não fazem nada. Cobrem `-L`/`-D`/`-R` com confirmação de prontidão, porta local ocupada, `-R` recusado, login recusado, host key desconhecida, jump host (prontidão do destino e encerramento da cadeia), IPv6 em `::1`, encaminhamentos herdados encontrados por `ssh -G` e SFTP. O teste do SFTP altera `remote/`; recrie o arquivo `a b*c.txt` antes de rodar de novo.
 
 Automação da interface por XTEST só com a área de trabalho livre: com o usuário usando outra janela, o foco muda e as teclas simuladas podem ir para outra aplicação.
 

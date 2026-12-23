@@ -38,9 +38,9 @@ SSH interativo, autenticação por chave/agente/senha digitada, passphrase ou se
 
 | Funcionalidade | Estado | Verificação |
 |---|---|---|
-| Túneis `-L`/`-R`/`-D` | Implementado: perfis por sessão, início/parada, estado, conflito de porta, loopback padrão | Teste com sshd local: HTTP via `-L`, SOCKS5 via `-D`, `-R`, porta ocupada, parada libera a porta |
+| Túneis `-L`/`-R`/`-D` | Implementado: gerenciador por sessão, editor estruturado, prontidão confirmada pelo OpenSSH, erros classificados, confirmação de exposição (inclusive `-R`), bloqueio de encaminhamentos herdados, tempo limite de início, proteção ao editar/excluir/sair | Testes com sshd local: `-L`/`-D`/`-R`, porta ocupada, `-R` recusado, login recusado, host key desconhecida, jump host, IPv6, `ssh -G`; indicador nas abas não implementado |
 | SFTP | Implementado: navegar, ocultos, mkdir, renomear, chmod, excluir, upload, download, fila (2), progresso de download, cancelamento | Teste com sshd local (nomes com espaço, aspas, `*` e `[]`; arquivo-isca não afetado; 50 MB; cancelamento) |
-| Broadcast | Implementado: barra permanente, destinos fixados, por aba/painel/pasta, confirmação para produção | Regra de envio por teste unitário; interface exercitada: confirmação de produção, seleção, aba nova não entra |
+| Broadcast | Implementado: seleção explícita por terminal SSH, campo de comando no painel inferior, confirmação para produção, resultado por terminal, histórico em memória | Testes unitários de seleção, validação, confirmação, queda e ausência de reenvio; interface exercitada com 3 e 4 conexões a `sshd` local, divisões, download SFTP simultâneo e queda durante a revisão |
 | Histórico | Implementado para conexões SSH | Testes de store e de `Connection`; interface: falha e fechamento registrados |
 | Workspaces | Implementado sem divisões (abas no painel atual) | Testes de store; interface: salvar, reabrir, excluir |
 | Importação/exportação | `~/.ssh/config`, Zash, SecureCRT (metadados), Termora; exportação/backup sem segredos | Testes de parser e de importação transacional |

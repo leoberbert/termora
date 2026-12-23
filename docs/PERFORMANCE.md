@@ -201,6 +201,19 @@ Leitura: com GPU o Flatpak abriu mais rápido e com menos memória (pilha gráfi
 
 Os tempos de build de contêiner incluem instalar dependências e o `rustup`, e foram medidos com três builds simultâneos; não servem como referência de CI.
 
+## Redesenho — SFTP inferior, túneis e broadcast
+
+Intercalado, Wayland, painel oculto, catálogo vazio. Máquina em uso por outros programas durante a medição: os tempos absolutos dos dois binários ficaram acima das rodadas anteriores, então só a comparação entre eles vale. O lote PTY usado aqui (40 mil linhas em Python) não é o mesmo programa das rodadas anteriores. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term `wgpu` (n=6) | 836 [770–846] | 221,3 | 1,0 [0–2] | 231 [208–270] |
+| termora `wgpu` (n=6) | 822 [798–878] | 225,6 | 0,0 [0–2] | 219 [175–245] |
+| cosmic-term `tiny-skia` (n=4) | 372 [349–387] | 44,5 | 3,0 [2–22] | 248 [222–286] |
+| termora `tiny-skia` (n=4) | 404 [386–407] | 48,4 | 2,0 [1–17] | 247 [228–267] |
+
+Leitura: sem regressão mensurável no lote PTY nem na CPU em repouso. RSS +4 MiB sobre a referência (era +3 MiB na Fase 6). Em `tiny-skia` a janela abre ~30 ms depois, diferença já vista na Fase 5. Todas as 20 rodadas encerraram com código 0 e sem filho restante. A verificação dos destinos de broadcast só percorre as abas quando há seleção; seu custo sob saída intensa não foi medido. Rebuild release incremental 40 s; 85 testes unitários em 0,3 s; 9 testes de ponta a ponta em 1,8 s. Binário: 68,2 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.
