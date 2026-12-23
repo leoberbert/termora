@@ -7,6 +7,8 @@
 //! nothing reaches a shell. Host key verification, `known_hosts`, the agent and
 //! `~/.ssh/config` stay under OpenSSH's control.
 
+use std::path::Path;
+
 /// Upper bound for keepalive and connect timeout values, in seconds.
 pub const MAX_SECONDS: u32 = 3600;
 
@@ -222,6 +224,22 @@ impl SshTarget {
         // Everything after `--` is the destination, never an option.
         args.push("--".into());
         args.push(self.host.clone());
+        args
+    }
+
+    /// Arguments for the `ssh` of a terminal, which others may join at the
+    /// socket `control` for as long as it runs.
+    pub fn shared_args(&self, local_command: Option<&str>, control: &Path) -> Vec<String> {
+        let mut args = self.args(local_command);
+        let destination = args.split_off(args.len() - 2);
+        args.extend([
+            "-M".into(),
+            "-S".into(),
+            control.to_string_lossy().into_owned(),
+            "-o".into(),
+            "ControlPersist=no".into(),
+        ]);
+        args.extend(destination);
         args
     }
 

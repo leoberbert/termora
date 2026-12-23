@@ -39,6 +39,10 @@ impl IconCache {
         bundle!("go-up-symbolic", 16);
         bundle!("sidebar-hidden-symbolic", 16);
         bundle!("sidebar-shown-symbolic", 16);
+        bundle!("system-computer-symbolic", 14);
+        bundle!("system-cpu-symbolic", 14);
+        bundle!("system-disk-symbolic", 14);
+        bundle!("system-memory-symbolic", 14);
         bundle!("view-more-symbolic", 16);
         bundle!("window-close-symbolic", 16);
 

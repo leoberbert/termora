@@ -65,11 +65,15 @@ pub fn context_menu(
         item(fl!("split-vertical"), Action::PaneSplitVertical),
         item(fl!("pane-toggle-maximize"), Action::PaneToggleMaximized),
         MenuItem::Divider,
-        MenuItem::CheckBox(
-            fl!("window-header"),
-            None,
-            config.show_headerbar,
-            TabAction(entity, Action::ShowHeaderBar(!config.show_headerbar)),
+        // Says what it does instead of a check mark, whose column would push
+        // the label out of line with the others.
+        item(
+            if config.show_headerbar {
+                fl!("hide-headerbar")
+            } else {
+                fl!("show-headerbar")
+            },
+            Action::ShowHeaderBar(!config.show_headerbar),
         ),
         MenuItem::Divider,
     ];
@@ -275,22 +279,31 @@ pub fn menu_bar<'a>(
                             ],
                         ),
                         MenuItem::Divider,
-                        MenuItem::CheckBox(
-                            fl!("menu-sidebar"),
+                        MenuItem::Button(
+                            if config.show_sidebar {
+                                fl!("hide-sidebar")
+                            } else {
+                                fl!("show-sidebar")
+                            },
                             None,
-                            config.show_sidebar,
                             Action::ToggleSidebar,
                         ),
-                        MenuItem::CheckBox(
-                            fl!("menu-sessions-panel"),
+                        MenuItem::Button(
+                            if config.panel_shown() {
+                                fl!("hide-sessions")
+                            } else {
+                                fl!("show-sessions")
+                            },
                             None,
-                            config.panel_shown(),
                             Action::ToggleSessions,
                         ),
-                        MenuItem::CheckBox(
-                            fl!("menu-broadcast"),
+                        MenuItem::Button(
+                            if broadcast_open {
+                                fl!("hide-broadcast")
+                            } else {
+                                fl!("show-broadcast")
+                            },
                             None,
-                            broadcast_open,
                             Action::ToggleBroadcast,
                         ),
                         MenuItem::Divider,

@@ -16,7 +16,7 @@ use cosmic::{
     cosmic_theme::{self, Density},
     executor,
     iced::{
-        self, Alignment, Color, Event, Length, Limits, Padding, Subscription,
+        self, Alignment, Animation, Color, Event, Length, Limits, Padding, Subscription,
         advanced::graphics::text::font_system,
         clipboard, event,
         futures::SinkExt,
@@ -46,7 +46,7 @@ use std::{
     process,
     rc::Rc,
     sync::{LazyLock, Mutex, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -78,6 +78,8 @@ mod localize;
 mod session_log;
 mod sessions;
 mod settings;
+mod slide;
+mod system;
 mod tree_view;
 
 use menu::menu_bar;
@@ -505,6 +507,9 @@ pub enum Message {
     RowActionsClose,
     ToggleSessions,
     ToggleSidebar,
+    /// Redraws while a side panel slides.
+    SlideFrame,
+    SystemUsage((Option<u64>, system::Report)),
     /// Output settled: a shell may be in another directory.
     DirectoriesCheck,
     /// Activity bar: show a side panel view (or hide the panel if it is shown).
@@ -730,6 +735,9 @@ pub struct App {
     sessions: sessions::panel::SessionsPanel,
     /// Panel width while its resize handle is dragged.
     panel_drag: Option<f32>,
+    /// The activity bar and the side panel sliding in or out.
+    sidebar_slide: Animation<bool>,
+    panel_slide: Animation<bool>,
     /// Closing the window was asked while tunnels run; `true` when it came
     /// from closing the last tab (a new tab replaces it if the user stays).
     exit_prompt: Option<bool>,
@@ -771,6 +779,9 @@ pub struct App {
     restore_prompt: Option<settings::Restore>,
     tab_rename: Option<TabRename>,
     log_notice: Option<LogNotice>,
+    /// The last system report, and the connection it is about; none for this
+    /// computer.
+    system: (Option<u64>, system::Report),
     /// A look at the shells' directories is scheduled.
     directories_due: bool,
     /// Where Termora was started, for its first terminal.
@@ -1290,7 +1301,8 @@ impl App {
         Task::batch([self.show_title(pane), self.update_focus()])
     }
 
-    /// Shows the title of a pane's active tab in the header and the window.
+    /// Shows the title of a pane's active tab in the window title. The header
+    /// always shows the name of the application.
     fn show_title(&mut self, pane: pane_grid::Pane) -> Task<Message> {
         let files = self.sync_files();
         let title = match self.pane_model.panes.get(pane) {
@@ -1312,7 +1324,6 @@ impl App {
             Some(title) => format!("{title} — {}", identity::APP_NAME),
             None => identity::APP_NAME.to_string(),
         };
-        self.set_header_title(title.unwrap_or_default());
         let title = match self.core.main_window_id() {
             Some(window_id) => self.set_window_title(window_title, window_id),
             None => Task::none(),
@@ -1927,6 +1938,19 @@ impl App {
 }
 
 impl App {
+    /// Slides the activity bar and the side panel to where the settings say.
+    fn sync_slides(&mut self) {
+        let now = Instant::now();
+        for (slide, shown) in [
+            (&mut self.sidebar_slide, self.config.show_sidebar),
+            (&mut self.panel_slide, self.config.panel_shown()),
+        ] {
+            if slide.value() != shown {
+                slide.go_mut(shown, now);
+            }
+        }
+    }
+
     fn activity_bar_width(&self) -> f32 {
         if self.config.show_sidebar {
             design::ACTIVITY_BAR_WIDTH
@@ -2065,15 +2089,6 @@ impl App {
     }
 
     /// Header items in the text color; libcosmic draws them in the accent one.
-    fn header_item<'a>(&self, item: Element<'a, Message>) -> Element<'a, Message> {
-        let focused = self.core.focused_window() == self.core.main_window_id();
-        widget::container(item)
-            .class(cosmic::theme::Container::custom(design::header_item_style(
-                focused,
-            )))
-            .into()
-    }
-
     /// Horizontal grab bar above the bottom file manager.
     fn files_handle(&self) -> Element<'_, Message> {
         let active = self.files_drag.is_some();
@@ -2413,6 +2428,7 @@ impl App {
                     //TODO: update syntax theme by clearing tabs, only if needed
                     let sessions_changed = config.panel_shown() != self.config.panel_shown();
                     self.config = *config;
+                    self.sync_slides();
                     if self.panel_drag.is_none() {
                         self.sessions.set_width(f32::from(self.config.panel_width));
                     }
@@ -3115,6 +3131,7 @@ impl App {
                 if show && !self.config.show_sidebar {
                     config_set!(show_sidebar, true);
                 }
+                self.sync_slides();
                 let load = if show {
                     self.sessions.ensure_loaded()
                 } else {
@@ -3128,6 +3145,7 @@ impl App {
             }
             Message::ToggleSidebar => {
                 config_set!(show_sidebar, !self.config.show_sidebar);
+                self.sync_slides();
                 let load = if self.config.panel_shown() {
                     self.sessions.ensure_loaded()
                 } else {
@@ -3139,6 +3157,8 @@ impl App {
                 }
                 return Task::batch([load, self.update_focus()]);
             }
+            Message::SlideFrame => {}
+            Message::SystemUsage(report) => self.system = report,
             Message::DirectoriesCheck => {
                 self.directories_due = false;
                 return self.check_directories();
@@ -5838,9 +5858,20 @@ impl App {
 
         let hooks = self.ssh_hooks(id, secret);
         let token = hooks.token.clone();
-        let (program, args) = match client {
-            connections::ssh::Client::Shell => ("ssh", target.args(hooks.local_command.as_deref())),
-            connections::ssh::Client::Sftp => ("sftp", target.sftp_args()),
+        // In the private directory of the broker's socket.
+        let control = self
+            .ssh_broker
+            .as_ref()
+            .filter(|_| client == connections::ssh::Client::Shell)
+            .and_then(|broker| broker.socket_path().parent())
+            .map(|dir| dir.join(format!("tab-{}-{id}.sock", process::id())));
+        let hook = hooks.local_command.as_deref();
+        let (program, args) = match (client, &control) {
+            (connections::ssh::Client::Shell, Some(control)) => {
+                ("ssh", target.shared_args(hook, control))
+            }
+            (connections::ssh::Client::Shell, None) => ("ssh", target.args(hook)),
+            (connections::ssh::Client::Sftp, _) => ("sftp", target.sftp_args()),
         };
         let env = hooks.env;
         let options = tty::Options {
@@ -5933,6 +5964,7 @@ impl App {
             client,
             token,
         );
+        connection.control = control;
         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
             connection.production = production
                 || tab_model
@@ -6547,6 +6579,99 @@ impl App {
         }
     }
 
+    /// Whose system the status bar shows: this computer for a local terminal,
+    /// the server for a connected SSH one. None while there is no server to
+    /// ask, so local numbers never pass for its own.
+    fn system_source(&self) -> Option<system::Source> {
+        let tabs = self.pane_model.active()?;
+        let Some(connection) = tabs.data::<connections::Connection>(tabs.active()) else {
+            return Some(system::Source::Local);
+        };
+        let control = connection.control.as_ref()?;
+        (connection.state == connections::State::Connected).then(|| {
+            system::Source::Remote(
+                connection.id,
+                system::remote_args(&connection.target, control),
+            )
+        })
+    }
+
+    /// Distribution, processor, memory and disk of [`Self::system_source`].
+    /// Usage is only icons and numbers when the bar has little room; what the bar
+    /// says of the terminal comes first.
+    fn system_status(&self, color: Color) -> Option<Element<'_, Message>> {
+        let source = self.system_source()?;
+        let (connection, report) = &self.system;
+        // The state of a connection takes more room.
+        let room = if connection.is_some() { 800.0 } else { 640.0 };
+        // Still the report of the tab shown before.
+        if self.window_width < room
+            || *connection != source.connection()
+            || *report == system::Report::default()
+        {
+            return None;
+        }
+        let compact = self.window_width < 1100.0
+            || self.log_notice.is_some()
+            || !self.keyring_waits.is_empty()
+            || self.sessions.transfers_pending() > 0;
+        let item = |icon: &'static str, label: String| {
+            widget::row::with_capacity(2)
+                .push(
+                    icon_cache_get(icon, 14).class(cosmic::theme::Svg::Custom(std::rc::Rc::new(
+                        move |_| cosmic::iced::widget::svg::Style { color: Some(color) },
+                    ))),
+                )
+                .push(
+                    widget::text::caption(label)
+                        .class(cosmic::theme::Text::Color(color))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .spacing(4)
+                .align_y(Alignment::Center)
+        };
+        let cpu = report.cpu.map(|value| fl!("status-cpu", value = value));
+        let memory = report
+            .memory
+            .map(|value| fl!("status-memory", value = value));
+        let disk = report.disk.map(|value| fl!("status-disk", value = value));
+        let mut tip = vec![
+            self.pane_model
+                .active()
+                .and_then(|tabs| tabs.data::<connections::Connection>(tabs.active()))
+                .map_or_else(|| fl!("status-this-computer"), |c| c.name.clone()),
+        ];
+        tip.extend(report.distribution.clone());
+        tip.extend([&cpu, &memory, &disk].into_iter().flatten().cloned());
+
+        let mut row = widget::row::with_capacity(4)
+            .spacing(12)
+            .align_y(Alignment::Center);
+        if let Some(name) = &report.distribution {
+            row = row.push(item("system-computer-symbolic", name.clone()));
+        }
+        for (icon, label, value) in [
+            ("system-cpu-symbolic", cpu, report.cpu),
+            ("system-memory-symbolic", memory, report.memory),
+            ("system-disk-symbolic", disk, report.disk),
+        ] {
+            if let Some((label, value)) = label.zip(value) {
+                row = row.push(item(
+                    icon,
+                    if compact { format!("{value}%") } else { label },
+                ));
+            }
+        }
+        Some(
+            widget::tooltip(
+                widget::container(row).padding([0, 0, 0, 12]),
+                widget::text::caption(tip.join("\n")),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
+        )
+    }
+
     /// Window-wide status of the focused terminal (the focused pane's active
     /// tab, so splits report where commands actually go).
     fn status_bar(&self) -> Element<'_, Message> {
@@ -6666,7 +6791,16 @@ impl App {
                 widget::tooltip::Position::Top,
             ));
         }
-        row = row.push(widget::Space::new().width(Length::Fill).height(1));
+        // Takes what the rest leaves: with little room, the system gives way
+        // and never the production warning of the broadcast.
+        let mut row = widget::row::with_capacity(8)
+            .push(
+                widget::container(row.push(self.system_status(secondary)))
+                    .width(Length::Fill)
+                    .clip(true),
+            )
+            .spacing(8)
+            .align_y(Alignment::Center);
         if let Some(notice) = &self.log_notice {
             let file = notice
                 .path
@@ -6780,7 +6914,7 @@ impl App {
             let color: Color = if production {
                 c.warning_text_color().into()
             } else {
-                c.accent_text_color().into()
+                c.text_button.on.into()
             };
             let label = if self.window_width < 900.0 {
                 destinations.to_string()
@@ -7014,6 +7148,7 @@ impl Application for App {
         // Tab is handled here, see [`access::TabStep`].
         core.set_keyboard_nav(false);
         core.window.content_container = false;
+        core.window.header_title = identity::APP_NAME.to_string();
         core.window.show_headerbar = flags.config.show_headerbar;
         // The sessions panel is opt-in; the choice is remembered.
         let mut sessions = sessions::panel::SessionsPanel::new();
@@ -7134,22 +7269,36 @@ impl Application for App {
 
         let about = About::default()
             .name(identity::APP_NAME)
-            .icon(widget::icon::from_name(Self::APP_ID))
+            // Bundled: the system may not have it installed, or have an older one.
+            .icon(widget::icon::from_svg_bytes(include_bytes!(
+                "../res/icons/hicolor/256x256/apps/io.github.leoberbert.Termora.svg"
+            )))
             .version(env!("CARGO_PKG_VERSION"))
-            .author("System76 (COSMIC Terminal upstream)")
+            .author("Leonardo Berbert")
             .comments(fl!("app-description"))
             .license("GPL-3.0-only")
-            .license_url("https://spdx.org/licenses/GPL-3.0-only")
-            .developers([("System76", "info@system76.com")])
+            .license_url("https://github.com/leoberbert/termora/blob/main/LICENSE")
+            .copyright("© 2026 Leonardo Berbert\n© System76")
             .links([
                 (fl!("repository"), "https://github.com/leoberbert/termora"),
                 (
                     fl!("support"),
                     "https://github.com/leoberbert/termora/issues",
                 ),
+                (
+                    fl!("about-changes"),
+                    "https://github.com/leoberbert/termora/blob/main/CHANGELOG.md",
+                ),
+                (fl!("about-author"), "https://github.com/leoberbert"),
+                (
+                    fl!("about-upstream"),
+                    "https://github.com/pop-os/cosmic-term",
+                ),
             ]);
 
         let key_binds = key_binds(&flags.shortcuts_config);
+        let sidebar_slide = slide::animation(flags.config.show_sidebar);
+        let panel_slide = slide::animation(flags.config.panel_shown());
         let mut app = Self {
             core,
             about,
@@ -7204,6 +7353,9 @@ impl Application for App {
             password_mgr: Default::default(),
             sessions,
             panel_drag: None,
+            sidebar_slide,
+            panel_slide,
+            system: Default::default(),
             exit_prompt: None,
             close_prompt: None,
             paste_prompt: None,
@@ -7393,32 +7545,30 @@ impl Application for App {
                 ))
                 .on_press(Message::ToggleSidebar)
                 .padding(8)
-                .class(design::activity_button(shown)),
+                .class(style::Button::Icon),
                 if shown {
                     fl!("hide-sidebar")
                 } else {
                     fl!("show-sidebar")
                 },
             ),
-            self.header_item(menu_bar(
+            menu_bar(
                 &self.core,
                 &self.config,
                 &self.key_binds,
                 self.broadcast.open,
-            )),
+            ),
         ]
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![
-            self.header_item(named(
-                widget::button::custom(icon_cache_get("list-add-symbolic", 16))
-                    .on_press(Message::TabNew)
-                    .padding(8)
-                    .class(style::Button::Icon),
-                fl!("new-tab"),
-            )),
-        ]
+        vec![named(
+            widget::button::custom(icon_cache_get("list-add-symbolic", 16))
+                .on_press(Message::TabNew)
+                .padding(8)
+                .class(style::Button::Icon),
+            fl!("new-tab"),
+        )]
     }
 
     fn view_window(&self, window_id: window::Id) -> Element<'_, Message> {
@@ -7783,10 +7933,24 @@ impl Application for App {
 
         let sftp_docked = self.sftp_docked();
         let mut content = widget::row::with_capacity(6);
-        if self.config.show_sidebar {
-            content = content.push(self.activity_bar());
+        // All sampled at the same instant. The places stay in the row when
+        // empty, so what comes after them keeps its state.
+        let now = Instant::now();
+        let progress = |slide: &Animation<bool>| slide.interpolate(0.0_f32, 1.0, now);
+        // Width in view of what is sliding.
+        let mut sliding = 0.0;
+        let shown = progress(&self.sidebar_slide);
+        if shown > 0.0 {
+            let width = design::ACTIVITY_BAR_WIDTH;
+            if shown < 1.0 {
+                sliding += width * shown;
+            }
+            content = content.push(slide::panel(self.activity_bar(), width * (1.0 - shown)));
+        } else {
+            content = content.push(widget::Space::new());
         }
-        if self.config.panel_shown() {
+        let shown = progress(&self.panel_slide);
+        if shown > 0.0 {
             // Keep room for the terminal in narrow windows.
             let max = (self.window_width - self.activity_bar_width() - 360.0)
                 .max(f32::from(config::PANEL_WIDTH_MIN));
@@ -7794,7 +7958,7 @@ impl Application for App {
                 .panel_drag
                 .unwrap_or(f32::from(self.config.panel_width))
                 .min(max);
-            content = content
+            let panel = widget::row::with_capacity(2)
                 .push(
                     widget::container(match self.sessions.current_view() {
                         sessions::panel::View::Broadcast => self
@@ -7839,10 +8003,17 @@ impl Application for App {
                     .class(cosmic::theme::Container::custom(design::side_panel_style)),
                 )
                 .push(self.resize_handle(false));
+            let width = width + design::RESIZE_HANDLE_WIDTH;
+            if shown < 1.0 {
+                sliding += width * shown;
+            }
+            content = content.push(slide::panel(panel, width * (1.0 - shown)));
+        } else {
+            content = content.push(widget::Space::new());
         }
         // Always the same wrapper, so the widget tree (and the handle's
         // double-click state) is stable; it only listens while dragging.
-        content = content.push(main);
+        content = content.push(slide::beside(main, sliding));
         let sftp_width = self.sftp_width();
         if sftp_docked
             && let Some(sftp) = self
@@ -7893,7 +8064,20 @@ impl Application for App {
         struct TerminalEventSubscription;
         struct ConnectionEventSubscription;
 
+        let now = Instant::now();
+        let sliding = self.sidebar_slide.is_animating(now) || self.panel_slide.is_animating(now);
+
         Subscription::batch([
+            if sliding {
+                // The same source of frames as libcosmic's own animations.
+                #[cfg(feature = "wayland")]
+                let frames = window::wayland_frames().map(|_| Message::SlideFrame);
+                #[cfg(not(feature = "wayland"))]
+                let frames = window::frames().map(|_| Message::SlideFrame);
+                frames
+            } else {
+                Subscription::none()
+            },
             cosmic::keyboard_nav::subscription().map(Message::KeyboardNav),
             event::listen_with(|event, status, window_id| {
                 let message = match event {
@@ -7968,6 +8152,13 @@ impl Application for App {
                     .map(|_| Message::Sessions(sessions::panel::SessionsMessage::Tick))
             } else {
                 Subscription::none()
+            },
+            // Another tab is another source: the one before stops.
+            match self.system_source() {
+                Some(source) => {
+                    Subscription::run_with(source, system::watch).map(Message::SystemUsage)
+                }
+                None => Subscription::none(),
             },
             Subscription::run_with(TypeId::of::<ConnectionEventSubscription>(), |_| {
                 stream::channel(

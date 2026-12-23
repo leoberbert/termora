@@ -102,6 +102,42 @@ fn tunnel_args(target: &SshTarget, tunnels: &[Tunnel]) -> Vec<String> {
 
 #[test]
 #[ignore]
+fn e2e_system_report_joins_the_connection_of_the_tab() {
+    use crate::system::{Source, remote_args, watch};
+    let Some((dir, target)) = setup() else { return };
+    let control = dir.join(format!("tab-{}.sock", std::process::id()));
+    let args = remote_args(&target, &control);
+    // No connection to join: it must not make its own.
+    let mut alone = watch(&Source::Remote(1, args.clone()));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(alone.try_recv().is_err());
+    drop(alone);
+
+    let mut shell = std::process::Command::new("ssh")
+        .args(target.shared_args(None, &control))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually(|| control.exists().then_some(()));
+    let mut reports = watch(&Source::Remote(2, args));
+    let (id, report) = eventually(|| {
+        let next = reports.try_recv().ok()?;
+        next.1.cpu.is_some().then_some(next)
+    });
+    assert_eq!(id, Some(2));
+    assert!(report.distribution.is_some() && report.memory.is_some() && report.disk.is_some());
+
+    // Leaving the shell ends the connection, even while it is being read.
+    drop(shell.stdin.take());
+    let left = Instant::now();
+    assert!(shell.wait().unwrap().success());
+    assert!(left.elapsed() < Duration::from_secs(2));
+    assert!(!control.exists());
+}
+
+#[test]
+#[ignore]
 fn e2e_tunnels_forward_and_stop() {
     let Some((_, target)) = setup() else { return };
     let (local, dynamic, remote) = (free_port(), free_port(), free_port());

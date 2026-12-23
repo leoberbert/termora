@@ -72,6 +72,8 @@ pub struct Connection {
     pub production: bool,
     /// Broker token of this attempt, if the broker is available.
     pub token: Option<String>,
+    /// Socket where others may join this connection.
+    pub control: Option<std::path::PathBuf>,
     pub state: State,
     pub started: Instant,
     /// Time from start to the established hook.
@@ -104,6 +106,7 @@ impl Connection {
                 State::Unverified
             },
             token,
+            control: None,
             started: Instant::now(),
             connected_after: None,
             exit_code: None,

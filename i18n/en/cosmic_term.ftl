@@ -11,6 +11,9 @@ new-terminal = New terminal
 ## About
 repository = Repository
 support = Support
+about-changes = What’s new
+about-author = Author on GitHub
+about-upstream = Based on COSMIC Terminal
 
 ## Color schemes
 color-schemes = Color schemes
@@ -64,7 +67,7 @@ show-pane-borders = Show split borders
 
 ### Advanced
 show-headerbar = Show header
-window-header = Window header
+hide-headerbar = Hide header
 show-header-description = When hidden, show it again from the right-click menu.
 tab-new-inherit-working-directory = New tabs inherit the directory
 tab-new-inherit-working-directory-description = Opens new local terminals in the active terminal's directory.
@@ -109,9 +112,10 @@ new-tab = New tab
 new-window = New window
 profile = Profile
 menu-profiles = Manage profiles…
-menu-sidebar = Side bar
-menu-sessions-panel = Sessions panel
-menu-broadcast = SSH broadcast
+show-sessions = Show sessions panel
+hide-sessions = Hide sessions panel
+show-broadcast = Show SSH broadcast
+hide-broadcast = Hide SSH broadcast
 duplicate-tab = Duplicate tab
 rename-tab = Rename tab…
 rename-tab-title = Rename tab
@@ -435,6 +439,10 @@ status-failed = Connection failed
 status-lost = Connection lost
 status-closed = Disconnected
 status-local = Local terminal
+status-this-computer = This computer
+status-cpu = CPU: { $value }%
+status-memory = Memory: { $value }%
+status-disk = Disk: { $value }%
 status-connected-in = Connected in { $ms } ms
 status-broadcast = { $count ->
     [one] Broadcast · 1 destination

@@ -56,17 +56,9 @@ fn date_key(month: &str, day: &str, time_or_year: &str) -> u64 {
 
 /// Arguments of the control connection. `control` is the socket path.
 pub fn master_args(target: &SshTarget, control: &Path, hook: Option<&str>) -> Vec<String> {
-    let mut args = target.args(hook);
+    let mut args = target.shared_args(hook, control);
     let destination = args.split_off(args.len() - 2);
-    args.extend([
-        "-M".into(),
-        "-N".into(),
-        "-T".into(),
-        "-S".into(),
-        control.to_string_lossy().into_owned(),
-        "-o".into(),
-        "ControlPersist=no".into(),
-    ]);
+    args.extend(["-N".into(), "-T".into()]);
     args.extend(destination);
     args
 }

@@ -13,6 +13,9 @@ new-terminal = Novo terminal
 
 repository = Repositório
 support = Suporte
+about-changes = Novidades
+about-author = Autor no GitHub
+about-upstream = Baseado no COSMIC Terminal
 
 ## Color schemes
 
@@ -72,6 +75,7 @@ focus-follow-mouse = Foco de digitação segue o mouse
 ### Advanced
 
 show-headerbar = Mostrar cabeçalho
+hide-headerbar = Ocultar cabeçalho
 show-header-description = Quando oculto, mostre-o de novo pelo menu do botão direito.
 # Find
 find-placeholder = Localizar...
@@ -88,9 +92,10 @@ new-tab = Nova aba
 new-window = Nova janela
 profile = Perfil
 menu-profiles = Gerenciar perfis…
-menu-sidebar = Barra lateral
-menu-sessions-panel = Painel de sessões
-menu-broadcast = Broadcast SSH
+show-sessions = Mostrar painel de sessões
+hide-sessions = Ocultar painel de sessões
+show-broadcast = Mostrar Broadcast SSH
+hide-broadcast = Ocultar Broadcast SSH
 duplicate-tab = Duplicar aba
 rename-tab = Renomear aba…
 rename-tab-title = Renomear aba
@@ -157,7 +162,6 @@ copy-link = Copiar link
 tab-new-inherit-working-directory = Novas abas herdam o diretório
 tab-new-inherit-working-directory-description = Abre novos terminais locais no diretório do terminal ativo.
 show-pane-borders = Mostrar bordas das divisões
-window-header = Cabeçalho da janela
 move-tab-left = Mover para a esquerda
 move-tab-right = Mover para a direita
 
@@ -467,6 +471,10 @@ status-failed = Falha na conexão
 status-lost = Conexão perdida
 status-closed = Desconectado
 status-local = Terminal local
+status-this-computer = Este computador
+status-cpu = CPU: { $value }%
+status-memory = Memória: { $value }%
+status-disk = Disco: { $value }%
 status-connected-in = Conectado em { $ms } ms
 status-broadcast = { $count ->
     [one] Broadcast · { $count } destino

@@ -6,7 +6,7 @@
 //! Terminal colors stay with the ANSI color scheme chosen separately.
 
 use cosmic::cosmic_theme::{
-    CornerRadii, Density, ThemeBuilder,
+    Component, Container, CornerRadii, Density, ThemeBuilder,
     palette::{Srgb, Srgba},
 };
 use std::sync::Arc;
@@ -122,9 +122,152 @@ fn radii() -> CornerRadii {
     }
 }
 
+// ---- menu and button states ----
+
+/// Lightness (L*) steps of a filled button when hovered and pressed.
+const FILLED_STEPS: [f32; 2] = [5.0, 10.0];
+/// Lowest contrast of accent-colored button text on any surface below it.
+const TEXT_BUTTON_CONTRAST: f32 = 4.7;
+
+/// `amount` of `b` over `a`, in sRGB.
+fn mix(a: Srgba, b: Srgba, amount: f32) -> Srgba {
+    let channel = |a: f32, b: f32| ((a + (b - a) * amount) * 255.0).round() / 255.0;
+    Srgba::new(
+        channel(a.red, b.red),
+        channel(a.green, b.green),
+        channel(a.blue, b.blue),
+        1.0,
+    )
+}
+
+fn with_alpha(mut color: Srgba, alpha: f32) -> Srgba {
+    color.alpha = alpha;
+    color
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Srgba) -> f32 {
+    let channel = |v: f32| {
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.red) + 0.7152 * channel(c.green) + 0.0722 * channel(c.blue)
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast(a: Srgba, b: Srgba) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// CIE L*, the perceived lightness from 0 to 100.
+fn lightness(c: Srgba) -> f32 {
+    let y = luminance(c);
+    if y <= 0.008_856 {
+        y * 903.3
+    } else {
+        116.0 * y.cbrt() - 16.0
+    }
+}
+
+/// First mix of `from` towards `to`, in 1% steps, that `accept` takes.
+fn mix_until(from: Srgba, to: Srgba, accept: impl Fn(Srgba) -> bool) -> Srgba {
+    (0..100)
+        .map(|step| mix(from, to, step as f32 / 100.0))
+        .find(|&color| accept(color))
+        .unwrap_or(to)
+}
+
+fn set_states(component: &mut Component, [base, hover, pressed]: [Srgba; 3], on: Srgba) {
+    component.base = base;
+    component.hover = hover;
+    component.pressed = pressed;
+    component.selected = hover;
+    component.on = on;
+    component.on_disabled = with_alpha(on, 0.5);
+}
+
+/// Replaces the menu and button states libcosmic derives with one rule for all
+/// palettes: states move away from the panel, lighter in dark themes and darker
+/// in light ones, and keep their text readable.
+fn equalize(theme: &mut cosmic::cosmic_theme::Theme) {
+    let panel = theme.primary(false).base;
+    let text = theme.background(false).on;
+    let neutral = |amounts: [f32; 3]| amounts.map(|amount| mix(panel, text, amount));
+
+    let menu = neutral([0.06, 0.16, 0.26]);
+    let mut background = theme.background(false).clone();
+    let mut primary = theme.primary(false).clone();
+    for container in [&mut background, &mut primary] {
+        set_states(&mut container.component, menu, text);
+        container.component.divider = with_alpha(text, 0.2);
+    }
+    set_containers(theme, &background, &primary);
+
+    let button = neutral([0.08, 0.18, 0.28]);
+    set_states(&mut theme.button, button, text);
+    theme.button.disabled = button[0];
+
+    let (away, on_filled) = if theme.is_dark {
+        (rgba(0xffffff), rgba(0x000000))
+    } else {
+        (rgba(0x000000), rgba(0xffffff))
+    };
+    for filled in [
+        &mut theme.accent_button,
+        &mut theme.success_button,
+        &mut theme.destructive_button,
+        &mut theme.warning_button,
+    ] {
+        let base = filled.base;
+        let [hover, pressed] = FILLED_STEPS.map(|step| {
+            mix_until(base, away, |c| {
+                (lightness(c) - lightness(base)).abs() >= step
+            })
+        });
+        set_states(filled, [base, hover, pressed], on_filled);
+    }
+
+    // Transparent, so they fit any surface.
+    let clear = [0.0, 0.08, 0.16].map(|alpha| with_alpha(text, alpha));
+    set_states(&mut theme.icon_button, clear, text);
+    let label = mix_until(theme.accent.base, text, |c| {
+        [background.base, panel, menu[0]].iter().all(|&surface| {
+            clear
+                .iter()
+                .all(|state| contrast(c, mix(surface, text, state.alpha)) >= TEXT_BUTTON_CONTRAST)
+        })
+    });
+    set_states(&mut theme.text_button, clear, label);
+
+    // libcosmic paints the menus and window controls of the header with it while
+    // the window is focused.
+    theme.accent_text = Some(text);
+}
+
+/// The containers of a theme have no setter, but the theme is plain data.
+fn set_containers(
+    theme: &mut cosmic::cosmic_theme::Theme,
+    background: &Container,
+    primary: &Container,
+) {
+    let rebuilt = serde_json::to_value(&*theme).and_then(|mut value| {
+        value["background"] = serde_json::to_value(background)?;
+        value["primary"] = serde_json::to_value(primary)?;
+        serde_json::from_value(value)
+    });
+    match rebuilt {
+        Ok(rebuilt) => *theme = rebuilt,
+        Err(err) => log::error!("failed to set the menu colors of the theme: {err}"),
+    }
+}
+
 impl Palette {
     pub fn cosmic(&self) -> cosmic::cosmic_theme::Theme {
-        if self.dark {
+        let mut theme = if self.dark {
             ThemeBuilder::dark()
         } else {
             ThemeBuilder::light()
@@ -138,7 +281,9 @@ impl Palette {
         .warning(rgb(self.warning))
         .destructive(rgb(self.error))
         .corner_radii(radii())
-        .build()
+        .build();
+        equalize(&mut theme);
+        theme
     }
 
     pub fn theme(&self) -> cosmic::Theme {
@@ -255,11 +400,11 @@ pub fn activity_button(active: bool) -> theme::Button {
         let c = t.cosmic();
         let on = Color::from(c.background(t.transparent).on);
         let icon = if active {
-            Color::from(c.accent_text_color())
+            Color::from(c.text_button.on)
         } else if hovered {
             on
         } else {
-            on.scale_alpha(0.62)
+            on.scale_alpha(0.7)
         };
         button::Style {
             background: (hovered || active)
@@ -413,22 +558,6 @@ pub fn separator_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::St
     cosmic::iced::widget::container::Style {
         background: Some(Color::from(t.cosmic().background(t.transparent).divider).into()),
         ..Default::default()
-    }
-}
-
-/// Menus and buttons of the header: neutral, faded while the window is not
-/// focused.
-pub fn header_item_style(
-    focused: bool,
-) -> impl Fn(&cosmic::Theme) -> cosmic::iced::widget::container::Style {
-    move |t| {
-        let on = Color::from(t.cosmic().background(t.transparent).on);
-        let color = if focused { on } else { on.scale_alpha(0.62) };
-        cosmic::iced::widget::container::Style {
-            text_color: Some(color),
-            icon_color: Some(color),
-            ..Default::default()
-        }
     }
 }
 
@@ -623,24 +752,6 @@ mod tests {
         assert_eq!(truncate_path("/abcdefghij", 6).unwrap(), "…fghij");
     }
 
-    /// WCAG relative luminance.
-    fn luminance(c: Srgba) -> f32 {
-        let channel = |v: f32| {
-            if v <= 0.040_45 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(c.red) + 0.7152 * channel(c.green) + 0.0722 * channel(c.blue)
-    }
-
-    /// WCAG contrast ratio between two opaque colors.
-    fn contrast(a: Srgba, b: Srgba) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
     #[test]
     fn contrast_matches_wcag_reference_values() {
         let black = rgba(0x000000);
@@ -696,6 +807,78 @@ mod tests {
             );
             assert_eq!(t.is_dark, palette.dark, "{}", palette.name);
         }
+    }
+
+    /// Every state of menus and buttons keeps its text readable, and hovering
+    /// or pressing is visible.
+    #[test]
+    fn menu_and_button_states_are_readable_and_distinct() {
+        let mut low = Vec::new();
+        for palette in PALETTES {
+            let t = palette.cosmic();
+            let (background, panel) = (t.background(false), t.primary(false));
+            for (name, c) in [
+                ("menu", &background.component),
+                ("panel component", &panel.component),
+                ("neutral", &t.button),
+                ("accent", &t.accent_button),
+                ("success", &t.success_button),
+                ("destructive", &t.destructive_button),
+                ("warning", &t.warning_button),
+                ("icon", &t.icon_button),
+                ("text", &t.text_button),
+            ] {
+                for surface in [background.base, panel.base, background.component.base] {
+                    let seen = [c.base, c.hover, c.pressed].map(|s| over(s, s.alpha, surface));
+                    for state in seen {
+                        let ratio = contrast(c.on, state);
+                        if ratio < 4.5 {
+                            low.push(format!("{} {name} text: {ratio:.2}", palette.name));
+                        }
+                    }
+                    for pair in seen.windows(2) {
+                        let step = lightness(pair[1]) - lightness(pair[0]);
+                        if step.abs() < 4.0 || (step > 0.0) != palette.dark {
+                            low.push(format!("{} {name} step: {step:.2}", palette.name));
+                        }
+                    }
+                }
+            }
+            for surface in [panel.base, background.component.base, t.button.base] {
+                let ratio = contrast(t.accent.base, surface);
+                if ratio < 3.0 {
+                    low.push(format!("{} focus ring: {ratio:.2}", palette.name));
+                }
+            }
+            // To the 8 bits a theme keeps.
+            let hex = |c: Srgba| {
+                [c.red, c.green, c.blue]
+                    .iter()
+                    .fold(0, |hex, v| hex << 8 | (v * 255.0).round() as u32)
+            };
+            // Window controls: the accent text when focused, the icon color when not.
+            assert_eq!(
+                hex(t.accent_text_color()),
+                hex(t.icon_button.on),
+                "{}",
+                palette.name
+            );
+            assert_eq!(
+                hex(t.accent_text_color()),
+                hex(background.on),
+                "{}",
+                palette.name
+            );
+            // Surfaces and accents stay those of the palette.
+            assert_eq!(hex(panel.base), palette.panel, "{}", palette.name);
+            assert_eq!(
+                hex(t.accent_button.base),
+                palette.accent,
+                "{}",
+                palette.name
+            );
+        }
+        assert!(low.is_empty(), "{}", low.join("\n"));
     }
 
     fn over(top: Srgba, alpha: f32, bottom: Srgba) -> Srgba {

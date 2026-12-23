@@ -176,8 +176,9 @@ fn remove_stale_sockets(dir: &Path) {
         let name = entry.file_name();
         let pid = name
             .to_str()
-            .and_then(|n| n.strip_prefix("broker-"))
             .and_then(|n| n.strip_suffix(".sock"))
+            // `broker-PID`, `sftp-PID-ID` and `tab-PID-ID`.
+            .and_then(|n| n.split('-').nth(1))
             .and_then(|n| n.parse::<u32>().ok());
         if let Some(pid) = pid
             && !Path::new(&format!("/proc/{pid}")).exists()
