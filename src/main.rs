@@ -75,6 +75,7 @@ mod history;
 mod host;
 mod identity;
 mod localize;
+mod session_log;
 mod sessions;
 mod settings;
 mod tree_view;
@@ -100,12 +101,17 @@ mod dnd;
 
 use clap_lex::RawArgs;
 
+static TAB_NAME_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
 static ICON_CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(|| Mutex::new(IconCache::new()));
 
 /// Width range of a terminal tab, so a few tabs do not stretch across wide
 /// windows and many tabs stay readable before overflowing.
 const TAB_MIN_WIDTH: u16 = 120;
-const TAB_MAX_WIDTH: u16 = 200;
+const TAB_MAX_WIDTH: u16 = 240;
+/// Space between two tabs.
+const TAB_GAP: u16 = 6;
+/// Characters that fit in a tab of that width.
+const TAB_CHARS: usize = 24;
 
 pub fn icon_cache_get(name: &'static str, size: u16) -> widget::icon::Icon {
     let mut icon_cache = ICON_CACHE.lock().unwrap();
@@ -247,6 +253,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Run the cosmic app
     cosmic::app::run::<App>(settings, flags)?;
+    session_log::wait_for_writers();
 
     Ok(())
 }
@@ -316,6 +323,12 @@ pub enum Action {
     TabClose,
     TabNew,
     TabNewNoProfile,
+    TabDuplicate,
+    TabRename,
+    TabSftp,
+    TabLogStart,
+    TabLogStop,
+    TabLogFolder,
     TabNext,
     TabPrev,
     TabMoveLeft,
@@ -323,6 +336,7 @@ pub enum Action {
     ToggleFullscreen,
     FocusPanel,
     ToggleSessions,
+    ToggleSidebar,
     ToggleBroadcast,
     WindowClose,
     WindowNew,
@@ -376,6 +390,12 @@ impl Action {
             Self::TabClose => Message::TabClose(entity_opt),
             Self::TabNew => Message::TabNew,
             Self::TabNewNoProfile => Message::TabNewNoProfile,
+            Self::TabDuplicate => Message::TabDuplicate(entity_opt),
+            Self::TabRename => Message::TabRename(entity_opt),
+            Self::TabSftp => Message::TabSftp(entity_opt),
+            Self::TabLogStart => Message::TabLogStart(entity_opt),
+            Self::TabLogStop => Message::TabLogStop(entity_opt),
+            Self::TabLogFolder => Message::TabLogFolder(entity_opt),
             Self::TabNext => Message::TabNext,
             Self::TabPrev => Message::TabPrev,
             Self::TabMoveLeft => Message::TabMoveLeft,
@@ -383,6 +403,7 @@ impl Action {
             Self::ToggleFullscreen => Message::ToggleFullscreen,
             Self::FocusPanel => Message::FocusPanel,
             Self::ToggleSessions => Message::ToggleSessions,
+            Self::ToggleSidebar => Message::ToggleSidebar,
             Self::ToggleBroadcast => Message::BroadcastToggle,
             Self::WindowClose => Message::WindowClose,
             Self::WindowNew => Message::WindowNew,
@@ -474,6 +495,9 @@ pub enum Message {
     RowAction(usize),
     RowActionsClose,
     ToggleSessions,
+    ToggleSidebar,
+    /// Output settled: a shell may be in another directory.
+    DirectoriesCheck,
     /// Activity bar: show a side panel view (or hide the panel if it is shown).
     Activity(sessions::panel::View),
     PanelDragStart,
@@ -563,8 +587,34 @@ pub enum Message {
     TabClose(Option<segmented_button::Entity>),
     /// Tab ids are only unique inside their pane.
     TabCloseIn(pane_grid::Pane, segmented_button::Entity),
+    TabCloseConfirm,
+    TabCloseCancel,
     TabContextAction(segmented_button::Entity, Action),
     TabContextMenu(pane_grid::Pane, Option<MenuState>),
+    /// Right click on a tab.
+    TabPressed(pane_grid::Pane, segmented_button::Entity),
+    /// Opens the same thing again, in a tab of the focused pane.
+    TabDuplicate(Option<segmented_button::Entity>),
+    /// Opens `sftp` on the server of an SSH tab.
+    TabSftp(Option<segmented_button::Entity>),
+    /// Asks where to log what a tab shows.
+    TabLogStart(Option<segmented_button::Entity>),
+    TabLogPicked(pane_grid::Pane, segmented_button::Entity, DialogResult),
+    TabLogStop(Option<segmented_button::Entity>),
+    TabLogFolder(Option<segmented_button::Entity>),
+    /// A log was closed, or could not be written.
+    TabLogEnded(
+        pane_grid::Pane,
+        segmented_button::Entity,
+        PathBuf,
+        Result<(), String>,
+    ),
+    LogNoticeOpen,
+    LogNoticeExpired(u64),
+    TabRename(Option<segmented_button::Entity>),
+    TabRenameInput(String),
+    TabRenameSubmit,
+    TabRenameCancel,
     TabNew,
     TabNewNoProfile,
     TabNext,
@@ -672,6 +722,7 @@ pub struct App {
     /// Closing the window was asked while tunnels run; `true` when it came
     /// from closing the last tab (a new tab replaces it if the user stays).
     exit_prompt: Option<bool>,
+    close_prompt: Option<ClosePrompt>,
     /// Width of the docked SFTP panel while its handle is dragged.
     sftp_drag: Option<f32>,
     /// Bottom file manager drag: pointer y when it started (set by the first
@@ -694,7 +745,8 @@ pub struct App {
     history: history::panel::HistoryPanel,
     /// Latest start of each tunnel group and of the file manager.
     tunnel_attempts: HashMap<String, u64>,
-    sftp_attempt: u64,
+    /// Latest file manager connection asked for, by tab.
+    sftp_attempts: HashMap<u64, u64>,
     reconnect_prompt: Option<ReconnectPrompt>,
     /// The settings dialog shows `context_page`.
     settings_open: bool,
@@ -705,6 +757,12 @@ pub struct App {
     /// the same place.
     settings_scroll: f32,
     restore_prompt: Option<settings::Restore>,
+    tab_rename: Option<TabRename>,
+    log_notice: Option<LogNotice>,
+    /// A look at the shells' directories is scheduled.
+    directories_due: bool,
+    /// Where Termora was started, for its first terminal.
+    launch_directory: Option<PathBuf>,
     /// Context menu of a panel row, opened with the keyboard.
     row_actions: Option<Vec<(String, Message)>>,
     /// The row it was opened from, which gets the keyboard back.
@@ -719,6 +777,23 @@ pub struct App {
 /// Identifies a local terminal (stored as tab data), from the same counter as
 /// connection ids. SSH terminals are identified by their connection.
 struct LocalTerminal(u64);
+
+/// Identifies a tab for as long as it is open, through reconnections; from
+/// the same counter.
+struct TabId(u64);
+
+/// The file manager was asked for with the connection: it opens once that is up.
+struct FilesWanted;
+
+/// Closing this tab would interrupt something.
+struct ClosePrompt {
+    pane: pane_grid::Pane,
+    entity: segmented_button::Entity,
+    name: String,
+    /// It has a live connection; otherwise a program runs in its shell.
+    connected: bool,
+    transfers: usize,
+}
 
 /// Reconnecting would lead to another destination than the tab had.
 struct ReconnectPrompt {
@@ -758,10 +833,31 @@ pub enum BackgroundLaunch {
     },
     Sftp {
         attempt: u64,
+        tab: u64,
         session_id: String,
         name: String,
         target: connections::ssh::SshTarget,
     },
+}
+
+/// The dialog asking for a tab's name.
+struct TabRename {
+    pane: pane_grid::Pane,
+    entity: segmented_button::Entity,
+    text: String,
+}
+
+/// Name the user gave to a tab; it stays whatever runs in it.
+struct CustomTitle(String);
+
+/// Name of the session a tab was opened for.
+struct SessionName(String);
+
+/// Outcome of the last log that ended, for the status bar.
+struct LogNotice {
+    id: u64,
+    path: PathBuf,
+    error: Option<String>,
 }
 
 /// Icon currently shown for a tab's connection state.
@@ -1127,40 +1223,77 @@ impl App {
     // Call this any time the tab changes
     fn update_title(&mut self, pane: Option<pane_grid::Pane>) -> Task<Message> {
         let pane = pane.unwrap_or(self.pane_model.focused());
-        if let Some(tab_model) = self.pane_model.panes.get(pane) {
-            let active = tab_model.active();
-            // The window title keeps the shell's full title; tabs show it compact.
-            let title = tab_model
-                .data::<FullTitle>(active)
-                .map(|t| t.0.as_str())
-                .or_else(|| tab_model.text(active));
-            let (header_title, window_title) = match title {
-                Some(tab_title) => (
-                    tab_title.to_string(),
-                    format!("{tab_title} — {}", identity::APP_NAME),
-                ),
-                None => (String::new(), identity::APP_NAME.to_string()),
-            };
-            self.set_header_title(header_title);
-            Task::batch([
-                if let Some(window_id) = self.core.main_window_id() {
-                    self.set_window_title(window_title, window_id)
-                } else {
-                    Task::none()
-                },
-                self.update_focus(),
-            ])
-        } else {
-            log::error!("Failed to get the specific pane");
-            Task::batch([
-                if let Some(window_id) = self.core.main_window_id() {
-                    self.set_window_title(identity::APP_NAME.to_string(), window_id)
-                } else {
-                    Task::none()
-                },
-                self.update_focus(),
-            ])
-        }
+        Task::batch([self.show_title(pane), self.update_focus()])
+    }
+
+    /// Shows the title of a pane's active tab in the header and the window.
+    fn show_title(&mut self, pane: pane_grid::Pane) -> Task<Message> {
+        let files = self.sync_files();
+        let title = match self.pane_model.panes.get(pane) {
+            Some(tab_model) => {
+                let active = tab_model.active();
+                // The window title keeps the shell's full title; tabs show it compact.
+                tab_model
+                    .data::<FullTitle>(active)
+                    .filter(|_| tab_model.data::<CustomTitle>(active).is_none())
+                    .map(|title| title.0.clone())
+                    .or_else(|| tab_model.data::<TabTitle>(active).map(TabTitle::full))
+            }
+            None => {
+                log::error!("Failed to get the specific pane");
+                None
+            }
+        };
+        let window_title = match &title {
+            Some(title) => format!("{title} — {}", identity::APP_NAME),
+            None => identity::APP_NAME.to_string(),
+        };
+        self.set_header_title(title.unwrap_or_default());
+        let title = match self.core.main_window_id() {
+            Some(window_id) => self.set_window_title(window_title, window_id),
+            None => Task::none(),
+        };
+        Task::batch([files, title])
+    }
+
+    /// Brings the focused tab's file manager to the front.
+    fn sync_files(&mut self) -> Task<Message> {
+        let focused = self.pane_model.focused();
+        let id = |tabs: &segmented_button::SingleSelectModel| {
+            tabs.data::<TabId>(tabs.active()).map(|id| id.0)
+        };
+        let shown: Vec<u64> = self
+            .pane_model
+            .panes
+            .panes
+            .values()
+            .filter_map(id)
+            .collect();
+        let tab = self.pane_model.panes.get(focused).and_then(id);
+        self.sessions.set_front(tab, &shown)
+    }
+
+    fn tab_id(&self, pane: pane_grid::Pane, entity: segmented_button::Entity) -> Option<u64> {
+        let tabs = self.pane_model.panes.get(pane)?;
+        tabs.data::<TabId>(entity).map(|id| id.0)
+    }
+
+    fn find_tab(&self, id: u64) -> Option<(pane_grid::Pane, segmented_button::Entity)> {
+        self.pane_model.panes.iter().find_map(|(pane, tabs)| {
+            tabs.iter()
+                .find(|entity| tabs.data::<TabId>(*entity).is_some_and(|tab| tab.0 == id))
+                .map(|entity| (*pane, entity))
+        })
+    }
+
+    /// Goes to a tab, in whichever pane it is.
+    fn go_to_tab(
+        &mut self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+    ) -> Task<Message> {
+        self.pane_model.set_focus(pane);
+        self.update(Message::TabActivate(entity))
     }
 
     fn set_curr_font_weights_and_stretches(&mut self) {
@@ -1574,6 +1707,11 @@ impl App {
         let inherited_working_directory = inherit_working_directory
             .then(|| self.active_terminal_working_directory())
             .flatten();
+        // The first terminal starts where Termora did; later ones, at home.
+        let start_directory = self
+            .launch_directory
+            .take()
+            .or_else(|| env::home_dir().filter(|home| home.is_dir()));
         self.pane_model.set_focus(pane);
         self.keyboard_to_terminal();
         match &self.term_event_tx_opt {
@@ -1612,7 +1750,8 @@ impl App {
                                         .or_else(|| {
                                             (!profile.working_directory.is_empty())
                                                 .then(|| profile.working_directory.clone().into())
-                                        }),
+                                        })
+                                        .or(start_directory),
                                     drain_on_exit: startup_options.drain_on_exit
                                         || profile.drain_on_exit,
                                     ..startup_options
@@ -1626,7 +1765,8 @@ impl App {
                             } else {
                                 let mut options = self.startup_options.take().unwrap_or_default();
                                 if options.working_directory.is_none() {
-                                    options.working_directory = inherited_working_directory.clone();
+                                    options.working_directory =
+                                        inherited_working_directory.or(start_directory);
                                 }
                                 (options, None)
                             };
@@ -1662,6 +1802,7 @@ impl App {
                                         .data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
                                     tab_model
                                         .data_set(entity, LocalTerminal(self.next_connection_id));
+                                    tab_model.data_set(entity, TabId(self.next_connection_id));
                                     self.next_connection_id += 1;
                                 }
                                 Err(err) if profile_id_opt.is_some() => {
@@ -1709,16 +1850,27 @@ impl App {
                 log::warn!("tried to create new tab before having event channel");
             }
         }
+        if let Some(entity) = self.pane_model.panes.get(pane).map(|tabs| tabs.active()) {
+            self.name_tab(pane, entity);
+        }
         self.update_title(Some(pane))
     }
 }
 
 impl App {
+    fn activity_bar_width(&self) -> f32 {
+        if self.config.show_sidebar {
+            design::ACTIVITY_BAR_WIDTH
+        } else {
+            0.0
+        }
+    }
+
     /// Vertical bar with one icon per side panel view and settings at the bottom.
     fn activity_bar(&self) -> Element<'_, Message> {
         let active = self
             .config
-            .show_sessions
+            .panel_shown()
             .then(|| self.sessions.current_view());
         let item = |icon: &'static str, label: String, selected: bool, message: Message| {
             let indicator = widget::container(widget::Space::new().width(2).height(20)).class(
@@ -1779,13 +1931,13 @@ impl App {
         if !self.config.files_right || !self.sessions.sftp_visible() {
             return false;
         }
-        let left = if self.config.show_sessions {
+        let left = if self.config.panel_shown() {
             f32::from(self.config.panel_width) + design::RESIZE_HANDLE_WIDTH
         } else {
             0.0
         };
         let right = f32::from(config::SFTP_WIDTH_MIN) + design::RESIZE_HANDLE_WIDTH;
-        self.window_width - design::ACTIVITY_BAR_WIDTH - left - right >= 360.0
+        self.window_width - self.activity_bar_width() - left - right >= 360.0
     }
 
     /// The file manager sits below the terminal (the default position).
@@ -1830,13 +1982,13 @@ impl App {
     }
 
     fn sftp_width(&self) -> f32 {
-        let left = if self.config.show_sessions {
+        let left = if self.config.panel_shown() {
             f32::from(self.config.panel_width) + design::RESIZE_HANDLE_WIDTH
         } else {
             0.0
         };
         // Never squeeze the terminal under 360 px.
-        let max = (self.window_width - design::ACTIVITY_BAR_WIDTH - left - 360.0)
+        let max = (self.window_width - self.activity_bar_width() - left - 360.0)
             .max(f32::from(config::SFTP_WIDTH_MIN));
         self.sftp_drag
             .unwrap_or(f32::from(self.config.sftp_width))
@@ -2180,12 +2332,12 @@ impl App {
                     let shortcuts_changed = config.shortcuts_custom != self.config.shortcuts_custom;
                     log::info!("update config");
                     //TODO: update syntax theme by clearing tabs, only if needed
-                    let sessions_changed = config.show_sessions != self.config.show_sessions;
+                    let sessions_changed = config.panel_shown() != self.config.panel_shown();
                     self.config = *config;
                     if self.panel_drag.is_none() {
                         self.sessions.set_width(f32::from(self.config.panel_width));
                     }
-                    if sessions_changed && self.config.show_sessions {
+                    if sessions_changed && self.config.panel_shown() {
                         return Task::batch([self.sessions.ensure_loaded(), self.update_config()]);
                     }
                     if shortcuts_changed {
@@ -2350,8 +2502,13 @@ impl App {
             }
             Message::Drop(Some((pane, entity, data))) => {
                 self.pane_model.set_focus(pane);
+                let files = self.sync_files();
+                if self.drop_on_sftp(pane, entity, &data.paths) {
+                    return Task::batch([files, self.update_focus()]);
+                }
                 if let Ok(value) = shlex::try_join(data.paths.iter().filter_map(|p| p.to_str())) {
                     return Task::batch([
+                        files,
                         self.update_focus(),
                         cosmic::task::message(action::app(Message::PasteValue(
                             Some(entity),
@@ -2417,6 +2574,7 @@ impl App {
             Message::MiddleClick(pane, entity_opt) => {
                 self.pane_model.set_focus(pane);
                 return Task::batch([
+                    self.sync_files(),
                     self.update_focus(),
                     clipboard::read_primary().map(move |value_opt| match value_opt {
                         Some(value) => action::app(Message::PasteValue(entity_opt, value)),
@@ -2504,7 +2662,7 @@ impl App {
                     && modifiers.shift()
                     && !modifiers.alt()
                     && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("e"))
-                    && self.sessions.has_sftp()
+                    && (self.sessions.has_sftp() || self.focused_connection().is_some())
                 {
                     return self.update(Message::ToggleFiles);
                 }
@@ -2589,7 +2747,7 @@ impl App {
             Message::MouseEnter(pane) => {
                 self.pane_model.set_focus(pane);
                 self.keyboard_to_terminal();
-                return self.update_focus();
+                return Task::batch([self.sync_files(), self.update_focus()]);
             }
             Message::ShortcutCaptureCancel => {
                 self.shortcut_capture = None;
@@ -2700,6 +2858,11 @@ impl App {
             }
             Message::PaneDragged(_) => {}
             Message::Activity(view) => {
+                if view == sessions::panel::View::Files
+                    && let Some(task) = self.open_focused_files()
+                {
+                    return task;
+                }
                 // With room on the right, Files shows or hides the docked
                 // browser and the side panel keeps its view.
                 if view == sessions::panel::View::Files && self.sessions.has_sftp() {
@@ -2719,12 +2882,12 @@ impl App {
                     }
                 }
                 // The active view's icon hides the panel; any other shows it.
-                let show = !(self.config.show_sessions && self.sessions.current_view() == view);
+                let show = !(self.config.panel_shown() && self.sessions.current_view() == view);
                 self.sessions.set_view(view);
                 if view.key() != self.config.panel_view {
                     config_set!(panel_view, view.key().to_string());
                 }
-                let toggle = if show != self.config.show_sessions {
+                let toggle = if show != self.config.panel_shown() {
                     self.update(Message::ToggleSessions)
                 } else {
                     Task::none()
@@ -2738,7 +2901,15 @@ impl App {
                 self.panel_drag = Some(f32::from(self.config.panel_width));
             }
             Message::ShowFiles => {
-                return self.show_files(sessions::sftp_view::FilesTab::Transfers);
+                let busy = self.sessions.busy_files();
+                let tab = busy
+                    .iter()
+                    .find(|(tab, _)| self.sessions.is_front(*tab))
+                    .or(busy.first())
+                    .map(|(tab, _)| *tab);
+                if let Some(tab) = tab {
+                    return self.show_files(tab, sessions::sftp_view::FilesTab::Transfers);
+                }
             }
             Message::SftpDragStart => {
                 self.sftp_drag = Some(self.sftp_width());
@@ -2760,6 +2931,9 @@ impl App {
                 }
             }
             Message::ToggleFiles => {
+                if let Some(task) = self.open_focused_files() {
+                    return task;
+                }
                 if self.broadcast.open && self.files_bottom_available() {
                     self.broadcast.open = false;
                     self.sessions.show_sftp();
@@ -2787,7 +2961,7 @@ impl App {
                     self.sftp_drag = Some(width);
                 }
                 if self.panel_drag.is_some() {
-                    let width = (x - design::ACTIVITY_BAR_WIDTH).clamp(
+                    let width = (x - self.activity_bar_width()).clamp(
                         f32::from(config::PANEL_WIDTH_MIN),
                         f32::from(config::PANEL_WIDTH_MAX),
                     );
@@ -2839,7 +3013,17 @@ impl App {
                 self.window_width = width;
             }
             Message::CloseRequested => return self.update(Message::AskExit(false)),
-            Message::Exit => return iced::exit(),
+            Message::Exit => {
+                for tabs in self.pane_model.panes.panes.values() {
+                    for terminal in tabs
+                        .iter()
+                        .filter_map(|entity| tabs.data::<Mutex<Terminal>>(entity))
+                    {
+                        terminal.lock().unwrap().log.stop();
+                    }
+                }
+                return iced::exit();
+            }
             Message::PanelWidthReset => {
                 self.panel_drag = None;
                 self.sessions
@@ -2847,8 +3031,11 @@ impl App {
                 config_set!(panel_width, config::PANEL_WIDTH_DEFAULT);
             }
             Message::ToggleSessions => {
-                let show = !self.config.show_sessions;
+                let show = !self.config.panel_shown();
                 config_set!(show_sessions, show);
+                if show && !self.config.show_sidebar {
+                    config_set!(show_sidebar, true);
+                }
                 let load = if show {
                     self.sessions.ensure_loaded()
                 } else {
@@ -2859,6 +3046,23 @@ impl App {
                     self.keyboard_to_terminal();
                 }
                 return Task::batch([load, self.update_focus()]);
+            }
+            Message::ToggleSidebar => {
+                config_set!(show_sidebar, !self.config.show_sidebar);
+                let load = if self.config.panel_shown() {
+                    self.sessions.ensure_loaded()
+                } else {
+                    Task::none()
+                };
+                // What had the keyboard may be gone; the composer below keeps it.
+                if !self.config.show_sidebar && !self.broadcast.open {
+                    self.keyboard_to_terminal();
+                }
+                return Task::batch([load, self.update_focus()]);
+            }
+            Message::DirectoriesCheck => {
+                self.directories_due = false;
+                return self.check_directories();
             }
             Message::SshLaunch(attempt, launch, existing, secret) => {
                 return self.ssh_secret(attempt, launch, existing, secret);
@@ -2905,8 +3109,18 @@ impl App {
                 };
                 match *launch {
                     BackgroundLaunch::Sftp {
-                        session_id, name, ..
-                    } => self.keyring_failed(text, keyring::Failed::Sftp { session_id, name }),
+                        tab,
+                        session_id,
+                        name,
+                        ..
+                    } => self.keyring_failed(
+                        text,
+                        keyring::Failed::Sftp {
+                            tab,
+                            session_id,
+                            name,
+                        },
+                    ),
                     BackgroundLaunch::Tunnels { session_id, .. } => {
                         return self.sessions.set_tunnel_status(
                             session_id,
@@ -2965,8 +3179,8 @@ impl App {
                     }
                     if let Some(control) = &run.sftp {
                         let _ = fs::remove_file(control);
-                        if self.sessions.sftp_uses(control) && !run.stopping {
-                            self.sessions.sftp_failed(message);
+                        if !run.stopping {
+                            self.sessions.sftp_failed(control, message);
                         }
                     } else {
                         // Stopped on request ends quietly; otherwise it either
@@ -3017,9 +3231,8 @@ impl App {
                 // not mean the forwardings are set up.
                 if let Some(control) = &run.sftp
                     && !run.stopping
-                    && self.sessions.sftp_uses(control)
                 {
-                    return self.sessions.sftp_connected();
+                    return self.sessions.sftp_connected(control);
                 }
             }
             Message::ConnectionEvent(connections::broker::Event::Ready(id)) => {
@@ -3034,56 +3247,45 @@ impl App {
                 }
             }
             Message::ConnectionEvent(connections::broker::Event::Established(id)) => {
-                for tabs in self.pane_model.panes.iter_mut().map(|(_, tabs)| tabs) {
+                let mut wanted = None;
+                for (pane, tabs) in self.pane_model.panes.iter_mut() {
                     let entities: Vec<_> = tabs.iter().collect();
                     for entity in entities {
                         if let Some(connection) = tabs.data_mut::<connections::Connection>(entity)
                             && connection.id == id
                         {
-                            connection.established();
-                            // The secret is not needed after authentication.
-                            if let (Some(broker), Some(token)) =
-                                (&self.ssh_broker, &connection.token)
-                            {
-                                broker.clear_secret(token);
+                            established(connection, self.ssh_broker.as_ref());
+                            if tabs.data::<FilesWanted>(entity).is_some() {
+                                tabs.data_remove::<FilesWanted>(entity);
+                                wanted = Some((*pane, entity));
                             }
                         }
                     }
                 }
+                if let Some((pane, entity)) = wanted {
+                    return self.open_files_of(pane, entity).unwrap_or_else(Task::none);
+                }
             }
             Message::Sessions(msg) => {
-                if matches!(
-                    msg,
-                    sessions::panel::SessionsMessage::InputFocus
-                        | sessions::panel::SessionsMessage::Sftp(
-                            sessions::sftp_view::SftpMessage::InputFocus
-                        )
-                ) {
+                use sessions::sftp_view::SftpMessage;
+                let files = match &msg {
+                    sessions::panel::SessionsMessage::Sftp(message) => Some(message.inner()),
+                    _ => None,
+                };
+                if matches!(msg, sessions::panel::SessionsMessage::InputFocus)
+                    || matches!(files, Some(SftpMessage::InputFocus))
+                {
                     self.sessions.blur_tree();
                     return self.update(Message::FieldFocus);
                 }
-                if matches!(
-                    msg,
-                    sessions::panel::SessionsMessage::Sftp(
-                        sessions::sftp_view::SftpMessage::ShowBroadcast
-                    )
-                ) {
+                if matches!(files, Some(SftpMessage::ShowBroadcast)) {
                     return self.update_broadcast(broadcast::Message::Open);
                 }
-                let take_focus = matches!(
-                    &msg,
-                    sessions::panel::SessionsMessage::Sftp(m) if m.takes_focus()
-                );
+                let take_focus = files.is_some_and(SftpMessage::takes_focus);
+                let hides_files = matches!(files, Some(SftpMessage::Hide | SftpMessage::Close));
                 if take_focus {
                     self.sessions.blur_tree();
                 }
-                let hides_files = matches!(
-                    &msg,
-                    sessions::panel::SessionsMessage::Sftp(
-                        sessions::sftp_view::SftpMessage::Hide
-                            | sessions::sftp_view::SftpMessage::Close
-                    )
-                );
                 let reload = matches!(msg, sessions::panel::SessionsMessage::Reload);
                 let was_busy = self.sessions.is_busy();
                 let had_tree = self.sessions.tree_focused();
@@ -3310,7 +3512,8 @@ impl App {
                     tab_model.activate(entity);
                 }
                 self.keyboard_to_terminal();
-                return self.update_title(None);
+                // Hidden terminals do not announce their output.
+                return Task::batch([self.check_directories(), self.update_title(None)]);
             }
             Message::TabActivateJump(pos) => {
                 if let Some(tab_model) = self.pane_model.active() {
@@ -3342,7 +3545,20 @@ impl App {
                 // Closed by the user, who goes on working in the terminal.
                 self.pane_model.set_focus(pane);
                 self.keyboard_to_terminal();
+                if self.ask_close(pane, entity) {
+                    return self.sync_files();
+                }
                 return self.close_tab(pane, entity);
+            }
+            Message::TabCloseConfirm => {
+                if let Some(prompt) = self.close_prompt.take() {
+                    self.keyboard_to_terminal();
+                    return self.close_tab(prompt.pane, prompt.entity);
+                }
+            }
+            Message::TabCloseCancel => {
+                self.close_prompt = None;
+                return self.leave_dialog();
             }
             Message::TabContextAction(entity, action) => {
                 let mut tasks = Vec::new();
@@ -3363,6 +3579,82 @@ impl App {
                 }
                 tasks.push(self.update(action.message(Some(entity))));
                 return cosmic::Task::batch(tasks);
+            }
+            Message::TabPressed(pane, entity) => {
+                self.pane_model.set_focus(pane);
+                if let Some(tabs) = self.pane_model.panes.get_mut(pane) {
+                    tabs.activate(entity);
+                }
+                self.keyboard_to_terminal();
+                // Moving the focus would close the menu that is opening.
+                return self.show_title(pane);
+            }
+            Message::TabDuplicate(entity) => return self.duplicate_tab(entity),
+            Message::TabSftp(entity) => return self.open_tab_sftp(entity),
+            Message::TabLogStart(entity) => return self.ask_log_file(entity),
+            Message::TabLogPicked(pane, entity, result) => {
+                self.dialog_opt = None;
+                let log = match result {
+                    DialogResult::Open(paths) => paths.into_iter().next(),
+                    DialogResult::Cancel => None,
+                }
+                .map_or_else(Task::none, |path| self.start_log(pane, entity, path));
+                return Task::batch([log, self.leave_dialog()]);
+            }
+            Message::TabLogStop(entity) => {
+                if let Some(log) = self.tab_log(entity) {
+                    log.stop();
+                }
+            }
+            Message::TabLogFolder(entity) => {
+                if let Some(path) = self.tab_log(entity).and_then(|log| log.path()) {
+                    return self.open_folder_of(&path);
+                }
+            }
+            Message::TabLogEnded(pane, entity, path, result) => {
+                if let Some(terminal) = self
+                    .pane_model
+                    .panes
+                    .get(pane)
+                    .and_then(|tabs| tabs.data::<Mutex<Terminal>>(entity))
+                {
+                    terminal.lock().unwrap().log.stop_if(&path);
+                }
+                let id = self.log_notice.as_ref().map_or(0, |notice| notice.id + 1);
+                let failed = result.is_err();
+                self.log_notice = Some(LogNotice {
+                    id,
+                    path,
+                    error: result.err(),
+                });
+                // An error stays until it is seen.
+                if !failed {
+                    return cosmic::task::future(async move {
+                        connections::background::after(Duration::from_secs(8)).await;
+                        Message::LogNoticeExpired(id)
+                    });
+                }
+            }
+            Message::LogNoticeOpen => {
+                if let Some(notice) = self.log_notice.take()
+                    && notice.error.is_none()
+                {
+                    return self.open_folder_of(&notice.path);
+                }
+            }
+            Message::LogNoticeExpired(id) => {
+                self.log_notice.take_if(|notice| notice.id == id);
+            }
+            Message::TabRename(entity) => return self.ask_tab_name(entity),
+            Message::TabRenameInput(text) => {
+                if let Some(rename) = &mut self.tab_rename {
+                    rename.text = text;
+                }
+            }
+            Message::TabRenameSubmit => return self.rename_tab(),
+            Message::TabRenameCancel => {
+                self.tab_rename = None;
+                return self.leave_dialog();
             }
             Message::TabContextMenu(pane, menu_state) => {
                 // Clear all terminal context_menu state
@@ -3387,6 +3679,7 @@ impl App {
                         terminal.lock().unwrap().context_menu = Some(menu_state);
                     }
                     self.pane_model.set_focus(pane);
+                    return self.sync_files();
                 }
             }
             Message::TabNew => {
@@ -3516,7 +3809,11 @@ impl App {
                         } else {
                             Task::none()
                         };
-                        if keep == Some(true) {
+                        // Leaving the shell does not cut the tab's transfers.
+                        let transfers = self
+                            .tab_id(pane, entity)
+                            .map_or(0, |tab| self.sessions.tab_transfers(tab));
+                        if keep == Some(true) || transfers > 0 {
                             return history;
                         }
                         // Not `TabClose`: the shell may have ended in a pane
@@ -3534,17 +3831,9 @@ impl App {
                     }
                     TermEvent::ResetTitle => {
                         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
-                            let tab_title_override =
-                                if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
-                                    let terminal = terminal.lock().unwrap();
-                                    terminal.tab_title_override.clone()
-                                } else {
-                                    None
-                                };
-                            let title = tab_title_override.unwrap_or_else(|| fl!("new-terminal"));
-                            tab_model.text_set(entity, title.clone());
-                            tab_model.data_set(entity, FullTitle(title));
+                            tab_model.data_remove::<FullTitle>(entity);
                         }
+                        self.name_tab(pane, entity);
                         return self.update_title(Some(pane));
                     }
                     TermEvent::TextAreaSizeRequest(f) => {
@@ -3567,17 +3856,48 @@ impl App {
                                 };
                             if !has_override {
                                 tab_model.data_set(entity, FullTitle(title));
-                                number_same_titles(tab_model);
                             }
                         }
+                        self.name_tab(pane, entity);
                         return self.update_title(Some(pane));
                     }
                     TermEvent::MouseCursorDirty | TermEvent::Wakeup => {
-                        if let Some(tab_model) = self.pane_model.panes.get(pane)
-                            && let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity)
-                        {
+                        let Some(tab_model) = self.pane_model.panes.get_mut(pane) else {
+                            return Task::none();
+                        };
+                        let local = tab_model.data::<LocalTerminal>(entity).is_some();
+                        let connecting = tab_model
+                            .data::<connections::Connection>(entity)
+                            .is_some_and(|c| {
+                                c.client == connections::ssh::Client::Sftp
+                                    && c.state == connections::State::Connecting
+                            });
+                        let mut prompt = false;
+                        if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
                             let mut terminal = terminal.lock().unwrap();
                             terminal.needs_update = true;
+                            if connecting {
+                                // Before reading: output arriving later must
+                                // be announced again, even with no redraw yet.
+                                terminal.ack_wakeup();
+                                prompt = terminal.cursor_line_starts_with("sftp> ");
+                            }
+                        }
+                        // The prompt is the only sign `sftp` gives of being
+                        // connected: it does not run `LocalCommand`.
+                        if prompt
+                            && let Some(connection) =
+                                tab_model.data_mut::<connections::Connection>(entity)
+                        {
+                            established(connection, self.ssh_broker.as_ref());
+                        }
+                        // Not at once: the prompt may still be on its way.
+                        if local && !self.directories_due {
+                            self.directories_due = true;
+                            return cosmic::task::future(async {
+                                connections::background::after(Duration::from_millis(200)).await;
+                                Message::DirectoriesCheck
+                            });
                         }
                     }
                     TermEvent::ChildExit(status) => {
@@ -3730,9 +4050,12 @@ impl App {
             }
             Message::WindowClose => return self.update(Message::AskExit(false)),
             Message::AskExit(reopen) => {
-                if self.sessions.work_running() {
+                if self.leaving_interrupts() {
+                    self.pane_model.unfocus_all_terminals();
                     self.exit_prompt = Some(reopen);
                 } else if let Some(window_id) = self.core.main_window_id() {
+                    // Those of tabs just closed may still be stopping.
+                    self.sessions.abort_transfers();
                     return window::close(window_id);
                 }
             }
@@ -3748,6 +4071,7 @@ impl App {
                 if self.exit_prompt.take() == Some(true) {
                     return self.update(Message::TabNew);
                 }
+                return self.leave_dialog();
             }
             Message::TunnelConfigChecked(launch, credential, result) => {
                 let BackgroundLaunch::Tunnels { session_id, .. } = launch.as_ref() else {
@@ -3785,7 +4109,7 @@ impl App {
             }
             Message::ShowTunnels => {
                 self.sessions.set_view(sessions::panel::View::Tunnels);
-                if !self.config.show_sessions {
+                if !self.config.panel_shown() {
                     return self.update(Message::ToggleSessions);
                 }
             }
@@ -3873,20 +4197,7 @@ impl App {
     ///
     /// Local sessions reuse `create_and_focus_new_terminal` by handing it
     /// one-shot startup options, so PTY creation stays exactly as upstream.
-    /// Tab title of a session: production stays identifiable as text.
-    fn session_title(&self, launch: &sessions::LaunchSpec) -> String {
-        // Compact enough for a 100–200 px tab; the marker leads so the
-        // tab bar's clipping can never cut it.
-        let name = design::truncate_middle(&launch.name, 18).unwrap_or_else(|| launch.name.clone());
-        if self.sessions.is_production(&launch.session_id) {
-            format!("{} · {name}", fl!("sessions-production-badge"))
-        } else {
-            name
-        }
-    }
-
     fn open_session(&mut self, launch: sessions::LaunchSpec) -> Task<Message> {
-        let title = self.session_title(&launch);
         let (program, working_directory) = match launch.kind {
             sessions::LaunchKind::Local {
                 program,
@@ -3910,13 +4221,17 @@ impl App {
         if let Some(tab_model) = self.pane_model.active() {
             let entity = tab_model.active();
             if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
-                terminal.lock().unwrap().tab_title_override = Some(title.clone());
+                terminal.lock().unwrap().tab_title_override = Some(launch.name.clone());
             }
         }
         if let Some(tab_model) = self.pane_model.active_mut() {
             let entity = tab_model.active();
-            tab_model.text_set(entity, title);
             tab_model.data_set(entity, sessions::OpenedSession(launch.session_id));
+            tab_model.data_set(entity, SessionName(launch.name));
+            if let Some(name) = launch.tab_name {
+                tab_model.data_set(entity, CustomTitle(name));
+            }
+            self.name_tab(pane, entity);
         }
         Task::batch([task, self.update_title(Some(pane))])
     }
@@ -4046,30 +4361,37 @@ impl App {
         match connections::background::spawn(id, "ssh", &args, &env, events, readiness) {
             Ok(pid) => {
                 if let (Some(broker), Some(token)) = (&self.ssh_broker, &hooks.token) {
-                    broker.set_pid(token, Some(pid));
+                    broker.set_pid(token, Some(pid), connections::ssh::Client::Shell);
                 }
-                if let BackgroundLaunch::Sftp { name, .. } = &launch {
+                if let BackgroundLaunch::Sftp { name, tab, .. } = &launch {
                     if let Some(control) = &control {
-                        if !self.config.files_right {
+                        // Only now is the previous connection let go.
+                        if let Some(old) = self.sessions.sftp_control(*tab) {
+                            self.stop_files(&old);
+                        }
+                        self.sessions.open_sftp(
+                            *tab,
+                            sessions::sftp_view::SftpView::new(
+                                session_id.clone(),
+                                name.clone(),
+                                target.clone(),
+                                control.clone(),
+                            ),
+                        );
+                        let front = self.sessions.is_front(*tab);
+                        if front && !self.config.files_right {
                             self.broadcast.open = false;
                         }
-                        // Only now is the previous server let go.
-                        if let Some(old) = self.sessions.sftp_session().map(str::to_string) {
-                            self.stop_background(&old, true);
-                        }
-                        self.sessions.open_sftp(sessions::sftp_view::SftpView::new(
-                            session_id.clone(),
-                            name.clone(),
-                            target.clone(),
-                            control.clone(),
-                        ));
                         // Too narrow to dock it on the right: it takes the
                         // side panel's Files view instead.
-                        if self.config.files_right && !self.sftp_docked() {
+                        if front && self.config.files_right && !self.sftp_docked() {
                             self.sessions.set_view(sessions::panel::View::Files);
-                            if !self.config.show_sessions
+                            if !self.config.panel_shown()
                                 && let Some(handler) = &self.config_handler
-                                && let Err(error) = self.config.set_show_sessions(handler, true)
+                                && let Err(error) = self
+                                    .config
+                                    .set_show_sessions(handler, true)
+                                    .and_then(|_| self.config.set_show_sidebar(handler, true))
                             {
                                 log::warn!("failed to show the side panel: {error}");
                             }
@@ -4144,7 +4466,9 @@ impl App {
                     && self.sessions.tunnel_status(session_id)
                         == Some(&sessions::panel::TunnelStatus::Starting)
             }
-            BackgroundLaunch::Sftp { attempt, .. } => self.sftp_attempt == *attempt,
+            BackgroundLaunch::Sftp { attempt, tab, .. } => {
+                self.sftp_attempts.get(tab) == Some(attempt)
+            }
         }
     }
 
@@ -4171,10 +4495,19 @@ impl App {
         }
     }
 
-    /// Stops background runs of a session (tunnels or SFTP).
-    fn stop_background(&mut self, session_id: &str, sftp: bool) {
+    /// Stops a session's tunnel group.
+    fn stop_tunnels(&mut self, session_id: &str) {
+        self.stop_background(|run| run.session_id == session_id && run.sftp.is_none());
+    }
+
+    /// Ends the file manager connection behind a control socket.
+    fn stop_files(&mut self, control: &std::path::Path) {
+        self.stop_background(|run| run.sftp.as_deref() == Some(control));
+    }
+
+    fn stop_background(&mut self, which: impl Fn(&BackgroundRun) -> bool) {
         for run in self.background.values_mut() {
-            if run.session_id == session_id && run.sftp.is_some() == sftp && !run.stopping {
+            if which(run) && !run.stopping {
                 run.stopping = true;
                 connections::background::stop(run.pid);
             }
@@ -4205,9 +4538,24 @@ impl App {
                     )
                 };
                 if let Some(connection) = tabs.data::<connections::Connection>(entity) {
+                    // `sftp` would take a shell command such as `rm` as its own.
+                    if connection.client == connections::ssh::Client::Sftp {
+                        continue;
+                    }
                     targets.push(broadcast::Target {
                         id: connection.id,
-                        label: connection.name.clone(),
+                        // As the tab reads; a renamed one also says its server.
+                        label: tabs.data::<TabTitle>(entity).map_or_else(
+                            || connection.name.clone(),
+                            |title| {
+                                let shown = format!("{}{}", title.name, title.suffix());
+                                if title.name == connection.name {
+                                    shown
+                                } else {
+                                    format!("{} · {shown}", connection.name)
+                                }
+                            },
+                        ),
                         details: details(connection.target.display()),
                         host: connection.target.host.clone(),
                         port: connection.target.port,
@@ -4391,16 +4739,164 @@ impl App {
         Task::none()
     }
 
-    /// Brings the open file manager to the front, on one of its tabs.
-    fn show_files(&mut self, tab: sessions::sftp_view::FilesTab) -> Task<Message> {
+    /// The connection of the focused terminal, while it is up.
+    fn focused_connection(&self) -> Option<&connections::Connection> {
+        let tabs = self.pane_model.active()?;
+        tabs.data::<connections::Connection>(tabs.active())
+            .filter(|connection| connection.state == connections::State::Connected)
+    }
+
+    /// Opens the files of the server the focused terminal is connected to;
+    /// `None` if there is none or they are already on screen.
+    fn open_focused_files(&mut self) -> Option<Task<Message>> {
+        if self.sessions.raise_focused() {
+            self.broadcast.open = false;
+            return Some(self.sync_files());
+        }
+        self.focused_connection()?;
+        let pane = self.pane_model.focused();
+        let entity = self.pane_model.active()?.active();
+        self.open_files_of(pane, entity)
+    }
+
+    /// Opens the file manager of a tab on the server it is connected to.
+    fn open_files_of(
+        &mut self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+    ) -> Option<Task<Message>> {
+        let tab = self.tab_id(pane, entity)?;
+        let tabs = self.pane_model.panes.get(pane)?;
+        let connection = tabs.data::<connections::Connection>(entity)?;
+        let session = self.sessions.files_to_open(tab, connection)?;
+        let request = self.sessions.files_request(tab, &session)?;
+        // The side panel only explained how to get here.
+        if self.sessions.current_view() == sessions::panel::View::Files {
+            self.sessions.set_view(sessions::panel::View::Sessions);
+        }
+        Some(self.handle_panel_request(request))
+    }
+
+    /// Shows the files of a session picked in the side panel. They belong to a
+    /// tab connected to it: the focused one, another, or else a new one.
+    fn browse_session(&mut self, session_id: String) -> Task<Message> {
+        let focused = self.pane_model.focused();
+        let mut found = None;
+        for (pane, tabs) in self.pane_model.panes.iter() {
+            for entity in tabs.iter() {
+                let Some(connection) = tabs
+                    .data::<connections::Connection>(entity)
+                    .filter(|c| c.session_id == session_id && c.state.is_live())
+                else {
+                    continue;
+                };
+                let here = *pane == focused && entity == tabs.active();
+                if here || found.is_none() {
+                    let connecting = connection.state == connections::State::Connecting;
+                    found = Some((*pane, entity, connecting));
+                }
+                if here {
+                    break;
+                }
+            }
+        }
+        let Some((pane, entity, connecting)) = found else {
+            let Some(mut launch) = self.sessions.launch_spec(&session_id) else {
+                return Task::none();
+            };
+            launch.files = true;
+            let opened = self.sessions.record_opened(session_id);
+            return Task::batch([opened, self.open_session(launch)]);
+        };
+        let go = self.go_to_tab(pane, entity);
+        if connecting {
+            if let Some(tabs) = self.pane_model.panes.get_mut(pane) {
+                tabs.data_set(entity, FilesWanted);
+            }
+            return go;
+        }
+        let show = match self.open_files_of(pane, entity) {
+            Some(task) => task,
+            None => match self.tab_id(pane, entity) {
+                Some(tab) => self.show_files(tab, sessions::sftp_view::FilesTab::Files),
+                None => Task::none(),
+            },
+        };
+        Task::batch([go, show])
+    }
+
+    /// Goes to a tab and shows its file manager on one of its pages.
+    fn show_files(&mut self, tab: u64, page: sessions::sftp_view::FilesTab) -> Task<Message> {
+        // Its tab was closed: only the cleanup is left.
+        let Some((pane, entity)) = self.find_tab(tab) else {
+            return Task::none();
+        };
+        self.sessions.show_files_of(tab, page);
+        let go = if self.sessions.is_front(tab) {
+            Task::none()
+        } else {
+            self.go_to_tab(pane, entity)
+        };
         if !self.config.files_right {
             self.broadcast.open = false;
         }
-        self.sessions.show_files(tab);
         if self.config.files_right && !self.sftp_docked() {
-            return self.show_view(sessions::panel::View::Files);
+            return Task::batch([go, self.show_view(sessions::panel::View::Files)]);
         }
-        Task::none()
+        go
+    }
+
+    /// Asks before closing a tab that is doing something, as the user may not
+    /// have meant this one; `false` if there is nothing to interrupt.
+    fn ask_close(&mut self, pane: pane_grid::Pane, entity: segmented_button::Entity) -> bool {
+        let Some(tabs) = self.pane_model.panes.get(pane) else {
+            return false;
+        };
+        let connected = tabs
+            .data::<connections::Connection>(entity)
+            .is_some_and(|connection| connection.state.is_live());
+        let running = tabs.data::<LocalTerminal>(entity).is_some()
+            && tabs
+                .data::<Mutex<Terminal>>(entity)
+                .is_some_and(|terminal| terminal.lock().unwrap().program_running());
+        let transfers = self
+            .tab_id(pane, entity)
+            .map_or(0, |tab| self.sessions.tab_transfers(tab));
+        if !connected && !running && transfers == 0 {
+            return false;
+        }
+        self.close_prompt = Some(ClosePrompt {
+            pane,
+            entity,
+            name: tabs
+                .data::<TabTitle>(entity)
+                .map(TabTitle::full)
+                .unwrap_or_default(),
+            connected,
+            transfers,
+        });
+        self.pane_model.unfocus_all_terminals();
+        true
+    }
+
+    /// Closing the window would interrupt something.
+    fn leaving_interrupts(&self) -> bool {
+        self.sessions.work_running() || self.work_in_tabs() != (0, 0)
+    }
+
+    /// Open SSH connections, and local terminals with a program running.
+    fn work_in_tabs(&self) -> (usize, usize) {
+        let (mut connections, mut programs) = (0, 0);
+        for tabs in self.pane_model.panes.panes.values() {
+            for entity in tabs.iter() {
+                if let Some(connection) = tabs.data::<connections::Connection>(entity) {
+                    connections += usize::from(connection.state.is_live());
+                } else if let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity) {
+                    programs += usize::from(terminal.lock().unwrap().program_running());
+                }
+            }
+        }
+        (connections, programs)
     }
 
     /// Shows a side panel view, opening the panel if needed.
@@ -4412,7 +4908,7 @@ impl App {
                 config.set_panel_view(handler, key)
             });
         }
-        if self.config.show_sessions {
+        if self.config.panel_shown() {
             Task::none()
         } else {
             self.update(Message::ToggleSessions)
@@ -4469,7 +4965,7 @@ impl App {
     /// The lists only take keys while they are on screen and nothing covers
     /// them.
     fn side_panel_reachable(&self) -> bool {
-        self.config.show_sessions && !self.context_open()
+        self.config.panel_shown() && !self.context_open()
     }
 
     fn sessions_tree_focused(&self) -> bool {
@@ -4589,7 +5085,7 @@ impl App {
     /// The stored commands are shown somewhere, or will be added to.
     fn history_needed(&self) -> bool {
         self.config.command_history
-            || (self.config.show_sessions
+            || (self.config.panel_shown()
                 && self.sessions.current_view() == sessions::panel::View::History)
             || (self.broadcast.open && self.broadcast.tab() == broadcast::Tab::History)
             || (self.settings_open
@@ -4652,11 +5148,18 @@ impl App {
     /// The dialog on top, with a name that tells it from the one it replaces.
     fn current_dialog(&self) -> Option<(&'static str, Element<'_, Message>)> {
         if self.exit_prompt.is_some() {
-            let mut body = Vec::with_capacity(2);
+            let mut body = Vec::with_capacity(4);
+            let (connections, programs) = self.work_in_tabs();
+            if connections > 0 {
+                body.push(fl!("exit-connections-body", count = connections));
+            }
+            if programs > 0 {
+                body.push(fl!("exit-programs-body", count = programs));
+            }
             if self.sessions.tunnels_running() {
                 body.push(fl!("exit-tunnels-body"));
             }
-            let transfers = self.sessions.sftp_activity().map_or(0, |(_, n)| n);
+            let transfers = self.sessions.transfers_pending();
             if transfers > 0 {
                 body.push(fl!("exit-transfers-body", count = transfers));
             }
@@ -4671,6 +5174,32 @@ impl App {
                     .primary_action(
                         widget::button::destructive(fl!("exit-tunnels-confirm"))
                             .on_press(Message::ExitConfirm),
+                    )
+                    .into(),
+            ));
+        }
+        if let Some(prompt) = &self.close_prompt {
+            let mut body = vec![if prompt.connected {
+                fl!("close-tab-connected", name = prompt.name.as_str())
+            } else if prompt.transfers == 0 {
+                fl!("close-tab-running", name = prompt.name.as_str())
+            } else {
+                prompt.name.clone()
+            }];
+            if prompt.transfers > 0 {
+                body.push(fl!("close-tab-transfers", count = prompt.transfers));
+            }
+            return Some((
+                "close-tab",
+                widget::dialog()
+                    .title(fl!("close-tab-title"))
+                    .body(body.join("\n\n"))
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::TabCloseCancel),
+                    )
+                    .primary_action(
+                        widget::button::destructive(fl!("close-tab"))
+                            .on_press(Message::TabCloseConfirm),
                     )
                     .into(),
             ));
@@ -4713,6 +5242,34 @@ impl App {
                     .control(list)
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::RowActionsClose),
+                    )
+                    .into(),
+            ));
+        }
+        if let Some(rename) = &self.tab_rename {
+            return Some((
+                "tab-rename",
+                widget::dialog()
+                    .title(fl!("rename-tab-title"))
+                    .control(
+                        widget::column::with_capacity(2)
+                            .push(
+                                widget::text_input(fl!("rename-tab-name"), &rename.text)
+                                    .id(TAB_NAME_ID.clone())
+                                    .on_input(Message::TabRenameInput)
+                                    .on_submit(|_| Message::TabRenameSubmit),
+                            )
+                            .push(
+                                widget::text::caption(fl!("rename-tab-hint"))
+                                    .class(cosmic::theme::Text::Color(design::secondary_text())),
+                            )
+                            .spacing(8),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::TabRenameCancel),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("rename")).on_press(Message::TabRenameSubmit),
                     )
                     .into(),
             ));
@@ -4777,7 +5334,7 @@ impl App {
             self.keyboard_to_terminal();
             return self.update_focus();
         }
-        let show = if self.config.show_sessions {
+        let show = if self.config.panel_shown() {
             Task::none()
         } else {
             self.update(Message::ToggleSessions)
@@ -4798,6 +5355,7 @@ impl App {
     /// A question is shown, over the settings if they are open.
     fn prompt_open(&self) -> bool {
         self.exit_prompt.is_some()
+            || self.close_prompt.is_some()
             || self.reconnect_prompt.is_some()
             || self.broadcast.reviewing()
             || self.history.asking()
@@ -4805,16 +5363,25 @@ impl App {
             || self.shortcut_conflict.is_some()
             || self.restore_prompt.is_some()
             || self.row_actions.is_some()
+            || self.tab_rename.is_some()
     }
 
     fn handle_panel_request(&mut self, request: sessions::panel::Request) -> Task<Message> {
         use sessions::panel::{Purpose, Request};
         match request {
             Request::Launch(launch) => self.open_session(launch),
+            Request::Browse(session_id) => self.browse_session(session_id),
             Request::SaveWorkspace(name) => {
                 let mut ids = Vec::new();
                 for (_, tabs) in self.pane_model.panes.iter() {
                     for entity in tabs.iter() {
+                        // A workspace reopens sessions, not what was done in them.
+                        if tabs
+                            .data::<connections::Connection>(entity)
+                            .is_some_and(|c| c.client == connections::ssh::Client::Sftp)
+                        {
+                            continue;
+                        }
                         if let Some(opened) = tabs.data::<sessions::OpenedSession>(entity) {
                             ids.push(opened.0.clone());
                         }
@@ -4897,20 +5464,22 @@ impl App {
                 {
                     return self.sessions.set_tunnel_status(session_id, None);
                 }
-                self.stop_background(&session_id, false);
+                self.stop_tunnels(&session_id);
                 Task::none()
             }
             Request::OpenSftp {
+                tab,
                 session_id,
                 name,
                 target,
                 credential,
             } => {
                 let attempt = self.next_attempt();
-                self.sftp_attempt = attempt;
+                self.sftp_attempts.insert(tab, attempt);
                 self.prepare_background(
                     BackgroundLaunch::Sftp {
                         attempt,
+                        tab,
                         session_id,
                         name,
                         target,
@@ -4918,9 +5487,9 @@ impl App {
                     credential,
                 )
             }
-            Request::ShowSftp => self.show_files(sessions::sftp_view::FilesTab::Files),
-            Request::CloseSftp(session_id) => {
-                self.stop_background(&session_id, true);
+            Request::ShowSftp(tab) => self.show_files(tab, sessions::sftp_view::FilesTab::Files),
+            Request::CloseSftp(control) => {
+                self.stop_files(&control);
                 Task::none()
             }
         }
@@ -4934,8 +5503,11 @@ impl App {
             BackgroundLaunch::Tunnels { session_id, .. }
             | BackgroundLaunch::Sftp { session_id, .. } => session_id.clone(),
         };
-        if let BackgroundLaunch::Sftp { attempt, name, .. } = &launch {
-            self.wait_for_sftp(*attempt, name.clone());
+        if let BackgroundLaunch::Sftp {
+            attempt, tab, name, ..
+        } = &launch
+        {
+            self.wait_for_sftp(*tab, *attempt, name.clone());
         }
         cosmic::task::future(async move {
             let secret = connections::credentials::load(session_id).await;
@@ -4995,8 +5567,7 @@ impl App {
             return Task::none();
         }
         let existing = existing.map(|(pane, entity, _)| (pane, entity));
-        let title = self.session_title(&launch);
-        let sessions::LaunchKind::Ssh { target, .. } = launch.kind else {
+        let sessions::LaunchKind::Ssh { target, client, .. } = launch.kind else {
             return Task::none();
         };
         let target = match target.validated() {
@@ -5011,14 +5582,20 @@ impl App {
 
         let hooks = self.ssh_hooks(id, secret);
         let token = hooks.token.clone();
-        let args = target.args(hooks.local_command.as_deref());
+        let (program, args) = match client {
+            connections::ssh::Client::Shell => ("ssh", target.args(hooks.local_command.as_deref())),
+            connections::ssh::Client::Sftp => ("sftp", target.sftp_args()),
+        };
         let env = hooks.env;
         let options = tty::Options {
-            shell: Some(host::shell("ssh".to_string(), args, &env)),
+            shell: Some(host::shell(program.to_string(), args, &env)),
+            // Where `get` saves and `put` looks for files.
+            working_directory: (client == connections::ssh::Client::Sftp)
+                .then(std::env::home_dir)
+                .flatten(),
             // Keep ssh's last messages (e.g. why it failed) on screen.
             drain_on_exit: true,
             env,
-            ..tty::Options::default()
         };
 
         let Some(term_event_tx) = self.term_event_tx_opt.clone() else {
@@ -5050,7 +5627,7 @@ impl App {
                 };
                 let entity = tab_model
                     .insert()
-                    .text(title.clone())
+                    .text(launch.name.clone())
                     .closable()
                     .activate()
                     .id();
@@ -5066,7 +5643,7 @@ impl App {
             &self.config,
             colors,
             None,
-            Some(title.clone()),
+            Some(launch.name.clone()),
         );
         let mut terminal = match terminal {
             Ok(terminal) => terminal,
@@ -5088,18 +5665,38 @@ impl App {
             terminal.resize(size.width, size.height);
         }
         if let (Some(broker), Some(token)) = (&self.ssh_broker, &token) {
-            broker.set_pid(token, terminal.shell_pid());
+            broker.set_pid(token, terminal.shell_pid(), client);
         }
         let opened = sessions::OpenedSession(launch.session_id.clone());
-        let connection =
-            connections::Connection::new(id, launch.session_id, launch.name.clone(), target, token);
+        let connection = connections::Connection::new(
+            id,
+            launch.session_id,
+            launch.name.clone(),
+            target,
+            client,
+            token,
+        );
         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
+            if let Some(old) = tab_model.data::<Mutex<Terminal>>(entity) {
+                terminal.log.take_over(&old.lock().unwrap().log);
+            }
             tab_model.data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
             tab_model.data_set::<connections::Connection>(entity, connection);
             tab_model.data_set(entity, opened);
-            tab_model.text_set(entity, title);
+            tab_model.data_set(entity, SessionName(launch.name));
+            if let Some(name) = launch.tab_name {
+                tab_model.data_set(entity, CustomTitle(name));
+            }
+            if created {
+                // Its first connection's.
+                tab_model.data_set(entity, TabId(id));
+            }
+            if launch.files {
+                tab_model.data_set(entity, FilesWanted);
+            }
             tab_model.activate(entity);
         }
+        self.name_tab(pane, entity);
         self.pane_model.set_focus(pane);
         self.keyboard_to_terminal();
         Task::batch([self.update_focus(), self.update_title(Some(pane))])
@@ -5127,17 +5724,21 @@ impl App {
         let from = old.display();
         // The session as it is now: its stored secret belongs to its
         // current host. Without it, the old target and no secret.
-        let launch =
-            self.sessions
-                .launch_spec(&connection.session_id)
-                .unwrap_or(sessions::LaunchSpec {
-                    session_id: connection.session_id,
-                    name: connection.name,
-                    kind: sessions::LaunchKind::Ssh {
-                        target: connection.target,
-                        credential: false,
-                    },
-                });
+        let launch = self
+            .sessions
+            .launch_spec(&connection.session_id)
+            .unwrap_or(sessions::LaunchSpec {
+                session_id: connection.session_id,
+                name: connection.name,
+                tab_name: None,
+                files: false,
+                kind: sessions::LaunchKind::Ssh {
+                    target: connection.target,
+                    credential: false,
+                    client: connection.client,
+                },
+            })
+            .with_client(connection.client);
         // The session may point somewhere else since this tab was opened.
         if let sessions::LaunchKind::Ssh { target, .. } = &launch.kind
             && !confirmed
@@ -5163,6 +5764,366 @@ impl App {
         self.prepare_ssh(launch, credential, Some((pane, entity, connection.id)))
     }
 
+    /// A tab of the focused pane: the given one, or the active one.
+    fn tab_in_focus(
+        &self,
+        entity: Option<segmented_button::Entity>,
+    ) -> Option<(pane_grid::Pane, segmented_button::Entity)> {
+        let tabs = self.pane_model.active()?;
+        let entity = entity.unwrap_or_else(|| tabs.active());
+        tabs.contains_item(entity)
+            .then(|| (self.pane_model.focused(), entity))
+    }
+
+    /// Connects to the server of an SSH tab again. The session gives its
+    /// settings and password only while it still leads to that server.
+    fn connect_like(&mut self, connection: &connections::Connection) -> sessions::LaunchSpec {
+        self.sessions
+            .launch_spec(&connection.session_id)
+            .filter(|spec| {
+                matches!(
+                    &spec.kind,
+                    sessions::LaunchKind::Ssh { target, .. }
+                        if target.validated().is_ok_and(|t| t == connection.target)
+                )
+            })
+            .unwrap_or_else(|| sessions::LaunchSpec {
+                session_id: connection.session_id.clone(),
+                name: connection.name.clone(),
+                tab_name: None,
+                files: false,
+                kind: sessions::LaunchKind::Ssh {
+                    target: connection.target.clone(),
+                    credential: false,
+                    client: connection.client,
+                },
+            })
+    }
+
+    fn open_tab_sftp(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
+        let Some(connection) = self.tab_in_focus(entity).and_then(|(pane, entity)| {
+            let tabs = self.pane_model.panes.get(pane)?;
+            tabs.data::<connections::Connection>(entity).cloned()
+        }) else {
+            return Task::none();
+        };
+        let launch = self
+            .connect_like(&connection)
+            .with_client(connections::ssh::Client::Sftp);
+        self.open_session(launch)
+    }
+
+    /// Opens what a tab shows once more: the same connection, or a local
+    /// shell in the directory the original is in.
+    fn duplicate_tab(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
+        let Some((pane, entity)) = self.tab_in_focus(entity) else {
+            return Task::none();
+        };
+        let Some(tabs) = self.pane_model.panes.get(pane) else {
+            return Task::none();
+        };
+        let tab_name = tabs.data::<CustomTitle>(entity).map(|t| t.0.clone());
+        if let Some(connection) = tabs.data::<connections::Connection>(entity).cloned() {
+            let mut launch = self
+                .connect_like(&connection)
+                .with_client(connection.client);
+            launch.tab_name = tab_name;
+            return self.open_session(launch);
+        }
+        let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity) else {
+            return Task::none();
+        };
+        let (profile, directory) = {
+            let terminal = terminal.lock().unwrap();
+            (terminal.profile_id_opt, terminal.working_directory())
+        };
+        let directory = directory.filter(|path| path.is_dir());
+        let session = tabs
+            .data::<sessions::OpenedSession>(entity)
+            .and_then(|opened| self.sessions.session_spec(&opened.0));
+        if let Some(mut launch) = session
+            && let sessions::LaunchKind::Local {
+                working_directory, ..
+            } = &mut launch.kind
+        {
+            if directory.is_some() {
+                *working_directory = directory;
+            }
+            launch.tab_name = tab_name;
+            return self.open_session(launch);
+        }
+        let options = tty::Options {
+            working_directory: directory,
+            ..tty::Options::default()
+        };
+        // A startup command not consumed yet belongs to another terminal.
+        let pending = self.startup_options.replace(options);
+        let opened = self.next_connection_id;
+        let task = self.create_and_focus_new_terminal(pane, profile, false);
+        self.startup_options = pending;
+        if let Some(name) = tab_name
+            && self.next_connection_id > opened
+            && let Some(tabs) = self.pane_model.panes.get_mut(pane)
+        {
+            let entity = tabs.active();
+            tabs.data_set(entity, CustomTitle(name));
+            self.name_tab(pane, entity);
+        }
+        Task::batch([task, self.update_title(Some(pane))])
+    }
+
+    /// Names a tab after what the user, its session or its shell calls it.
+    /// Tabs with the same name, in any pane, get a number that stays theirs.
+    fn name_tab(&mut self, pane: pane_grid::Pane, entity: segmented_button::Entity) {
+        let Some(tabs) = self.pane_model.panes.get(pane) else {
+            return;
+        };
+        if !tabs.contains_item(entity) {
+            return;
+        }
+        let mut prefix = String::new();
+        let mut path = false;
+        let directory = shell_directory(tabs, entity);
+        // Production stays identifiable as text; first, so that the tab
+        // bar's clipping can never cut it.
+        if tabs
+            .data::<sessions::OpenedSession>(entity)
+            .is_some_and(|opened| self.sessions.is_production(&opened.0))
+        {
+            prefix = format!("{} · ", fl!("sessions-production-badge"));
+        }
+        let name = if let Some(custom) = tabs.data::<CustomTitle>(entity) {
+            custom.0.clone()
+        } else if let Some(session) = tabs.data::<SessionName>(entity) {
+            if tabs
+                .data::<connections::Connection>(entity)
+                .is_some_and(|c| c.client == connections::ssh::Client::Sftp)
+            {
+                prefix.push_str("SFTP · ");
+            }
+            session.0.clone()
+        } else {
+            tabs.data::<Mutex<Terminal>>(entity)
+                .and_then(|t| t.lock().unwrap().tab_title_override.clone())
+                .or_else(|| {
+                    let label = match &directory {
+                        Some(directory) => directory_label(directory),
+                        None => title_directory(&tabs.data::<FullTitle>(entity)?.0)?.to_string(),
+                    };
+                    path = true;
+                    Some(label)
+                })
+                .or_else(|| tabs.data::<FullTitle>(entity).map(|title| title.0.clone()))
+                .unwrap_or_else(|| fl!("new-terminal"))
+        };
+        let same = |title: &&TabTitle| title.prefix == prefix && title.name == name;
+        // Shells come and go through directories: a number would jump around.
+        let number = if path {
+            0
+        } else {
+            match tabs.data::<TabTitle>(entity).filter(same) {
+                Some(title) => title.number,
+                None => {
+                    let used: Vec<usize> = self
+                        .pane_model
+                        .panes
+                        .iter()
+                        .flat_map(|(p, tabs)| tabs.iter().map(move |e| (*p, tabs, e)))
+                        .filter(|(p, _, e)| (*p, *e) != (pane, entity))
+                        .filter_map(|(_, tabs, e)| tabs.data::<TabTitle>(e))
+                        .filter(same)
+                        .map(|title| title.number)
+                        .collect();
+                    (0..).find(|n| !used.contains(n)).unwrap_or_default()
+                }
+            }
+        };
+        let title = TabTitle {
+            prefix,
+            name,
+            number,
+            path,
+        };
+        if let Some(tabs) = self.pane_model.panes.get_mut(pane) {
+            let text = title.text();
+            if tabs.text(entity) != Some(text.as_str()) {
+                tabs.text_set(entity, text);
+            }
+            tabs.data_set(entity, title);
+            if let Some(directory) = directory {
+                tabs.data_set(entity, ShellDirectory(directory));
+            }
+        }
+    }
+
+    /// Renames the tabs whose shells went to another directory. Read from the
+    /// system, so it works with any shell and prompt.
+    fn check_directories(&mut self) -> Task<Message> {
+        let mut moved = Vec::new();
+        for (pane, tabs) in self.pane_model.panes.iter() {
+            for entity in tabs.iter() {
+                let now = shell_directory(tabs, entity);
+                if now.is_some() && now.as_ref() != tabs.data(entity).map(|d: &ShellDirectory| &d.0)
+                {
+                    moved.push((*pane, entity));
+                }
+            }
+        }
+        if moved.is_empty() {
+            return Task::none();
+        }
+        for (pane, entity) in moved {
+            self.name_tab(pane, entity);
+        }
+        self.show_title(self.pane_model.focused())
+    }
+
+    /// The log slot of a tab of the focused pane.
+    fn tab_log(
+        &self,
+        entity: Option<segmented_button::Entity>,
+    ) -> Option<std::sync::Arc<session_log::LogSlot>> {
+        let (pane, entity) = self.tab_in_focus(entity)?;
+        let tabs = self.pane_model.panes.get(pane)?;
+        let terminal = tabs.data::<Mutex<Terminal>>(entity)?;
+        Some(terminal.lock().unwrap().log.clone())
+    }
+
+    fn ask_log_file(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
+        if self.dialog_opt.is_some() || self.tab_log(entity).is_none_or(|log| log.is_on()) {
+            return Task::none();
+        }
+        let Some((pane, entity)) = self.tab_in_focus(entity) else {
+            return Task::none();
+        };
+        let Some(tabs) = self.pane_model.panes.get(pane) else {
+            return Task::none();
+        };
+        let name = tabs.data::<TabTitle>(entity).map_or("", |t| &t.name);
+        let host = tabs
+            .data::<connections::Connection>(entity)
+            .map_or("", |c| &c.target.host);
+        let (mut dialog, command) = Dialog::new(
+            DialogSettings::new().kind(DialogKind::SaveFile {
+                filename: session_log::file_name(name, host),
+            }),
+            |msg| Message::DialogMessage(Box::new(msg)),
+            move |result| Message::TabLogPicked(pane, entity, result),
+        );
+        let title = dialog.set_title(fl!("session-log-save"));
+        self.dialog_opt = Some(dialog);
+        Task::batch([command, title])
+    }
+
+    fn start_log(
+        &mut self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+        path: PathBuf,
+    ) -> Task<Message> {
+        // The tab may be gone since the dialog opened.
+        let Some(terminal) = self
+            .pane_model
+            .panes
+            .get(pane)
+            .and_then(|tabs| tabs.data::<Mutex<Terminal>>(entity))
+        else {
+            return Task::none();
+        };
+        let outcome = {
+            let terminal = terminal.lock().unwrap();
+            let line = terminal.line_before_cursor();
+            terminal.log.start(path.clone(), &line)
+        };
+        self.log_notice = None;
+        cosmic::task::future(async move {
+            let result = outcome
+                .await
+                .unwrap_or_else(|_| Err(fl!("session-log-failed")));
+            Message::TabLogEnded(pane, entity, path, result)
+        })
+    }
+
+    fn open_folder_of(&mut self, path: &std::path::Path) -> Task<Message> {
+        if let Some(folder) = path.parent()
+            && let Err(error) = open::that_detached(folder)
+        {
+            log::warn!("failed to open {folder:?}: {error}");
+            self.sessions.report_error(error.to_string());
+        }
+        Task::none()
+    }
+
+    fn ask_tab_name(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
+        let Some((pane, entity)) = self.tab_in_focus(entity) else {
+            return Task::none();
+        };
+        let Some(tabs) = self.pane_model.panes.get(pane) else {
+            return Task::none();
+        };
+        // Without the number that tells equal names apart.
+        let text = tabs
+            .data::<TabTitle>(entity)
+            .map(|title| title.name.clone())
+            .unwrap_or_default();
+        self.tab_rename = Some(TabRename { pane, entity, text });
+        self.pane_model.unfocus_all_terminals();
+        Task::batch([
+            widget::text_input::focus(TAB_NAME_ID.clone()),
+            widget::text_input::select_all(TAB_NAME_ID.clone()),
+        ])
+    }
+
+    fn rename_tab(&mut self) -> Task<Message> {
+        let Some(TabRename { pane, entity, text }) = self.tab_rename.take() else {
+            return Task::none();
+        };
+        // Pasted text may bring line breaks a tab cannot show.
+        let name: String = text.chars().filter(|c| !c.is_control()).collect();
+        let name = name.trim().to_string();
+        if let Some(tabs) = self.pane_model.panes.get_mut(pane)
+            && tabs.contains_item(entity)
+        {
+            if name.is_empty() {
+                tabs.data_remove::<CustomTitle>(entity);
+            } else {
+                tabs.data_set(entity, CustomTitle(name));
+            }
+            self.name_tab(pane, entity);
+        }
+        Task::batch([self.leave_dialog(), self.update_title(Some(pane))])
+    }
+
+    /// Files dropped on `sftp` are sent, as its `put` would.
+    fn drop_on_sftp(
+        &self,
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+        paths: &[PathBuf],
+    ) -> bool {
+        let Some(tabs) = self.pane_model.panes.get(pane) else {
+            return false;
+        };
+        let Some(connection) = tabs
+            .data::<connections::Connection>(entity)
+            .filter(|c| c.client == connections::ssh::Client::Sftp)
+        else {
+            return false;
+        };
+        if connection.state == connections::State::Connected
+            && let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity)
+        {
+            let terminal = terminal.lock().unwrap();
+            for command in paths
+                .iter()
+                .filter_map(|p| connections::sftp::put_command(p))
+            {
+                terminal.input_scroll(command.into_bytes());
+            }
+        }
+        true
+    }
+
     /// Closes one tab, and its pane with the last one. The focused pane and
     /// whoever has the keyboard only change when they were part of it.
     fn close_tab(
@@ -5185,7 +6146,21 @@ impl App {
             None => Task::none(),
         };
         self.forget_connection(pane, entity);
-        self.forget_waits(entity);
+        let tab = self.tab_id(pane, entity);
+        self.forget_waits(entity, tab);
+        if let Some(tab) = tab {
+            self.sftp_attempts.remove(&tab);
+            if let Some(control) = self.sessions.close_files(tab) {
+                self.stop_files(&control);
+            }
+        }
+        // It closed by itself while being asked about.
+        let asked = self
+            .close_prompt
+            .take_if(|prompt| (prompt.pane, prompt.entity) == (pane, entity));
+        if asked.is_some() {
+            self.keyboard_to_terminal();
+        }
         let Some(tabs) = self.pane_model.panes.get_mut(pane) else {
             return history;
         };
@@ -5230,7 +6205,7 @@ impl App {
     /// Gives the keyboard back once a dialog closed: to the row whose actions
     /// opened it, otherwise to the terminal.
     fn leave_dialog(&mut self) -> Task<Message> {
-        if let Some(row) = self.row_focus.take().filter(|_| self.config.show_sessions) {
+        if let Some(row) = self.row_focus.take().filter(|_| self.config.panel_shown()) {
             return self
                 .update(Message::FieldFocus)
                 .chain(widget::button::focus(row));
@@ -5339,7 +6314,13 @@ impl App {
                 }
                 row = row
                     .push(muted("·".into()))
-                    .push(muted("SSH".into()))
+                    .push(muted(
+                        match connection.client {
+                            connections::ssh::Client::Shell => "SSH",
+                            connections::ssh::Client::Sftp => "SFTP",
+                        }
+                        .into(),
+                    ))
                     .push(muted(connection.target.display()));
             }
             None => {
@@ -5356,7 +6337,59 @@ impl App {
                 }
             }
         }
+        if let Some(path) = self.tab_log(None).and_then(|log| log.path()) {
+            let color: Color = c.destructive_text_color().into();
+            row = row.push(widget::tooltip(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::icon::from_name("media-record-symbolic")
+                            .size(12)
+                            .icon()
+                            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |_| {
+                                cosmic::iced::widget::svg::Style { color: Some(color) }
+                            }))),
+                    )
+                    .push(
+                        widget::text::caption(fl!("session-log-on"))
+                            .class(cosmic::theme::Text::Color(color)),
+                    )
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                widget::text::caption(path.display().to_string()),
+                widget::tooltip::Position::Top,
+            ));
+        }
         row = row.push(widget::Space::new().width(Length::Fill).height(1));
+        if let Some(notice) = &self.log_notice {
+            let file = notice
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (label, tip) = match &notice.error {
+                None => (
+                    muted(fl!("session-log-saved", file = file)),
+                    fl!(
+                        "session-log-saved-tooltip",
+                        path = notice.path.display().to_string()
+                    ),
+                ),
+                Some(error) => (
+                    widget::text::caption(fl!("session-log-failed")).class(
+                        cosmic::theme::Text::Color(c.destructive_text_color().into()),
+                    ),
+                    format!("{}\n{error}", notice.path.display()),
+                ),
+            };
+            row = row.push(widget::tooltip(
+                widget::button::custom(label.wrapping(cosmic::iced::widget::text::Wrapping::None))
+                    .on_press(Message::LogNoticeOpen)
+                    .class(cosmic::theme::Button::Text)
+                    .padding([0, 4]),
+                widget::text::caption(tip),
+                widget::tooltip::Position::Top,
+            ));
+        }
         if !self.keyring_waits.is_empty() {
             row = row
                 .push(muted_status_icon("dialog-password-symbolic"))
@@ -5376,9 +6409,14 @@ impl App {
                         .padding([0, 4]),
                 );
         }
-        if let Some((server, pending)) = self.sessions.sftp_activity()
-            && pending > 0
-        {
+        let pending = self.sessions.transfers_pending();
+        if pending > 0 {
+            let mut servers: Vec<&str> = Vec::new();
+            for (_, name) in self.sessions.busy_files() {
+                if !servers.contains(&name) {
+                    servers.push(name);
+                }
+            }
             // Opens the file browser wherever it fits (right or side panel).
             row = row.push(
                 widget::button::custom(
@@ -5387,7 +6425,7 @@ impl App {
                         .push(muted(fl!(
                             "status-transfers",
                             count = pending,
-                            server = server
+                            server = servers.join(", ")
                         )))
                         .spacing(4)
                         .align_y(Alignment::Center),
@@ -5537,51 +6575,102 @@ impl App {
     }
 }
 
+fn tab_state(
+    tabs: &segmented_button::SingleSelectModel,
+    entity: segmented_button::Entity,
+) -> menu::TabState {
+    menu::TabState {
+        ssh: tabs.data::<connections::Connection>(entity).is_some(),
+        logging: tabs
+            .data::<Mutex<Terminal>>(entity)
+            .is_some_and(|terminal| terminal.lock().unwrap().log.is_on()),
+    }
+}
+
 /// The shell's own title of a tab, before compacting.
 struct FullTitle(String);
 
-/// Tab text for a shell title: `user@host:/some/dir` becomes `dir`, which
-/// tells tabs apart where the shared `user@host` prefix would not.
-fn compact_title(title: &str) -> String {
-    let short = match title.rsplit_once(':') {
-        Some((_, path)) if path.starts_with('/') || path.starts_with('~') => {
-            match path.trim_end_matches('/').rsplit('/').next() {
-                Some("") | None => "/",
-                Some(dir) => dir,
-            }
-        }
-        _ => title,
-    };
-    design::truncate_middle(short, 22).unwrap_or_else(|| short.to_string())
+/// Where the shell of a tab was when the tab got its name.
+struct ShellDirectory(PathBuf);
+
+/// The directory a local shell is in, if the system tells: in a sandbox the
+/// shell runs outside, where it cannot be seen.
+fn shell_directory(
+    tabs: &segmented_button::SingleSelectModel,
+    entity: segmented_button::Entity,
+) -> Option<PathBuf> {
+    if host::flatpak_id().is_some() {
+        return None;
+    }
+    tabs.data::<LocalTerminal>(entity)?;
+    let terminal = tabs.data::<Mutex<Terminal>>(entity)?;
+    terminal.lock().unwrap().working_directory()
 }
 
-/// Sets compact tab texts; shell tabs that would read the same get a
-/// leading number (`1 · dir`, `2 · dir`) so they stay distinguishable even
-/// when the tab bar clips the end.
-fn number_same_titles(tabs: &mut segmented_button::SingleSelectModel) {
-    let titled: Vec<(segmented_button::Entity, String)> = tabs
-        .iter()
-        .filter_map(|entity| Some((entity, compact_title(&tabs.data::<FullTitle>(entity)?.0))))
-        .collect();
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    let mut texts = Vec::with_capacity(titled.len());
-    for (entity, title) in &titled {
-        let total = titled.iter().filter(|(_, t)| t == title).count();
-        let n = seen.entry(title.as_str()).or_insert(0);
-        *n += 1;
-        texts.push((
-            *entity,
-            if total > 1 {
-                format!("{n} · {title}")
-            } else {
-                title.clone()
-            },
-        ));
-    }
-    for (entity, text) in texts {
-        if tabs.text(entity) != Some(text.as_str()) {
-            tabs.text_set(entity, text);
+/// A directory as tabs show it: whole, or from `~` inside the home.
+fn directory_label(path: &std::path::Path) -> String {
+    let label =
+        match env::home_dir().and_then(|home| Some(path.strip_prefix(home).ok()?.to_owned())) {
+            Some(inside) if !inside.as_os_str().is_empty() => format!("~/{}", inside.display()),
+            _ => path.display().to_string(),
+        };
+    label.replace(char::is_control, "\u{fffd}")
+}
+
+/// The directory in a shell title such as `user@host:/some/dir`.
+fn title_directory(title: &str) -> Option<&str> {
+    let (_, path) = title.rsplit_once(':')?;
+    (path.starts_with('/') || path.starts_with('~')).then_some(path)
+}
+
+/// What a tab shows. Equal names are told apart: `web`, `web(1)`, `web(2)`.
+struct TabTitle {
+    prefix: String,
+    name: String,
+    number: usize,
+    /// The name is a directory: its end says the most.
+    path: bool,
+}
+
+impl TabTitle {
+    fn suffix(&self) -> String {
+        match self.number {
+            0 => String::new(),
+            n => format!("({n})"),
         }
+    }
+
+    fn full(&self) -> String {
+        format!("{}{}{}", self.prefix, self.name, self.suffix())
+    }
+
+    /// Short enough for a tab, whose end is clipped: the name gives way, not
+    /// the number.
+    fn text(&self) -> String {
+        let suffix = self.suffix();
+        let room = TAB_CHARS
+            .saturating_sub(self.prefix.chars().count() + suffix.len())
+            .max(6);
+        let short = if self.path {
+            design::truncate_path(&self.name, room)
+        } else {
+            design::truncate_middle(&self.name, room)
+        };
+        match short {
+            Some(name) => format!("{}{name}{suffix}", self.prefix),
+            None => self.full(),
+        }
+    }
+}
+
+/// OpenSSH got through; the secret is not needed any more.
+fn established(
+    connection: &mut connections::Connection,
+    broker: Option<&connections::broker::Broker>,
+) {
+    connection.established();
+    if let (Some(broker), Some(token)) = (broker, &connection.token) {
+        broker.clear_secret(token);
     }
 }
 
@@ -5633,7 +6722,7 @@ impl Application for App {
             &flags.config.expanded_command_folders,
             &flags.config.collapsed_command_sections,
         );
-        let sessions_load = if flags.config.show_sessions {
+        let sessions_load = if flags.config.panel_shown() {
             sessions.ensure_loaded()
         } else {
             Task::none()
@@ -5811,6 +6900,7 @@ impl Application for App {
             sessions,
             panel_drag: None,
             exit_prompt: None,
+            close_prompt: None,
             sftp_drag: None,
             files_drag: None,
             panel_focus: false,
@@ -5824,13 +6914,17 @@ impl Application for App {
             commands,
             history: history::panel::HistoryPanel::default(),
             tunnel_attempts: HashMap::new(),
-            sftp_attempt: 0,
+            sftp_attempts: HashMap::new(),
             reconnect_prompt: None,
             settings_open: false,
             settings_page: settings::Page::default(),
             settings_scroll_id: widget::Id::unique(),
             settings_scroll: 0.0,
             restore_prompt: None,
+            tab_rename: None,
+            log_notice: None,
+            directories_due: false,
+            launch_directory: env::current_dir().ok(),
             row_actions: None,
             row_focus: None,
             keyring_waits: Vec::new(),
@@ -5848,9 +6942,7 @@ impl Application for App {
 
     /// The window's close button: running tunnel groups would end with it.
     fn on_app_exit(&mut self) -> Option<Message> {
-        self.sessions
-            .work_running()
-            .then_some(Message::AskExit(false))
+        self.leaving_interrupts().then_some(Message::AskExit(false))
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -5866,8 +6958,14 @@ impl Application for App {
         if self.exit_prompt.is_some() {
             return self.update(Message::ExitCancel);
         }
+        if self.close_prompt.is_some() {
+            return self.update(Message::TabCloseCancel);
+        }
         if self.row_actions.take().is_some() {
             return Task::none();
+        }
+        if self.tab_rename.is_some() {
+            return self.update(Message::TabRenameCancel);
         }
         if self.reconnect_prompt.is_some() {
             return self.update(Message::ReconnectCancel);
@@ -5946,7 +7044,7 @@ impl Application for App {
         self.sync_connection_icons();
         self.sync_broadcast();
         if !self.commands.started()
-            && self.config.show_sessions
+            && self.config.panel_shown()
             && self.sessions.current_view() == sessions::panel::View::Commands
         {
             let load = self.commands.start(self.sessions.store().clone());
@@ -5973,7 +7071,21 @@ impl Application for App {
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![menu_bar(&self.core, &self.config, &self.key_binds)]
+        let shown = self.config.show_sidebar;
+        vec![
+            named(
+                widget::button::custom(icon_cache_get("sidebar-symbolic", 16))
+                    .on_press(Message::ToggleSidebar)
+                    .padding(8)
+                    .class(design::activity_button(shown)),
+                if shown {
+                    fl!("hide-sidebar")
+                } else {
+                    fl!("show-sidebar")
+                },
+            ),
+            menu_bar(&self.core, &self.config, &self.key_binds),
+        ]
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
@@ -6027,7 +7139,7 @@ impl Application for App {
                 // tabs at a readable size, left-aligned, instead of
                 // stretching across wide windows. Many tabs overflow into
                 // the bar's scroll arrows.
-                let bar_width = tabs as f32 * f32::from(TAB_MAX_WIDTH);
+                let bar_width = tabs as f32 * f32::from(TAB_MAX_WIDTH + TAB_GAP);
                 tab_column = tab_column.push(
                     widget::container(
                         widget::container(
@@ -6035,7 +7147,11 @@ impl Application for App {
                                 .enable_tab_drag(String::from("x-termora/tab"))
                                 .on_reorder(move |event| Message::ReorderTab(pane, event))
                                 .tab_drag_threshold(25.)
-                                .button_height(32)
+                                .style(cosmic::theme::SegmentedButton::Custom(Box::new(
+                                    design::tab_bar_style,
+                                )))
+                                .button_height(design::TAB_HEIGHT)
+                                .spacing(TAB_GAP)
                                 .button_spacing(space_xxs)
                                 .minimum_button_width(TAB_MIN_WIDTH)
                                 // Inactive tabs give the close button's room
@@ -6043,11 +7159,19 @@ impl Application for App {
                                 .show_close_icon_on_hover(true)
                                 .maximum_button_width(TAB_MAX_WIDTH)
                                 .on_activate(Message::TabActivate)
+                                .context_menu(Some(menu::tab_menus(
+                                    &self.key_binds,
+                                    tab_model.iter().map(|entity| tab_state(tab_model, entity)),
+                                )))
+                                .on_context(move |entity| Message::TabPressed(pane, entity))
+                                .window_id_maybe(self.core.main_window_id())
+                                .on_surface_action(Message::Surface)
                                 .on_close(move |entity| Message::TabCloseIn(pane, entity)),
                         )
                         .width(Length::Fill)
                         .max_width(bar_width),
                     )
+                    .padding([3, 6])
                     .class(style::Container::Custom(Box::new(|theme| {
                         let cosmic = theme.cosmic();
                         cosmic::iced::widget::container::Style {
@@ -6109,6 +7233,10 @@ impl Application for App {
 
                 // The terminal records what was under the right press; the widget opens the
                 // menu on release, so build it from that state
+                let tab = menu::TabState {
+                    ssh: tab_model.data::<connections::Connection>(entity).is_some(),
+                    logging: terminal.lock().unwrap().log.is_on(),
+                };
                 let context_link = terminal
                     .lock()
                     .unwrap()
@@ -6121,7 +7249,7 @@ impl Application for App {
                 let mut context_menu = widget::context_menu(
                     terminal_box,
                     context_link.map(|link| {
-                        menu::context_menu(&self.config, &self.key_binds, entity, link)
+                        menu::context_menu(&self.config, &self.key_binds, entity, link, tab)
                     }),
                 )
                 .item_width(widget::menu::ItemWidth::Uniform(360))
@@ -6246,16 +7374,16 @@ impl Application for App {
             main = main.push(grid);
         }
         if files || broadcast {
-            let left = if self.config.show_sessions {
+            let left = if self.config.panel_shown() {
                 f32::from(self.config.panel_width) + design::RESIZE_HANDLE_WIDTH
             } else {
                 0.0
             };
-            let width = self.window_width - design::ACTIVITY_BAR_WIDTH - left - 24.0;
+            let width = self.window_width - self.activity_bar_width() - left - 24.0;
             let view = if broadcast {
                 let pending = self
                     .files_bottom_available()
-                    .then(|| self.sessions.sftp_activity().map_or(0, |(_, n)| n));
+                    .then(|| self.sessions.front_transfers());
                 let height = if maximized {
                     self.central_height()
                 } else {
@@ -6312,10 +7440,13 @@ impl Application for App {
         let main: Element<'_, Message> = main.width(Length::Fill).height(Length::Fill).into();
 
         let sftp_docked = self.sftp_docked();
-        let mut content = widget::row::with_capacity(6).push(self.activity_bar());
-        if self.config.show_sessions {
+        let mut content = widget::row::with_capacity(6);
+        if self.config.show_sidebar {
+            content = content.push(self.activity_bar());
+        }
+        if self.config.panel_shown() {
             // Keep room for the terminal in narrow windows.
-            let max = (self.window_width - design::ACTIVITY_BAR_WIDTH - 360.0)
+            let max = (self.window_width - self.activity_bar_width() - 360.0)
                 .max(f32::from(config::PANEL_WIDTH_MIN));
             let width = self
                 .panel_drag
@@ -6563,13 +7694,7 @@ fn side_view(view: Element<'_, Message>) -> Element<'_, Message> {
 /// widget's id across frames by tree position, so a field that replaced another
 /// one (e.g. after switching the protocol) still answered to the old id.
 fn local_time() -> String {
-    // SAFETY: both pointers are valid for the calls; `localtime_r` fills `tm`.
-    let tm = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        tm
-    };
+    let tm = session_log::local_now();
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
@@ -6629,7 +7754,7 @@ fn pane_border(cosmic: &cosmic_theme::Theme, transparent: bool, show: bool) -> i
 fn row_actions<M: 'static>(
     row: Option<widget::Id>,
     actions: Vec<(String, M)>,
-    to_app: fn(M) -> Message,
+    to_app: impl Fn(M) -> Message,
 ) -> Task<Message> {
     let actions = actions
         .into_iter()
@@ -6667,14 +7792,33 @@ mod tests {
     use super::{pane_border, pane_divider_color};
 
     #[test]
-    fn compact_titles_keep_the_distinguishing_directory() {
-        use super::compact_title;
-        assert_eq!(compact_title("leo@athena:/tmp/termora-e2e"), "termora-e2e");
-        assert_eq!(compact_title("leo@athena:~"), "~");
-        assert_eq!(compact_title("leo@athena:/"), "/");
-        // Titles that are not prompts (programs, user names) stay as they are.
-        assert_eq!(compact_title("htop"), "htop");
-        assert_eq!(compact_title("vim notes: draft"), "vim notes: draft");
+    fn tab_numbers_survive_long_names() {
+        let title = |prefix: &str, name: &str, number| super::TabTitle {
+            prefix: prefix.into(),
+            name: name.into(),
+            number,
+            path: false,
+        };
+        assert_eq!(title("", "zeus-oci", 0).text(), "zeus-oci");
+        assert_eq!(title("", "zeus-oci", 2).text(), "zeus-oci(2)");
+        let long = title("PROD · SFTP · ", "kubernetes-master-01", 12);
+        assert!(long.text().starts_with("PROD · SFTP · kube"));
+        assert!(long.text().ends_with("(12)"));
+        assert!(long.text().chars().count() <= super::TAB_CHARS);
+        assert_eq!(long.full(), "PROD · SFTP · kubernetes-master-01(12)");
+    }
+
+    #[test]
+    fn directories_read_whole_or_from_home() {
+        use super::{directory_label, title_directory};
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(directory_label(&home), home.display().to_string());
+        assert_eq!(directory_label(&home.join("a/b")), "~/a/b");
+        assert_eq!(directory_label("/etc".as_ref()), "/etc");
+        assert_eq!(directory_label("/a\nb".as_ref()), "/a\u{fffd}b");
+        assert_eq!(title_directory("leo@athena:/tmp/x"), Some("/tmp/x"));
+        assert_eq!(title_directory("leo@athena:~"), Some("~"));
+        assert_eq!(title_directory("vim notes: draft"), None);
     }
 
     #[test]

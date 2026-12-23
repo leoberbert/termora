@@ -109,6 +109,11 @@ new-tab = New tab
 new-window = New window
 profile = Profile
 menu-profiles = Profiles...
+duplicate-tab = Duplicate tab
+rename-tab = Rename tab…
+rename-tab-title = Rename tab
+rename-tab-name = Tab name
+rename-tab-hint = Leave it empty to use the automatic title.
 close-tab = Close tab
 quit = Quit
 
@@ -152,6 +157,9 @@ save = Save
 focus-panel = Switch keyboard focus between terminal and panel
 row-actions = Actions
 toggle-sessions = Show/hide sessions panel
+toggle-sidebar = Show/hide side bar
+hide-sidebar = Hide side bar
+show-sidebar = Show side bar
 sessions-title = Sessions
 sessions-create-session = New session
 sessions-create-folder = New folder
@@ -294,6 +302,7 @@ data-imported = Imported { $count ->
    *[other] { $count } sessions
 } into “{ $folder }”.
 data-exported = Saved to { $path }
+sftp-terminal = SFTP terminal
 sftp-open = Files (SFTP)
 sftp-connecting = Connecting…
 sftp-connection-closed = The SFTP connection closed. Open the session in a terminal once to accept the host key or type the password, or store it in the session.
@@ -420,7 +429,7 @@ ssh-invalid-seconds = Keepalive and timeout must be between 1 and { $max } secon
 sftp-up = Parent folder
 sftp-refresh = Refresh
 files-title = Files
-files-empty = Open "Files (SFTP)" from a session's menu to browse its remote files here.
+files-empty = Connect to a server and click Files to browse its files here.
 sessions-new-session-tooltip = New session
 sessions-new-folder-tooltip = New folder
 sessions-production-badge = PROD
@@ -799,3 +808,31 @@ tunnel-error-host-key-new = The identity of the SSH server is not known yet. Ver
 tunnel-error-host-key-changed = The identification key of the SSH server changed. Verify the server's identity before trying again.
 tunnel-error-jump = The connection through the intermediate server could not be made.
 sftp-not-started = Not started: the connection ended.
+session-log-start = Log session…
+session-log-stop = Stop session log
+session-log-folder = Open log folder
+session-log-save = Save session log as
+session-log-on = Logging
+session-log-saved = Log saved: { $file }
+session-log-saved-tooltip =
+    { $path }
+    Click to open its folder.
+session-log-failed = Session log failed
+session-log-started = Termora session log started:
+session-log-ended = Session log ended:
+session-log-overrun = The disk could not keep up with the output.
+close-tab-title = Close tab?
+close-tab-connected = “{ $name }” has an active SSH connection. Closing the tab disconnects it.
+close-tab-running = A program is still running in “{ $name }”. Closing the tab ends it.
+close-tab-transfers = { $count ->
+    [one] A file transfer is
+   *[other] { $count } file transfers are
+} still running and will be cancelled.
+exit-connections-body = { $count ->
+    [one] There is an active SSH connection. Leaving disconnects it.
+   *[other] There are { $count } active SSH connections. Leaving disconnects all of them.
+}
+exit-programs-body = { $count ->
+    [one] A program is running in a local terminal and will be ended.
+   *[other] Programs are running in { $count } local terminals and will be ended.
+}

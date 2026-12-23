@@ -426,6 +426,47 @@ pub fn side_panel_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::S
     }
 }
 
+pub const TAB_HEIGHT: u16 = 28;
+
+/// Terminal tabs: pills, the active one filled with the accent color.
+pub fn tab_bar_style(t: &cosmic::Theme) -> cosmic::widget::segmented_button::Appearance {
+    use cosmic::iced::{Background, Border};
+    use cosmic::widget::segmented_button::{Appearance, ItemAppearance, ItemStatusAppearance};
+
+    let c = t.cosmic();
+    let accent = Color::from(c.accent.base);
+    let text = Color::from(c.background(t.transparent).on);
+    let radius = (f32::from(TAB_HEIGHT) / 2.0).into();
+    let pill = |background: Color, edge: Color, text_color| {
+        let item = ItemAppearance {
+            border: Border {
+                radius,
+                color: edge,
+                width: 1.0,
+            },
+        };
+        ItemStatusAppearance {
+            background: Some(Background::Color(background)),
+            first: item,
+            middle: item,
+            last: item,
+            text_color,
+        }
+    };
+    let hover = pill(accent.scale_alpha(0.3), accent, text);
+    Appearance {
+        active: pill(accent, accent, c.accent.on.into()),
+        inactive: pill(
+            text.scale_alpha(0.05),
+            text.scale_alpha(if c.is_high_contrast { 0.8 } else { 0.15 }),
+            text,
+        ),
+        hover,
+        pressed: hover,
+        ..Default::default()
+    }
+}
+
 /// Column headers of the file table: a slightly raised band.
 pub fn table_header_style(t: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
     let c = t.cosmic();
@@ -528,9 +569,34 @@ pub fn truncate_middle(text: &str, max: usize) -> Option<String> {
     Some(out)
 }
 
+/// Shortens a path from its start, at a directory if one fits.
+pub fn truncate_path(path: &str, max: usize) -> Option<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let graphemes: Vec<&str> = path.graphemes(true).collect();
+    if graphemes.len() <= max {
+        return None;
+    }
+    let tail = &graphemes[graphemes.len() - max.saturating_sub(1)..];
+    let start = tail[..tail.len().saturating_sub(1)]
+        .iter()
+        .position(|g| *g == "/")
+        .unwrap_or(0);
+    Some(format!("…{}", tail[start..].concat()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_paths_keep_their_end() {
+        assert_eq!(truncate_path("/home/leoberbert", 24), None);
+        assert_eq!(
+            truncate_path("~/github/termora/src/connections", 24).unwrap(),
+            "…/src/connections"
+        );
+        assert_eq!(truncate_path("/abcdefghij", 6).unwrap(), "…fghij");
+    }
 
     /// WCAG relative luminance.
     fn luminance(c: Srgba) -> f32 {

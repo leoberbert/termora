@@ -84,6 +84,8 @@ pub enum KeyBindAction {
     TabActivate7,
     TabActivate8,
     TabClose,
+    TabDuplicate,
+    TabRename,
     TabNew,
     TabNext,
     TabPrev,
@@ -93,6 +95,7 @@ pub enum KeyBindAction {
     ToggleFullscreen,
     FocusPanel,
     ToggleSessions,
+    ToggleSidebar,
     WindowClose,
     WindowNew,
     ZoomIn,
@@ -129,6 +132,8 @@ impl KeyBindAction {
             Self::TabActivate7 => Some(Action::TabActivate7),
             Self::TabActivate8 => Some(Action::TabActivate8),
             Self::TabClose => Some(Action::TabClose),
+            Self::TabDuplicate => Some(Action::TabDuplicate),
+            Self::TabRename => Some(Action::TabRename),
             Self::TabNew => Some(Action::TabNew),
             Self::TabNext => Some(Action::TabNext),
             Self::TabPrev => Some(Action::TabPrev),
@@ -138,6 +143,7 @@ impl KeyBindAction {
             Self::ToggleBroadcast => Some(Action::ToggleBroadcast),
             Self::FocusPanel => Some(Action::FocusPanel),
             Self::ToggleSessions => Some(Action::ToggleSessions),
+            Self::ToggleSidebar => Some(Action::ToggleSidebar),
             Self::WindowClose => Some(Action::WindowClose),
             Self::WindowNew => Some(Action::WindowNew),
             Self::ZoomIn => Some(Action::ZoomIn),
@@ -295,6 +301,8 @@ pub fn action_label(action: KeyBindAction) -> String {
         KeyBindAction::TabActivate7 => fl!("tab-activate", number = 8),
         KeyBindAction::TabActivate8 => fl!("tab-activate", number = 9),
         KeyBindAction::TabClose => fl!("close-tab"),
+        KeyBindAction::TabDuplicate => fl!("duplicate-tab"),
+        KeyBindAction::TabRename => fl!("rename-tab"),
         KeyBindAction::TabNew => fl!("new-tab"),
         KeyBindAction::TabNext => fl!("next-tab"),
         KeyBindAction::TabPrev => fl!("previous-tab"),
@@ -304,6 +312,7 @@ pub fn action_label(action: KeyBindAction) -> String {
         KeyBindAction::ToggleBroadcast => fl!("toggle-broadcast"),
         KeyBindAction::FocusPanel => fl!("focus-panel"),
         KeyBindAction::ToggleSessions => fl!("toggle-sessions"),
+        KeyBindAction::ToggleSidebar => fl!("toggle-sidebar"),
         KeyBindAction::WindowClose => fl!("close-window"),
         KeyBindAction::WindowNew => fl!("new-window"),
         KeyBindAction::ZoomIn => fl!("zoom-in"),
@@ -335,6 +344,8 @@ pub fn shortcut_groups() -> Vec<ShortcutGroup> {
         actions: vec![
             KeyBindAction::TabNew,
             KeyBindAction::TabClose,
+            KeyBindAction::TabRename,
+            KeyBindAction::TabDuplicate,
             KeyBindAction::TabNext,
             KeyBindAction::TabPrev,
             KeyBindAction::TabMoveLeft,
@@ -370,6 +381,7 @@ pub fn shortcut_groups() -> Vec<ShortcutGroup> {
             KeyBindAction::ToggleFullscreen,
             KeyBindAction::FocusPanel,
             KeyBindAction::ToggleSessions,
+            KeyBindAction::ToggleSidebar,
             KeyBindAction::ToggleBroadcast,
             KeyBindAction::Settings,
         ],
@@ -580,10 +592,13 @@ fn fallback_shortcuts() -> Shortcuts {
     bind!([Ctrl, Shift], "V", Paste);
     bind!([Shift], "Insert", PastePrimary);
     bind!([Ctrl, Shift], "W", TabClose);
+    bind!([Ctrl, Shift], "R", TabRename);
+    bind!([Ctrl, Shift], "D", TabDuplicate);
     bind!([Ctrl], ",", Settings);
     bind!([], "F11", ToggleFullscreen);
     bind!([Ctrl, Shift], "G", FocusPanel);
     bind!([Ctrl, Shift], "B", ToggleSessions);
+    bind!([Ctrl, Shift], "S", ToggleSidebar);
     bind!([Ctrl, Shift], "Y", ToggleBroadcast);
 
     // Ctrl+Alt+D splits horizontally, Ctrl+Alt+R splits vertically, Ctrl+Shift+X maximizes split

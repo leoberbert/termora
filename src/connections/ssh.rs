@@ -40,6 +40,16 @@ impl AuthMethod {
     }
 }
 
+/// The OpenSSH program a terminal runs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Client {
+    /// `ssh`: a remote shell.
+    #[default]
+    Shell,
+    /// `sftp`: its own prompt, with `get`, `put`, `ls`...
+    Sftp,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SshTarget {
     pub host: String,
@@ -214,6 +224,20 @@ impl SshTarget {
         args.push(self.host.clone());
         args
     }
+
+    /// Arguments for an interactive `sftp`, which takes the same options as
+    /// `ssh` but reads what follows a colon in the destination as a path.
+    /// It turns `LocalCommand` off, so there is no hook to pass.
+    pub fn sftp_args(&self) -> Vec<String> {
+        let mut args = self.args(None);
+        if let Some(host) = args.last_mut()
+            && host.contains(':')
+            && !host.starts_with('[')
+        {
+            *host = format!("[{host}]");
+        }
+        args
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +320,14 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("HostKey") || a.contains("KnownHosts"))
         );
+    }
+
+    #[test]
+    fn sftp_never_reads_an_ipv6_address_as_a_path() {
+        let args = |host| target(host).validated().unwrap().sftp_args();
+        assert_eq!(args("fd00::1"), ["--", "[fd00::1]"]);
+        assert_eq!(args("[fd00::1]"), ["--", "[fd00::1]"]);
+        assert_eq!(args("db.internal"), ["--", "db.internal"]);
     }
 
     #[test]

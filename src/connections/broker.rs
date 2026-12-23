@@ -12,6 +12,7 @@
 //! per connection attempt, and only to a helper whose parent is the `ssh`
 //! process started for that attempt (not, for example, a jump host's `ssh`).
 
+use super::ssh::Client;
 use cosmic::iced::futures::channel::mpsc::UnboundedSender;
 use secstr::SecUtf8;
 use std::{
@@ -46,6 +47,7 @@ pub enum Event {
 struct Entry {
     connection: u64,
     pid: Option<u32>,
+    client: Client,
     secret: Option<SecUtf8>,
 }
 
@@ -135,16 +137,19 @@ impl Broker {
             Entry {
                 connection,
                 pid: None,
+                client: Client::Shell,
                 secret,
             },
         );
         Ok(token)
     }
 
-    /// Records the pid of the `ssh` process started for `token`.
-    pub fn set_pid(&self, token: &str, pid: Option<u32>) {
+    /// Records the pid of the process started for `token`: `ssh` itself, or
+    /// `sftp`, which starts the `ssh` that asks for the secret.
+    pub fn set_pid(&self, token: &str, pid: Option<u32>, client: Client) {
         if let Some(entry) = lock(&self.registry).get_mut(token) {
             entry.pid = pid;
+            entry.client = client;
         }
     }
 
@@ -188,6 +193,14 @@ impl Drop for Broker {
     }
 }
 
+/// Parent of a process.
+fn parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before it, in parentheses, may contain anything.
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
 fn serve(
     stream: UnixStream,
     registry: &Registry,
@@ -215,7 +228,13 @@ fn serve(
                 // can be checked there.
                 Some(entry)
                     if crate::host::flatpak_id().is_some()
-                        || (entry.pid.is_some() && entry.pid == ppid) =>
+                        || (entry.pid.is_some()
+                            && entry.pid
+                                == match entry.client {
+                                    Client::Shell => ppid,
+                                    // A jump host's `ssh` is one level further.
+                                    Client::Sftp => ppid.and_then(parent),
+                                }) =>
                 {
                     match entry.secret.take() {
                         Some(secret) => format!("SECRET {}\n", secret.unsecure()),
@@ -265,7 +284,7 @@ mod tests {
         assert_eq!(token.len(), 32);
         // Unknown pid: nothing is released.
         assert_eq!(ask(&path, &format!("ASK {token} 4242\n")), "NONE\n");
-        broker.set_pid(&token, Some(4242));
+        broker.set_pid(&token, Some(4242), Client::Shell);
         assert_eq!(ask(&path, &format!("ASK {token} 999\n")), "NONE\n");
         assert_eq!(ask(&path, "ASK wrongtoken 4242\n"), "NONE\n");
         assert_eq!(
@@ -279,6 +298,17 @@ mod tests {
         broker.forget(&token);
         assert_eq!(ask(&path, &format!("ESTABLISHED {token}\n")), "OK\n");
         assert!(rx.try_recv().is_err(), "forgotten tokens emit nothing");
+
+        // `sftp` is the registered process, and the `ssh` it starts asks.
+        // This test stands for that `ssh`, so its parent is the `sftp`.
+        let token = broker.register(8, Some("hunter3".into())).unwrap();
+        let (ssh, sftp) = (std::process::id(), std::os::unix::process::parent_id());
+        broker.set_pid(&token, Some(sftp), Client::Sftp);
+        assert_eq!(ask(&path, &format!("ASK {token} {sftp}\n")), "NONE\n");
+        assert_eq!(
+            ask(&path, &format!("ASK {token} {ssh}\n")),
+            "SECRET hunter3\n"
+        );
 
         drop(broker);
         assert!(!path.exists());

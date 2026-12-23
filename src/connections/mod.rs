@@ -67,6 +67,7 @@ pub struct Connection {
     pub session_id: String,
     pub name: String,
     pub target: ssh::SshTarget,
+    pub client: ssh::Client,
     /// Broker token of this attempt, if the broker is available.
     pub token: Option<String>,
     pub state: State,
@@ -84,6 +85,7 @@ impl Connection {
         session_id: String,
         name: String,
         target: ssh::SshTarget,
+        client: ssh::Client,
         token: Option<String>,
     ) -> Self {
         Self {
@@ -91,7 +93,9 @@ impl Connection {
             session_id,
             name,
             target,
-            state: if token.is_some() {
+            client,
+            // `sftp` is recognized by its prompt, without the broker.
+            state: if token.is_some() || client == ssh::Client::Sftp {
                 State::Connecting
             } else {
                 State::Unverified
@@ -156,7 +160,10 @@ impl Connection {
         self.recorded = true;
         Some(crate::sessions::HistoryEntry {
             session_id: Some(self.session_id.clone()),
-            session_name: self.name.clone(),
+            session_name: match self.client {
+                ssh::Client::Shell => self.name.clone(),
+                ssh::Client::Sftp => format!("SFTP · {}", self.name),
+            },
             target: self.target.display(),
             started_at: self.started_unix,
             duration_ms: self.started.elapsed().as_millis() as i64,
@@ -193,6 +200,7 @@ mod tests {
             "s".into(),
             "n".into(),
             ssh::SshTarget::default(),
+            ssh::Client::Shell,
             hooked.then(|| "t".into()),
         )
     }
@@ -233,6 +241,25 @@ mod tests {
         let mut c = connection(true);
         assert!(c.terminal_ended(), "no status: keep the tab");
         assert_eq!(c.state, State::Failed);
+    }
+
+    #[test]
+    fn an_sftp_terminal_waits_for_its_prompt() {
+        // Without the broker too: the prompt does not depend on it.
+        let mut c = Connection::new(
+            1,
+            "s".into(),
+            "n".into(),
+            ssh::SshTarget::default(),
+            ssh::Client::Sftp,
+            None,
+        );
+        assert_eq!(c.state, State::Connecting);
+        c.established();
+        assert_eq!(c.state, State::Connected);
+        c.exited(code(0));
+        assert!(!c.terminal_ended(), "`bye` closes the tab");
+        assert_eq!(c.history_entry().unwrap().session_name, "SFTP · n");
     }
 
     #[test]

@@ -87,6 +87,13 @@ pub fn quote(path: &str) -> String {
     out
 }
 
+/// The line that sends a local file or folder from an `sftp` prompt; `None`
+/// for a name with line breaks, which would become commands of their own.
+pub fn put_command(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    (!path.chars().any(char::is_control)).then(|| format!("put -r {}\n", quote(path)))
+}
+
 /// Joins a remote directory and a name.
 pub fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
@@ -414,6 +421,16 @@ pub fn free_local_path(dir: &Path, name: &str, reserved: impl Fn(&Path) -> bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_file_is_one_command() {
+        let command = |path: &str| put_command(Path::new(path));
+        assert_eq!(
+            command("/tmp/a \"b\".txt").unwrap(),
+            "put -r \"/tmp/a \\\"b\\\".txt\"\n"
+        );
+        assert!(command("/tmp/a\n!rm -rf x").is_none());
+    }
 
     #[test]
     fn listing_reads_owner_group_and_orders_dates() {

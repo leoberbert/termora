@@ -43,6 +43,7 @@ use crate::{
     config::{ColorSchemeKind, Config as AppConfig, ProfileId},
     menu::MenuState,
     mouse_reporter::MouseReporter,
+    session_log::{LogSlot, Tap},
 };
 
 /// Minimum contrast between a fixed cursor color and the cell's background.
@@ -262,6 +263,7 @@ pub struct Terminal {
     mouse_reporter: MouseReporter,
     notifier: Notifier,
     wakeup_pending: Arc<AtomicBool>,
+    pub log: Arc<LogSlot>,
     search_regex_opt: Option<RegexSearch>,
     search_value: String,
     shell_pid: Option<u32>,
@@ -347,8 +349,13 @@ impl Terminal {
         #[cfg(windows)]
         let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
 
+        let log = Arc::new(LogSlot::default());
+        let tap = Tap {
+            pty,
+            log: log.clone(),
+        };
         let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
+            EventLoop::new(term.clone(), event_proxy, tap, options.drain_on_exit, false)?;
         let notifier = Notifier(pty_event_loop.channel());
         let _pty_join_handle = pty_event_loop.spawn();
 
@@ -368,6 +375,7 @@ impl Terminal {
             needs_update: true,
             notifier,
             wakeup_pending,
+            log,
             profile_id_opt,
             search_regex_opt: None,
             search_value: String::new(),
@@ -471,6 +479,39 @@ impl Terminal {
     /// Pid of the process started in the PTY.
     pub fn shell_pid(&self) -> Option<u32> {
         self.shell_pid
+    }
+
+    /// Whether the line with the cursor starts with `prefix`.
+    pub fn cursor_line_starts_with(&self, prefix: &str) -> bool {
+        let term = self.term.lock();
+        let row = &term.grid()[term.grid().cursor.point.line];
+        prefix
+            .chars()
+            .enumerate()
+            .all(|(column, c)| column < row.len() && row[Column(column)].c == c)
+    }
+
+    /// The cursor's row up to the cursor.
+    pub fn line_before_cursor(&self) -> String {
+        let term = self.term.lock();
+        let cursor = term.grid().cursor.point;
+        let row = &term.grid()[cursor.line];
+        (0..cursor.column.0)
+            .map(|column| &row[Column(column)])
+            .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+            .map(|cell| cell.c)
+            .collect()
+    }
+
+    /// The shell is running a program: the terminal belongs to another process
+    /// group than its own. Unknown in a sandbox, where the shell runs outside.
+    pub fn program_running(&self) -> bool {
+        if crate::host::flatpak_id().is_some() {
+            return false;
+        }
+        self.shell_pid
+            .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/stat")).ok())
+            .is_some_and(|stat| foreground_job(&stat))
     }
 
     pub fn working_directory(&self) -> Option<PathBuf> {
@@ -1300,11 +1341,41 @@ impl<'a, T> Iterator for HintPostProcessor<'a, T> {
     }
 }
 
+/// Whether another process group than the shell's has the terminal, from the
+/// shell's `/proc/<pid>/stat`.
+fn foreground_job(stat: &str) -> bool {
+    // The name before it, in parentheses, may contain anything. After it:
+    // state, parent, group, session, terminal, foreground group.
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = rest.split_ascii_whitespace().skip(2);
+    let group = fields.next();
+    let foreground = fields.nth(2);
+    // No terminal any more: -1.
+    foreground.is_some_and(|f| f != "-1") && foreground != group
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.log.stop();
         // Ensure shutdown on terminal drop
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::foreground_job;
+
+    #[test]
+    fn a_program_in_the_foreground_is_told_from_an_idle_shell() {
+        assert!(!foreground_job("10 (zsh) S 1 10 10 34816 10 4194304"));
+        assert!(foreground_job("10 (zsh) S 1 10 10 34816 25 4194304"));
+        assert!(foreground_job("10 (a) b) S 1 10 10 34816 25 4194304"));
+        assert!(!foreground_job("10 (zsh) S 1 10 10 0 -1 4194304"));
+        assert!(!foreground_job(""));
     }
 }

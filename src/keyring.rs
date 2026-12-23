@@ -17,7 +17,8 @@ pub(super) struct Wait {
     attempt: u64,
     pub(super) name: String,
     existing: Existing,
-    sftp: bool,
+    /// Tab whose file manager waits.
+    sftp: Option<u64>,
 }
 
 /// What a failed lookup was for.
@@ -27,6 +28,7 @@ pub(super) enum Failed {
         existing: Existing,
     },
     Sftp {
+        tab: u64,
         session_id: String,
         name: String,
     },
@@ -59,7 +61,7 @@ impl App {
             attempt,
             name: launch.name.clone(),
             existing,
-            sftp: false,
+            sftp: None,
         });
         let session_id = launch.session_id.clone();
         cosmic::task::future(async move {
@@ -68,14 +70,14 @@ impl App {
         })
     }
 
-    pub(super) fn wait_for_sftp(&mut self, attempt: u64, name: String) {
-        // Only the latest request counts.
-        self.keyring_waits.retain(|w| !w.sftp);
+    pub(super) fn wait_for_sftp(&mut self, tab: u64, attempt: u64, name: String) {
+        // Only a tab's latest request counts.
+        self.keyring_waits.retain(|w| w.sftp != Some(tab));
         self.keyring_waits.push(Wait {
             attempt,
             name,
             existing: None,
-            sftp: true,
+            sftp: Some(tab),
         });
     }
 
@@ -87,16 +89,18 @@ impl App {
     }
 
     /// The tab is gone, and what was asked for it too.
-    pub(super) fn forget_waits(&mut self, entity: segmented_button::Entity) {
-        self.keyring_waits
-            .retain(|w| w.existing.is_none_or(|(_, e, _)| e != entity));
+    pub(super) fn forget_waits(&mut self, entity: segmented_button::Entity, tab: Option<u64>) {
+        self.keyring_waits.retain(|w| {
+            w.existing.is_none_or(|(_, e, _)| e != entity) && (tab.is_none() || w.sftp != tab)
+        });
     }
 
     pub(super) fn cancel_waits(&mut self) {
-        if self.keyring_waits.iter().any(|w| w.sftp) {
-            self.sftp_attempt = self.next_attempt();
+        for wait in self.keyring_waits.drain(..) {
+            if let Some(tab) = wait.sftp {
+                self.sftp_attempts.remove(&tab);
+            }
         }
-        self.keyring_waits.clear();
     }
 
     /// The stored password belongs to the session as it is now: it must not
@@ -182,6 +186,7 @@ impl App {
                 Failed::Terminal { launch, .. } => {
                     match self.sessions.launch_spec(&launch.session_id) {
                         Some(spec) => {
+                            let spec = spec.with_client(launch.client());
                             let credential = matches!(
                                 spec.kind,
                                 sessions::LaunchKind::Ssh {
@@ -194,18 +199,14 @@ impl App {
                         None => Task::none(),
                     }
                 }
-                Failed::Sftp { session_id, name } => {
-                    match self.sessions.launch_spec(&session_id).map(|s| s.kind) {
-                        Some(sessions::LaunchKind::Ssh { target, credential }) => self
-                            .handle_panel_request(sessions::panel::Request::OpenSftp {
-                                session_id,
-                                name,
-                                target,
-                                credential,
-                            }),
-                        _ => Task::none(),
+                Failed::Sftp {
+                    tab, session_id, ..
+                } => match self.sessions.files_request(tab, &session_id) {
+                    Some(request) if self.find_tab(tab).is_some() => {
+                        self.handle_panel_request(request)
                     }
-                }
+                    _ => Task::none(),
+                },
             });
         }
         Task::batch(tasks)

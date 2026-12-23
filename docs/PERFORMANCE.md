@@ -332,3 +332,12 @@ Histórico de rolagem cheio: 244,6 MiB com 1.000 linhas, 271,1 com 10.000 e 579,
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.
 - Dados locais, poucas rodadas e caches de sistema não controlados. A primeira amostra inclui efeitos de inicialização de serviços no bus padrão. Não comparar backends como se fossem GPUs/sessões equivalentes nem inferir vazamento do RSS pós-lote: o scrollback retém dados propositalmente.
 - Repetir em Xorg real e em outro hardware; medir latência input-to-present e fluidez de scroll com timestamp de frames; comparar RSS/CPU com múltiplas abas/panes e em ciclos de abertura/fechamento, incluindo processos órfãos. SFTP e seu desempenho só terão baseline de produto após existir uma implementação. Registrar commit, ambiente, backend, carga e dispersão antes de estabelecer metas.
+
+## Log da sessão (Xvfb, 21,5 MB de linhas curtas com `cat`, 5 repetições)
+
+| Situação | Mediana |
+|---|---|
+| Sem log | 1455 ms |
+| Com log | 1505 ms |
+
+O arquivo ficou completo nas cinco repetições. Sem log, o custo por leitura do PTY é a consulta de um indicador atômico.

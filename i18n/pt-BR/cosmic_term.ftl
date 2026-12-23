@@ -88,6 +88,11 @@ new-tab = Nova aba
 new-window = Nova janela
 profile = Perfil
 menu-profiles = Perfis...
+duplicate-tab = Duplicar aba
+rename-tab = Renomear aba…
+rename-tab-title = Renomear aba
+rename-tab-name = Nome da aba
+rename-tab-hint = Deixe em branco para usar o título automático.
 close-tab = Fechar aba
 quit = Encerrar
 
@@ -158,6 +163,9 @@ save = Salvar
 focus-panel = Alternar o foco do teclado entre terminal e painel
 row-actions = Ações
 toggle-sessions = Mostrar/ocultar painel de sessões
+toggle-sidebar = Mostrar/ocultar barra lateral
+hide-sidebar = Ocultar barra lateral
+show-sidebar = Mostrar barra lateral
 sessions-title = Sessões
 sessions-create-session = Nova sessão
 sessions-create-folder = Nova pasta
@@ -308,6 +316,7 @@ data-imported = { $count ->
    *[other] { $count } sessões importadas
 } em “{ $folder }”.
 data-exported = Salvo em { $path }
+sftp-terminal = Terminal SFTP
 sftp-open = Arquivos (SFTP)
 sftp-connecting = Conectando…
 sftp-connection-closed = A conexão SFTP foi encerrada. Abra a sessão no terminal uma vez para aceitar a chave do host ou digitar a senha, ou guarde a senha na sessão.
@@ -452,7 +461,7 @@ ssh-invalid-seconds = Keepalive e tempo limite devem estar entre 1 e { $max } se
 sftp-up = Pasta acima
 sftp-refresh = Atualizar
 files-title = Arquivos
-files-empty = Abra "Arquivos (SFTP)" no menu de uma sessão para navegar nos arquivos remotos aqui.
+files-empty = Conecte-se a um servidor e clique em Arquivos para navegar nos arquivos dele.
 sessions-new-session-tooltip = Nova sessão
 sessions-new-folder-tooltip = Nova pasta
 sessions-production-badge = PROD
@@ -835,3 +844,31 @@ tunnel-error-host-key-new = A identidade do servidor SSH ainda não é conhecida
 tunnel-error-host-key-changed = A chave de identificação do servidor SSH foi alterada. Verifique a identidade do servidor antes de tentar novamente.
 tunnel-error-jump = Não foi possível estabelecer a conexão por meio do servidor intermediário.
 sftp-not-started = Não iniciada: a conexão foi encerrada.
+session-log-start = Registrar log da sessão…
+session-log-stop = Parar log da sessão
+session-log-folder = Abrir pasta do log
+session-log-save = Salvar log da sessão como
+session-log-on = Registrando log
+session-log-saved = Log salvo: { $file }
+session-log-saved-tooltip =
+    { $path }
+    Clique para abrir a pasta.
+session-log-failed = Falha no log da sessão
+session-log-started = Log de sessão do Termora iniciado em:
+session-log-ended = Log de sessão encerrado em:
+session-log-overrun = O disco não acompanhou a saída do terminal.
+close-tab-title = Fechar a aba?
+close-tab-connected = “{ $name }” tem uma conexão SSH ativa. Fechar a aba vai desconectá-la.
+close-tab-running = Ainda há um programa em execução em “{ $name }”. Fechar a aba vai encerrá-lo.
+close-tab-transfers = { $count ->
+    [one] Há uma transferência de arquivo em andamento, que será cancelada.
+   *[other] Há { $count } transferências de arquivos em andamento, que serão canceladas.
+}
+exit-connections-body = { $count ->
+    [one] Há uma conexão SSH ativa, que será desconectada.
+   *[other] Há { $count } conexões SSH ativas, que serão desconectadas.
+}
+exit-programs-body = { $count ->
+    [one] Há um programa em execução em um terminal local, que será encerrado.
+   *[other] Há programas em execução em { $count } terminais locais, que serão encerrados.
+}

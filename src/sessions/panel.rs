@@ -12,7 +12,7 @@ use crate::{
     access::{self, Kind as Control, access},
     connections::{
         credentials,
-        ssh::{AuthMethod, SshTarget},
+        ssh::{AuthMethod, Client, SshTarget},
         tunnels::{self, Kind, Tunnel},
     },
     fl, row_actions,
@@ -297,6 +297,8 @@ pub enum SessionsMessage {
     StopAndSave,
     KeepRunning,
     OpenSftp(String),
+    /// `sftp` in a tab, with its own commands.
+    OpenSftpTerminal(String),
     Sftp(SftpMessage),
     HistorySearch(String),
     /// Result filter: 0 is any, then the results present.
@@ -348,15 +350,20 @@ pub enum Request {
         tunnels: String,
     },
     StopTunnels(String),
+    /// Show a session's files, in a tab connected to it.
+    Browse(String),
     OpenSftp {
+        /// The tab they are for.
+        tab: u64,
         session_id: String,
         name: String,
         target: SshTarget,
         credential: bool,
     },
-    CloseSftp(String),
-    /// Bring the open file manager to the front.
-    ShowSftp,
+    /// End the connection behind this control socket.
+    CloseSftp(PathBuf),
+    /// Bring the open file manager of this tab to the front.
+    ShowSftp(u64),
 }
 
 /// Why a tunnel group stopped: a short explanation and OpenSSH's own lines.
@@ -612,6 +619,15 @@ enum Mode {
     ConfirmTunnels(String),
 }
 
+/// The file manager of a tab.
+struct Files {
+    view: SftpView,
+    /// Not shown; connection and transfers go on.
+    hidden: bool,
+    /// Below the terminal, it fills the central area.
+    maximized: bool,
+}
+
 pub struct SessionsPanel {
     /// Started on first use so a hidden panel costs no thread, database or memory.
     store: Option<Store>,
@@ -639,11 +655,11 @@ pub struct SessionsPanel {
     tunnel_details: HashSet<String>,
     /// The Tunnels view lists sessions to add tunnels to.
     tunnel_pick: bool,
-    sftp: Option<SftpView>,
-    /// The docked SFTP panel was hidden; connection and transfers go on.
-    sftp_hidden: bool,
-    /// The bottom file manager fills the central area.
-    files_maximized: bool,
+    /// File managers by the tab they were opened in.
+    files: HashMap<u64, Files>,
+    /// The focused tab, and the one whose file manager is on screen.
+    focused_tab: Option<u64>,
+    front: Option<u64>,
     workspace_name: String,
     data_message: Option<String>,
     /// Session highlighted in the tree; independent of the active terminal.
@@ -689,9 +705,9 @@ impl SessionsPanel {
             tunnel_collapsed: HashSet::new(),
             tunnel_details: HashSet::new(),
             tunnel_pick: false,
-            sftp: None,
-            sftp_hidden: false,
-            files_maximized: false,
+            files: HashMap::new(),
+            focused_tab: None,
+            front: None,
             workspace_name: String::new(),
             data_message: None,
             selected: None,
@@ -895,26 +911,30 @@ impl SessionsPanel {
         Some(LaunchSpec {
             session_id: session.id.clone(),
             name: session.name.clone(),
+            tab_name: None,
+            files: false,
             kind: super::LaunchKind::Ssh {
                 target: target.clone(),
                 credential: session.credential,
+                client: Client::Shell,
             },
         })
     }
 
+    /// What a saved session of any kind opens.
+    pub fn session_spec(&self, session_id: &str) -> Option<LaunchSpec> {
+        self.catalog.session(session_id).map(Session::launch_spec)
+    }
+
     /// Leaving now would cut tunnels or transfers short.
     pub fn work_running(&self) -> bool {
-        self.tunnels_running()
-            || self
-                .sftp
-                .as_ref()
-                .is_some_and(|v| v.pending_transfers() > 0)
+        self.tunnels_running() || self.transfers_pending() > 0
     }
 
     /// Stops the transfers before the window closes, without partial files.
     pub fn abort_transfers(&mut self) {
-        if let Some(view) = &mut self.sftp {
-            view.abort();
+        for files in self.files.values_mut() {
+            files.view.abort();
         }
     }
 
@@ -1008,40 +1028,106 @@ impl SessionsPanel {
         vec![request]
     }
 
-    /// Shows the SFTP browser for a session whose control connection is starting.
-    pub fn open_sftp(&mut self, mut view: SftpView) {
-        if let Some(mut old) = self.sftp.take() {
-            old.stop_all();
-            view.replace(old);
+    /// Gives a tab the browser of a server whose control connection is starting.
+    pub fn open_sftp(&mut self, tab: u64, mut view: SftpView) {
+        if let Some(mut old) = self.files.remove(&tab) {
+            old.view.stop_all();
+            view.replace(old.view);
         }
         view.set_production(self.is_production(&view.session_id));
         // Not connected yet, so there is nothing to start.
         let _ = view.set_settings(self.transfers.clone());
-        self.sftp = Some(view);
-        self.sftp_hidden = false;
+        self.files.insert(
+            tab,
+            Files {
+                view,
+                hidden: false,
+                maximized: false,
+            },
+        );
     }
 
-    /// SFTP browser to dock on the right, unless hidden or absent.
+    /// The focused tab changed, or what the panes show. Its file manager comes
+    /// to the front; without one, a tab still on screen in another pane keeps
+    /// its own there, so that a split does not make it come and go.
+    pub fn set_front(
+        &mut self,
+        focused: Option<u64>,
+        shown: &[u64],
+    ) -> Task<cosmic::Action<Message>> {
+        self.focused_tab = focused;
+        let visible = |tab: &u64| self.files.get(tab).is_some_and(|files| !files.hidden);
+        let front = focused
+            .filter(visible)
+            .or(self.front.filter(|tab| shown.contains(tab) && visible(tab)))
+            .or(focused);
+        if front == self.front {
+            return Task::none();
+        }
+        self.front = front;
+        self.sftp()
+            .map_or_else(Task::none, SftpView::restore_scroll)
+    }
+
+    fn front_files(&self) -> Option<&Files> {
+        self.files.get(&self.front?)
+    }
+
+    fn front_files_mut(&mut self) -> Option<&mut Files> {
+        self.files.get_mut(&self.front?)
+    }
+
+    /// The browser on screen, or that would be if it was not hidden.
+    fn sftp(&self) -> Option<&SftpView> {
+        self.front_files().map(|files| &files.view)
+    }
+
+    /// The browser on screen belongs to this tab.
+    pub fn is_front(&self, tab: u64) -> bool {
+        self.front == Some(tab)
+    }
+
     pub fn sftp_visible(&self) -> bool {
-        self.sftp.is_some() && !self.sftp_hidden
+        self.front_files().is_some_and(|files| !files.hidden)
     }
 
     /// Escape inside the SFTP browser closes its open form first.
     pub fn cancel_sftp_form(&mut self) -> bool {
-        self.sftp.as_mut().is_some_and(SftpView::cancel_form)
+        self.front_files_mut()
+            .is_some_and(|files| files.view.cancel_form())
     }
 
     pub fn show_sftp(&mut self) {
-        self.sftp_hidden = false;
+        if let Some(files) = self.front_files_mut() {
+            files.hidden = false;
+        }
     }
 
-    /// Files button with the browser docked on the right: show or hide it.
+    /// Shows or hides the browser.
     pub fn toggle_sftp(&mut self) {
-        self.sftp_hidden = !self.sftp_hidden;
+        if let Some(files) = self.front_files_mut() {
+            files.hidden = !files.hidden;
+        }
+    }
+
+    /// Shows the focused tab's browser if another pane's took its place;
+    /// `false` if there is nothing to do.
+    pub fn raise_focused(&mut self) -> bool {
+        let Some(tab) = self.focused_tab.filter(|tab| !self.is_front(*tab)) else {
+            return false;
+        };
+        match self.files.get_mut(&tab) {
+            Some(files) => {
+                files.hidden = false;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn files_maximized(&self) -> bool {
-        self.files_maximized && self.sftp_visible()
+        self.front_files()
+            .is_some_and(|files| files.maximized && !files.hidden)
     }
 
     /// Bottom file manager for the given room.
@@ -1050,8 +1136,11 @@ impl SessionsPanel {
         window_id: Option<window::Id>,
         width: f32,
     ) -> Option<Element<'_, SessionsMessage>> {
-        self.sftp.as_ref().map(|sftp| {
-            sftp.view_bottom(window_id, width, self.files_maximized)
+        self.front_files().map(|files| {
+            files
+                .view
+                .view_bottom(window_id, width, files.maximized)
+                .map(files.view.addressed())
                 .map(SessionsMessage::Sftp)
         })
     }
@@ -1062,21 +1151,78 @@ impl SessionsPanel {
         settings: super::sftp_view::TransferSettings,
     ) -> Task<cosmic::Action<Message>> {
         self.transfers = settings.clone();
-        self.sftp
-            .as_mut()
-            .map_or_else(Task::none, |view| view.set_settings(settings))
+        Task::batch(
+            self.files
+                .values_mut()
+                .map(|files| files.view.set_settings(settings.clone())),
+        )
     }
 
     /// Shows the file manager on one of its tabs.
     pub fn show_files(&mut self, tab: super::sftp_view::FilesTab) {
-        self.sftp_hidden = false;
-        if let Some(sftp) = &mut self.sftp {
-            sftp.show_tab(tab);
+        if let Some(files) = self.front_files_mut() {
+            files.hidden = false;
+            files.view.show_tab(tab);
+        }
+    }
+
+    /// Session whose files are asked for from a tab connected to it, if the
+    /// tab does not show them yet. A session edited since then would lead to
+    /// another server, and leaving one mid-transfer would stop it.
+    pub fn files_to_open(
+        &self,
+        tab: u64,
+        connection: &crate::connections::Connection,
+    ) -> Option<String> {
+        let session = self.catalog.session(&connection.session_id)?;
+        if session.protocol != Protocol::Ssh(connection.target.clone()) {
+            return None;
+        }
+        let stays = self.files.get(&tab).is_some_and(|files| {
+            let view = &files.view;
+            *view.target() == connection.target || (view.is_alive() && view.pending_transfers() > 0)
+        });
+        (!stays).then(|| session.id.clone())
+    }
+
+    /// Connects a tab's file manager to a session as it is configured now.
+    pub fn files_request(&mut self, tab: u64, id: &str) -> Option<Request> {
+        let session = self.catalog.session(id)?;
+        let Protocol::Ssh(target) = &session.protocol else {
+            return None;
+        };
+        if let Some(old) = self.files.get(&tab).map(|files| &files.view)
+            && old.is_alive()
+        {
+            // Already open: show it again.
+            if old.session_id == id && old.target() == target {
+                return Some(Request::ShowSftp(tab));
+            }
+            // Switching servers would stop transfers to the current one.
+            if old.pending_transfers() > 0 {
+                self.error = Some(fl!("sftp-busy", name = old.name.as_str()));
+                return None;
+            }
+        }
+        Some(Request::OpenSftp {
+            tab,
+            session_id: session.id.clone(),
+            name: session.name.clone(),
+            target: target.clone(),
+            credential: session.credential,
+        })
+    }
+
+    /// Shows a tab's own browser, however it was left.
+    pub fn show_files_of(&mut self, tab: u64, page: super::sftp_view::FilesTab) {
+        if let Some(files) = self.files.get_mut(&tab) {
+            files.hidden = false;
+            files.view.show_tab(page);
         }
     }
 
     pub fn has_sftp(&self) -> bool {
-        self.sftp.is_some()
+        self.front_files().is_some()
     }
 
     pub fn sftp_view(
@@ -1084,50 +1230,92 @@ impl SessionsPanel {
         window_id: Option<window::Id>,
         width: f32,
     ) -> Option<Element<'_, SessionsMessage>> {
-        self.sftp
-            .as_ref()
-            .map(|sftp| sftp.view(window_id, width, true).map(SessionsMessage::Sftp))
+        self.sftp().map(|view| {
+            view.view(window_id, width, true)
+                .map(view.addressed())
+                .map(SessionsMessage::Sftp)
+        })
     }
 
-    /// Name of the SFTP server and its queued or running transfers.
-    pub fn sftp_activity(&self) -> Option<(&str, usize)> {
-        self.sftp
-            .as_ref()
-            .map(|v| (v.name.as_str(), v.pending_transfers()))
+    /// Queued and running transfers of the browser on screen.
+    pub fn front_transfers(&self) -> usize {
+        self.sftp().map_or(0, SftpView::pending_transfers)
     }
 
-    pub fn sftp_session(&self) -> Option<&str> {
-        self.sftp.as_ref().map(|v| v.session_id.as_str())
+    /// Queued and running transfers of a tab.
+    pub fn tab_transfers(&self, tab: u64) -> usize {
+        self.files
+            .get(&tab)
+            .map_or(0, |files| files.view.pending_transfers())
     }
 
-    /// Whether the browser uses the connection behind this control socket.
-    pub fn sftp_uses(&self, control: &std::path::Path) -> bool {
-        self.sftp.as_ref().is_some_and(|v| v.control() == control)
+    pub fn transfers_pending(&self) -> usize {
+        self.files
+            .values()
+            .map(|files| files.view.pending_transfers())
+            .sum()
     }
 
-    pub fn sftp_connected(&mut self) -> Task<cosmic::Action<Message>> {
-        self.sftp
-            .as_mut()
+    /// Tabs with transfers, and the names of their servers.
+    pub fn busy_files(&self) -> Vec<(u64, &str)> {
+        let mut busy: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(_, files)| files.view.pending_transfers() > 0)
+            .map(|(tab, files)| (*tab, files.view.name.as_str()))
+            .collect();
+        busy.sort_unstable();
+        busy
+    }
+
+    /// Control socket of the connection a tab's browser uses.
+    pub fn sftp_control(&self, tab: u64) -> Option<PathBuf> {
+        self.files
+            .get(&tab)
+            .map(|files| files.view.control().to_path_buf())
+    }
+
+    fn sftp_using(&mut self, control: &std::path::Path) -> Option<&mut SftpView> {
+        self.files
+            .values_mut()
+            .map(|files| &mut files.view)
+            .find(|view| view.control() == control)
+    }
+
+    pub fn sftp_connected(&mut self, control: &std::path::Path) -> Task<cosmic::Action<Message>> {
+        self.sftp_using(control)
             .map_or_else(Task::none, SftpView::connected)
     }
 
     /// The file picker could not be opened for what was just asked.
     pub fn forget_pick(&mut self) {
-        if let Some(view) = &mut self.sftp {
-            view.forget_pick();
+        for files in self.files.values_mut() {
+            files.view.forget_pick();
         }
     }
 
-    pub fn sftp_failed(&mut self, message: String) {
-        if let Some(view) = &mut self.sftp {
+    pub fn sftp_failed(&mut self, control: &std::path::Path, message: String) {
+        if let Some(view) = self.sftp_using(control) {
             view.failed(message);
         }
     }
 
+    /// The tab was closed. Returns the connection to end now, unless partial
+    /// files are still being removed through it.
+    pub fn close_files(&mut self, tab: u64) -> Option<PathBuf> {
+        let files = self.files.get_mut(&tab)?;
+        let done = files.view.close();
+        let control = files.view.control().to_path_buf();
+        done.then(|| {
+            self.files.remove(&tab);
+            control
+        })
+    }
+
     pub fn needs_tick(&self) -> bool {
-        self.sftp
-            .as_ref()
-            .is_some_and(SftpView::has_active_transfers)
+        self.files
+            .values()
+            .any(|files| files.view.has_active_transfers())
     }
 
     pub fn record_history(&mut self, entry: HistoryEntry) -> Task<cosmic::Action<Message>> {
@@ -1249,8 +1437,7 @@ impl SessionsPanel {
 
     /// Whether an editor or confirmation is shown instead of the tree.
     pub fn is_busy(&self) -> bool {
-        !matches!(self.mode, Mode::Browse)
-            || self.sftp.as_ref().is_some_and(SftpView::confirming_delete)
+        !matches!(self.mode, Mode::Browse) || self.sftp().is_some_and(SftpView::confirming_delete)
     }
 
     /// Tells apart dialogs that take each other's place.
@@ -1292,6 +1479,11 @@ impl SessionsPanel {
         }
         self.mode = Mode::Browse;
         true
+    }
+
+    /// A session was opened from outside the lists.
+    pub fn record_opened(&mut self, id: String) -> Task<cosmic::Action<Message>> {
+        self.mutate(move |c| store::record_opened(c, &[id]))
     }
 
     fn open_specs(
@@ -1536,69 +1728,61 @@ impl SessionsPanel {
                 }
                 Task::none()
             }
+            SessionsMessage::OpenSftpTerminal(id) => {
+                let requests = self
+                    .launch_spec(&id)
+                    .map(|spec| Request::Launch(spec.with_client(Client::Sftp)))
+                    .into_iter()
+                    .collect();
+                return (Task::none(), requests);
+            }
             SessionsMessage::OpenSftp(id) => {
-                let Some(session) = self.catalog.session(&id) else {
-                    return (Task::none(), Vec::new());
-                };
-                let Protocol::Ssh(target) = &session.protocol else {
-                    return (Task::none(), Vec::new());
-                };
-                if let Some(old) = &self.sftp
-                    && old.is_alive()
-                {
-                    // Already open: show it again.
-                    if old.session_id == id && old.target() == target {
-                        return (Task::none(), vec![Request::ShowSftp]);
-                    }
-                    // Switching servers would stop transfers to the current one.
-                    if old.pending_transfers() > 0 {
-                        self.error = Some(fl!("sftp-busy", name = old.name.as_str()));
-                        return (Task::none(), Vec::new());
-                    }
-                }
-                let request = Request::OpenSftp {
-                    session_id: id.clone(),
-                    name: session.name.clone(),
-                    target: target.clone(),
-                    credential: session.credential,
-                };
-                return (Task::none(), vec![request]);
+                return (Task::none(), vec![Request::Browse(id)]);
             }
             SessionsMessage::Sftp(message) => {
-                let Some(view) = &mut self.sftp else {
+                let tab = match &message {
+                    SftpMessage::For(epoch, _) => self
+                        .files
+                        .iter()
+                        .find(|(_, files)| files.view.epoch() == *epoch)
+                        .map(|(tab, _)| *tab),
+                    _ => self.front,
+                };
+                let Some((tab, files)) = tab.and_then(|tab| Some((tab, self.files.get_mut(&tab)?)))
+                else {
                     return (Task::none(), Vec::new());
                 };
-                let (task, request) = view.update(message);
+                let (task, request) = files.view.update(message);
                 let requests = match request {
                     Some(SftpRequest::PickUpload) => vec![Request::Dialog(Purpose::SftpUpload)],
                     Some(SftpRequest::PickDownloadDir) => {
                         vec![Request::Dialog(Purpose::SftpDownloadDir)]
                     }
                     Some(SftpRequest::Hide) => {
-                        self.sftp_hidden = true;
-                        self.files_maximized = false;
+                        files.hidden = true;
+                        files.maximized = false;
                         Vec::new()
                     }
                     Some(SftpRequest::ToggleMaximize) => {
-                        self.files_maximized = !self.files_maximized;
+                        files.maximized = !files.maximized;
                         Vec::new()
                     }
                     Some(SftpRequest::Reconnect) => {
-                        let id = view.session_id.clone();
-                        return self.update(SessionsMessage::OpenSftp(id));
+                        let id = files.view.session_id.clone();
+                        self.files_request(tab, &id).into_iter().collect()
                     }
                     Some(SftpRequest::Close) => {
-                        let id = view.session_id.clone();
-                        self.sftp = None;
-                        vec![Request::CloseSftp(id)]
+                        let control = files.view.control().to_path_buf();
+                        self.files.remove(&tab);
+                        vec![Request::CloseSftp(control)]
                     }
                     None => Vec::new(),
                 };
                 return (task, requests);
             }
             SessionsMessage::Tick => {
-                if let Some(view) = &mut self.sftp {
-                    view.tick();
+                for files in self.files.values_mut() {
+                    files.view.tick();
                 }
                 Task::none()
             }
@@ -1674,22 +1858,27 @@ impl SessionsPanel {
                 (Purpose::SftpUpload | Purpose::SftpDownloadDir, _) => {
                     // The picker does not block the window: what it was opened
                     // for may be gone or show another folder by now.
-                    let task = match (&mut self.sftp, purpose) {
-                        (Some(view), Purpose::SftpUpload) => view.upload_picked(&paths),
-                        (Some(view), _) => match paths.first() {
-                            Some(dir) => view.download_to(dir),
-                            None => {
-                                view.forget_pick();
-                                return (Task::none(), Vec::new());
-                            }
-                        },
-                        (None, _) => None,
+                    let view = self
+                        .files
+                        .values_mut()
+                        .map(|files| &mut files.view)
+                        .find(|view| view.picking());
+                    let Some(view) = view else {
+                        if !paths.is_empty() {
+                            self.error = Some(fl!("sftp-pick-stale"));
+                        }
+                        return (Task::none(), Vec::new());
+                    };
+                    let task = match (purpose, paths.first()) {
+                        (Purpose::SftpUpload, _) => view.upload_picked(&paths),
+                        (_, Some(dir)) => view.download_to(dir),
+                        (_, None) => {
+                            view.forget_pick();
+                            return (Task::none(), Vec::new());
+                        }
                     };
                     if task.is_none() && !paths.is_empty() {
-                        match &mut self.sftp {
-                            Some(view) => view.report(fl!("sftp-pick-stale")),
-                            None => self.error = Some(fl!("sftp-pick-stale")),
-                        }
+                        view.report(fl!("sftp-pick-stale"));
                     }
                     task.unwrap_or_else(Task::none)
                 }
@@ -2227,12 +2416,13 @@ impl SessionsPanel {
         let body: Element<'_, SessionsMessage> = {
             match self.view {
                 View::Sessions => self.browse_view(window_id),
-                View::Files => match &self.sftp {
+                View::Files => match self.sftp() {
                     Some(sftp) if sftp_docked => {
                         self.tools(View::Files, Vec::new(), self.files_docked(sftp))
                     }
                     Some(sftp) => sftp
                         .view(window_id, self.width, false)
+                        .map(sftp.addressed())
                         .map(SessionsMessage::Sftp),
                     None => self.tools(View::Files, Vec::new(), self.files_empty()),
                 },
@@ -3344,6 +3534,11 @@ impl SessionsPanel {
                 fl!("sftp-open"),
                 SessionsMessage::OpenSftp(id.clone()),
             )));
+            menu.push(Some((
+                "utilities-terminal-symbolic",
+                fl!("sftp-terminal"),
+                SessionsMessage::OpenSftpTerminal(id.clone()),
+            )));
             if session.is_some_and(|s| !s.tunnels.is_empty()) {
                 menu.push(Some(
                     if self
@@ -3461,6 +3656,7 @@ impl SessionsPanel {
             RowStyle {
                 depth,
                 selected,
+                keyboard: self.tree_focused(),
                 width: self.width,
                 window_id,
             },
@@ -3477,11 +3673,10 @@ impl SessionsPanel {
     /// `max_height` is the room the window leaves for it.
     pub fn dialog(&self, max_height: f32) -> Option<Element<'_, SessionsMessage>> {
         match &self.mode {
-            Mode::Browse => self
-                .sftp
-                .as_ref()
-                .and_then(SftpView::delete_dialog)
-                .map(|d| d.map(SessionsMessage::Sftp)),
+            Mode::Browse => self.sftp().and_then(|view| {
+                let dialog = view.delete_dialog()?;
+                Some(dialog.map(view.addressed()).map(SessionsMessage::Sftp))
+            }),
             Mode::Editing(editor) => Some(self.editor_dialog(editor, max_height)),
             Mode::Deleting {
                 target,
@@ -4755,6 +4950,16 @@ mod tests {
         assert!(!p.tree_focused());
     }
 
+    fn files_of(session: &str) -> SftpView {
+        let control = format!("/{session}");
+        SftpView::new(
+            session.into(),
+            session.into(),
+            SshTarget::default(),
+            control.into(),
+        )
+    }
+
     #[test]
     fn sftp_target_does_not_switch_while_transfers_run() {
         let mut p = panel();
@@ -4762,18 +4967,67 @@ mod tests {
         ssh.id = "remote".into();
         ssh.protocol = Protocol::Ssh(SshTarget::default());
         p.catalog.sessions.push(ssh);
-        let mut view = SftpView::new(
-            "s1".into(),
-            "web-01".into(),
-            SshTarget::default(),
-            "/x".into(),
-        );
+        let mut view = files_of("s1");
         view.queue_for_test();
-        p.open_sftp(view);
-        let (_, requests) = p.update(SessionsMessage::OpenSftp("remote".into()));
-        assert!(requests.is_empty(), "no new SFTP connection was requested");
-        assert_eq!(p.sftp_session(), Some("s1"));
+        p.open_sftp(1, view);
+        assert!(p.files_request(1, "remote").is_none());
         assert!(p.error.is_some());
+        let other = p.files_request(2, "remote");
+        assert!(matches!(other, Some(Request::OpenSftp { tab: 2, .. })));
+    }
+
+    #[test]
+    fn each_tab_has_its_own_files() {
+        let mut p = panel();
+        let _ = p.set_front(Some(1), &[1]);
+        p.open_sftp(1, files_of("s1"));
+        assert!(p.sftp_visible());
+        // Another tab of the same pane has none, then its own.
+        let _ = p.set_front(Some(2), &[2]);
+        assert!(!p.has_sftp());
+        p.open_sftp(2, files_of("s2"));
+        assert_eq!(p.sftp().unwrap().session_id, "s2");
+        p.toggle_sftp();
+        assert!(!p.sftp_visible());
+        let _ = p.set_front(Some(1), &[1]);
+        assert!(p.sftp_visible(), "hidden in the other tab only");
+        assert_eq!(p.sftp().unwrap().session_id, "s1");
+        // Messages reach their own view, whichever is on screen.
+        let hide = files_message(
+            &p,
+            2,
+            SftpMessage::ShowTab(super::super::sftp_view::FilesTab::Transfers),
+        );
+        let _ = p.update(hide);
+        assert_eq!(p.sftp().unwrap().session_id, "s1");
+        assert_eq!(p.close_files(1), Some(PathBuf::from("/s1")));
+        assert!(!p.has_sftp());
+        let _ = p.set_front(Some(2), &[2]);
+        assert!(p.has_sftp() && !p.sftp_visible());
+    }
+
+    #[test]
+    fn files_stay_while_their_tab_is_on_screen_in_another_pane() {
+        let mut p = panel();
+        p.open_sftp(1, files_of("s1"));
+        let _ = p.set_front(Some(1), &[1, 2]);
+        let _ = p.set_front(Some(2), &[1, 2]);
+        assert!(p.is_front(1) && p.sftp_visible());
+        p.open_sftp(2, files_of("s2"));
+        p.toggle_sftp();
+        let _ = p.set_front(Some(2), &[1, 2]);
+        let _ = p.set_front(Some(1), &[1, 2]);
+        assert!(p.is_front(2), "the focused tab's are hidden");
+        assert!(p.raise_focused());
+        let _ = p.set_front(Some(1), &[1, 2]);
+        assert!(p.is_front(1) && p.sftp_visible());
+        // Its pane went to another tab.
+        let _ = p.set_front(Some(3), &[3, 4]);
+        assert!(!p.has_sftp());
+    }
+
+    fn files_message(p: &SessionsPanel, tab: u64, message: SftpMessage) -> SessionsMessage {
+        SessionsMessage::Sftp(p.files[&tab].view.addressed()(message))
     }
 
     /// `panel()` plus an SSH session `t` with the given tunnels.

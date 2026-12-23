@@ -20,7 +20,10 @@ use crate::{
 };
 use cosmic::{
     Element, Task,
-    iced::{Alignment, Length},
+    iced::{
+        Alignment, Length,
+        widget::scrollable::{AbsoluteOffset, Direction, Scrollbar},
+    },
     style, widget,
 };
 use std::path::PathBuf;
@@ -44,6 +47,19 @@ impl Default for TransferSettings {
 }
 const PATH_ID: &str = "sftp-path";
 const FORM_ID: &str = "sftp-form";
+
+/// Everything in a table row but the name: the other columns, the icon and
+/// the gaps between them.
+const TABLE_FIXED: f32 = 640.0;
+
+const TABLE_HEADER_ID: &str = "sftp-table-header";
+const TABLE_ROWS_ID: &str = "sftp-table-rows";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TablePart {
+    Header,
+    Rows,
+}
 
 #[derive(Clone, Debug)]
 pub enum SftpMessage {
@@ -81,8 +97,8 @@ pub enum SftpMessage {
     Retry(u64),
     /// Opens the connection again after it was lost.
     Reconnect,
-    /// An answer to something a certain view asked. Another server's view may
-    /// have taken its place.
+    /// For a certain view: other tabs have theirs, and another connection's
+    /// may have taken its place.
     For(u64, Box<SftpMessage>),
     CancelTransfer(u64),
     ClearTransfers,
@@ -96,17 +112,27 @@ pub enum SftpMessage {
     /// The bottom panel's other tool; handled by the application.
     ShowBroadcast,
     Close,
+    /// One part of the table moved sideways; the other follows.
+    TableScrolled(TablePart, f32, f32),
     Surface(cosmic::surface::Action<SftpMessage>),
     /// The context menu of a row, asked for with the keyboard.
     Actions(Option<widget::Id>, Vec<(String, SftpMessage)>),
 }
 
 impl SftpMessage {
+    /// The message itself, whichever view it is for.
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::For(_, message) => message.inner(),
+            message => message,
+        }
+    }
+
     /// Pointer actions in the browser: the keyboard leaves the terminal, so
     /// typing afterwards can never reach a shell by surprise.
     pub fn takes_focus(&self) -> bool {
         matches!(
-            self,
+            self.inner(),
             Self::Select(_)
                 | Self::Enter(_)
                 | Self::Go(_)
@@ -223,6 +249,9 @@ pub struct SftpView {
     listing: u64,
     /// Sort column and direction (ascending when true). Folders stay first.
     sort: (SortColumn, bool),
+    /// How far the table is scrolled: sideways and down.
+    table_x: f32,
+    table_y: f32,
     /// Narrows the current directory's listing; never sent to the server.
     filter: String,
     tab: FilesTab,
@@ -323,6 +352,8 @@ impl SftpView {
             epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             listing: 0,
             sort: (SortColumn::Name, true),
+            table_x: 0.0,
+            table_y: 0.0,
             filter: String::new(),
             tab: FilesTab::Files,
             session_id,
@@ -687,8 +718,12 @@ impl SftpView {
         self.production = production;
     }
 
-    /// Transfers queued or running, for the status bar.
+    /// Transfers queued or running, unless they are being cancelled with
+    /// the view.
     pub fn pending_transfers(&self) -> usize {
+        if self.closing {
+            return 0;
+        }
         self.transfers
             .iter()
             .filter(|t| matches!(t.state, TransferState::Queued | TransferState::Running(_)))
@@ -720,6 +755,46 @@ impl SftpView {
 
     pub fn target(&self) -> &SshTarget {
         &self.target
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// What the view sends, told apart from what other tabs' views send.
+    pub fn addressed(&self) -> impl Fn(SftpMessage) -> SftpMessage + use<> {
+        let epoch = self.epoch;
+        move |message| SftpMessage::For(epoch, Box::new(message))
+    }
+
+    /// A file picker is open for this view.
+    pub fn picking(&self) -> bool {
+        self.pending_download.is_some() || self.pending_upload.is_some()
+    }
+
+    /// Its tab is gone: stops everything. `false` while partial files are
+    /// still being removed; [`SftpRequest::Close`] follows then.
+    pub fn close(&mut self) -> bool {
+        self.stop_all();
+        self.closing = true;
+        self.closed().is_some()
+    }
+
+    /// Back on screen: the widgets were showing another tab's table.
+    pub fn restore_scroll(&self) -> Task<cosmic::Action<Message>> {
+        let scroll = |id, y| {
+            cosmic::iced::widget::operation::scroll_to(
+                widget::Id::new(id),
+                AbsoluteOffset {
+                    x: Some(self.table_x),
+                    y,
+                },
+            )
+        };
+        Task::batch([
+            scroll(TABLE_HEADER_ID, None),
+            scroll(TABLE_ROWS_ID, Some(self.table_y)),
+        ])
     }
 
     /// Connected, or still trying to.
@@ -1178,12 +1253,37 @@ impl SftpView {
                 self.stop_all();
                 return (Task::none(), Some(SftpRequest::Close));
             }
-            SftpMessage::Actions(row, actions) => row_actions(row, actions, |m| {
-                Message::Sessions(super::panel::SessionsMessage::Sftp(m))
-            }),
-            SftpMessage::Surface(action) => cosmic::task::message(cosmic::Action::Surface(
-                action.map(|m| Message::Sessions(super::panel::SessionsMessage::Sftp(m))),
-            )),
+            SftpMessage::TableScrolled(part, x, y) => {
+                if part == TablePart::Rows {
+                    self.table_y = y;
+                }
+                // The part that followed reports the same place.
+                if (self.table_x - x).abs() < 0.5 {
+                    return (Task::none(), None);
+                }
+                self.table_x = x;
+                let other = match part {
+                    TablePart::Header => widget::Id::new(TABLE_ROWS_ID),
+                    TablePart::Rows => widget::Id::new(TABLE_HEADER_ID),
+                };
+                cosmic::iced::widget::operation::scroll_to(
+                    other,
+                    AbsoluteOffset {
+                        x: Some(x),
+                        y: None,
+                    },
+                )
+            }
+            SftpMessage::Actions(row, actions) => {
+                let epoch = self.epoch;
+                row_actions(row, actions, move |m| to_app(epoch, m))
+            }
+            SftpMessage::Surface(action) => {
+                let epoch = self.epoch;
+                cosmic::task::message(cosmic::Action::Surface(
+                    action.map(move |m| to_app(epoch, m)),
+                ))
+            }
         };
         (task, None)
     }
@@ -1391,7 +1491,7 @@ impl SftpView {
     }
 
     /// The file manager below the terminal: tabs, server identity, a table
-    /// whose columns follow the available `width`, and a navigation bar.
+    /// which scrolls sideways if `width` cannot hold it, and a navigation bar.
     pub fn view_bottom<'a>(
         &'a self,
         window_id: Option<cosmic::iced::window::Id>,
@@ -1570,9 +1670,10 @@ impl SftpView {
         column.height(Length::Fill).into()
     }
 
-    /// Columns shown for a table `width` wide, after Name and Size.
-    fn columns(width: f32) -> (bool, bool, bool) {
-        (width >= 560.0, width >= 760.0, width >= 1000.0)
+    /// Width of a table with every column in a panel `width` wide: a panel
+    /// too narrow for a readable name scrolls sideways.
+    fn table_width(width: f32) -> f32 {
+        width.max(TABLE_FIXED + 190.0)
     }
 
     fn table<'a>(
@@ -1581,13 +1682,8 @@ impl SftpView {
         width: f32,
     ) -> Element<'a, SftpMessage> {
         let muted = crate::design::secondary_text();
-        let (date, perms, owner) = Self::columns(width);
-        let fixed = 90.0
-            + if date { 130.0 } else { 0.0 }
-            + if perms { 110.0 } else { 0.0 }
-            + if owner { 200.0 } else { 0.0 };
-        // Icon, paddings and the scrollbar: about 70 px.
-        let fit = (((width - fixed - 70.0) / 8.4).floor() as usize).max(8);
+        let table = Self::table_width(width);
+        let fit = (((table - TABLE_FIXED) / 8.4).floor() as usize).max(8);
 
         let head = |label: String, column: SortColumn, w: Length, right: bool| {
             let arrow = match self.sort {
@@ -1624,39 +1720,32 @@ impl SftpView {
                 Length::Fixed(90.0),
                 true,
             ));
-        if date {
-            header = header
-                .push(widget::Space::new().width(8).height(1))
-                .push(head(
-                    fl!("sftp-column-modified"),
-                    SortColumn::Modified,
-                    Length::Fixed(114.0),
-                    false,
-                ));
-        }
-        if perms {
-            header = header.push(head(
+        header = header
+            .push(widget::Space::new().width(8).height(1))
+            .push(head(
+                fl!("sftp-column-modified"),
+                SortColumn::Modified,
+                Length::Fixed(114.0),
+                false,
+            ))
+            .push(head(
                 fl!("sftp-column-permissions"),
                 SortColumn::Permissions,
                 Length::Fixed(110.0),
                 false,
+            ))
+            .push(head(
+                fl!("sftp-column-owner"),
+                SortColumn::Owner,
+                Length::Fixed(100.0),
+                false,
+            ))
+            .push(head(
+                fl!("sftp-column-group"),
+                SortColumn::Group,
+                Length::Fixed(100.0),
+                false,
             ));
-        }
-        if owner {
-            header = header
-                .push(head(
-                    fl!("sftp-column-owner"),
-                    SortColumn::Owner,
-                    Length::Fixed(100.0),
-                    false,
-                ))
-                .push(head(
-                    fl!("sftp-column-group"),
-                    SortColumn::Group,
-                    Length::Fixed(100.0),
-                    false,
-                ));
-        }
         // Same widths and spacing as the rows, so headers sit over their values.
         let header = widget::container(
             header
@@ -1664,7 +1753,7 @@ impl SftpView {
                 .align_y(Alignment::Center)
                 .padding([2, 20, 2, 32]),
         )
-        .width(Length::Fill)
+        .width(Length::Fixed(table))
         .class(cosmic::theme::Container::custom(
             crate::design::table_header_style,
         ));
@@ -1704,7 +1793,7 @@ impl SftpView {
         }) {
             let striped = shown % 2 == 1;
             shown += 1;
-            rows = rows.push(self.table_row(entry, fit, (date, perms, owner), striped, window_id));
+            rows = rows.push(self.table_row(entry, fit, striped, window_id));
         }
         if shown == 0 && !self.busy {
             rows = rows.push(
@@ -1720,9 +1809,37 @@ impl SftpView {
             );
         }
         widget::column::with_capacity(3)
-            .push(header)
+            // The header stays while the rows scroll down, and follows them
+            // sideways.
+            .push(
+                widget::scrollable(header)
+                    .direction(Direction::Horizontal(Scrollbar::hidden()))
+                    .id(widget::Id::new(TABLE_HEADER_ID))
+                    .on_scroll(|view| {
+                        let at = view.absolute_offset();
+                        SftpMessage::TableScrolled(TablePart::Header, at.x, at.y)
+                    })
+                    .width(Length::Fill),
+            )
             .push(widget::divider::horizontal::light())
-            .push(widget::scrollable(rows.padding([0, 12, 0, 0])).height(Length::Fill))
+            .push(
+                widget::scrollable(
+                    rows.width(Length::Fixed(table))
+                        // Clear of the scroll bars.
+                        .padding([0, 12, if table > width { 12 } else { 0 }, 0]),
+                )
+                .direction(Direction::Both {
+                    vertical: Scrollbar::new().width(8).scroller_width(8),
+                    horizontal: Scrollbar::new().width(8).scroller_width(8),
+                })
+                .id(widget::Id::new(TABLE_ROWS_ID))
+                .on_scroll(|view| {
+                    let at = view.absolute_offset();
+                    SftpMessage::TableScrolled(TablePart::Rows, at.x, at.y)
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
             .height(Length::Fill)
             .into()
     }
@@ -1731,7 +1848,6 @@ impl SftpView {
         &'a self,
         entry: &'a Entry,
         fit: usize,
-        (date, perms, owner): (bool, bool, bool),
         striped: bool,
         window_id: Option<cosmic::iced::window::Id>,
     ) -> Element<'a, SftpMessage> {
@@ -1781,26 +1897,19 @@ impl SftpView {
             )
             .spacing(8)
             .align_y(Alignment::Center);
-        if date {
-            row = row
-                .push(widget::Space::new().width(8).height(1))
-                .push(cell(entry.modified.clone(), 114.0));
-        }
-        if perms {
-            row = row.push(
+        row = row
+            .push(widget::Space::new().width(8).height(1))
+            .push(cell(entry.modified.clone(), 114.0))
+            .push(
                 widget::container(
                     widget::text::monotext(entry.mode.clone())
                         .class(cosmic::theme::Text::Color(muted)),
                 )
                 .width(Length::Fixed(110.0))
                 .clip(true),
-            );
-        }
-        if owner {
-            row = row
-                .push(cell(entry.owner.clone(), 100.0))
-                .push(cell(entry.group.clone(), 100.0));
-        }
+            )
+            .push(cell(entry.owner.clone(), 100.0))
+            .push(cell(entry.group.clone(), 100.0));
         let press = if entry.is_dir {
             SftpMessage::Enter(entry.name.clone())
         } else {
@@ -2698,11 +2807,9 @@ mod tests {
     }
 
     #[test]
-    fn table_columns_follow_the_available_width() {
-        assert_eq!(SftpView::columns(480.0), (false, false, false));
-        assert_eq!(SftpView::columns(600.0), (true, false, false));
-        assert_eq!(SftpView::columns(800.0), (true, true, false));
-        assert_eq!(SftpView::columns(1100.0), (true, true, true));
+    fn a_narrow_table_keeps_every_column_and_scrolls() {
+        assert_eq!(SftpView::table_width(480.0), TABLE_FIXED + 190.0);
+        assert_eq!(SftpView::table_width(1100.0), 1100.0);
     }
 
     #[test]

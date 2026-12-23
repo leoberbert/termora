@@ -192,6 +192,8 @@ pub fn folder_content<'a, M: 'static>(
 pub struct RowStyle {
     pub depth: usize,
     pub selected: bool,
+    /// The list has the keyboard, so its selected row answers to it.
+    pub keyboard: bool,
     /// Current panel width.
     pub width: f32,
     pub window_id: Option<window::Id>,
@@ -231,7 +233,7 @@ pub fn item<'a, M: Clone + 'static>(
     };
     with_menu(
         button,
-        style.selected,
+        style.selected && style.keyboard,
         menu,
         style.window_id,
         surface,

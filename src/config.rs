@@ -271,6 +271,9 @@ pub struct Config {
     pub shortcuts_custom: Shortcuts,
     #[serde(default)]
     pub show_sessions: bool,
+    /// The left side: activity bar and panel. Hidden, the panel keeps its state.
+    #[serde(default = "default_show_sidebar")]
+    pub show_sidebar: bool,
     #[serde(default)]
     pub density: Density,
     /// Side panel width in logical pixels (resizable).
@@ -329,6 +332,10 @@ pub struct Config {
 pub const SCROLLBACK: [u32; 5] = [1_000, 5_000, 10_000, 50_000, 100_000];
 pub const SFTP_PARALLEL: [u16; 4] = [1, 2, 3, 4];
 pub const TUNNEL_TIMEOUT: [u16; 4] = [15, 30, 60, 120];
+
+fn default_show_sidebar() -> bool {
+    true
+}
 
 fn default_scrollback() -> u32 {
     100_000
@@ -405,6 +412,7 @@ impl Default for Config {
             default_profile: None,
             shortcuts_custom: Shortcuts::default(),
             show_sessions: false,
+            show_sidebar: default_show_sidebar(),
             density: Density::Standard,
             panel_width: PANEL_WIDTH_DEFAULT,
             panel_view: String::new(),
@@ -483,6 +491,11 @@ impl Config {
             tunnel_timeout,
             ..self.clone()
         }
+    }
+
+    /// The side panel is on screen.
+    pub fn panel_shown(&self) -> bool {
+        self.show_sidebar && self.show_sessions
     }
 
     /// Interface theme with the chosen density applied.

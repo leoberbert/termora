@@ -5,7 +5,7 @@
 //! A *session* is saved configuration, not a running terminal. This module and
 //! [`store`] do not depend on the UI toolkit; [`panel`] is the only user of Iced.
 
-use crate::connections::ssh::SshTarget;
+use crate::connections::ssh::{Client, SshTarget};
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
@@ -111,6 +111,10 @@ pub struct OpenedSession(pub String);
 pub struct LaunchSpec {
     pub session_id: String,
     pub name: String,
+    /// Name the user gave to the tab this one duplicates.
+    pub tab_name: Option<String>,
+    /// Open the file manager too, once connected.
+    pub files: bool,
     pub kind: LaunchKind,
 }
 
@@ -123,7 +127,25 @@ pub enum LaunchKind {
     Ssh {
         target: SshTarget,
         credential: bool,
+        client: Client,
     },
+}
+
+impl LaunchSpec {
+    /// The same session with another OpenSSH program; local ones stay as is.
+    pub fn with_client(mut self, wanted: Client) -> Self {
+        if let LaunchKind::Ssh { client, .. } = &mut self.kind {
+            *client = wanted;
+        }
+        self
+    }
+
+    pub fn client(&self) -> Client {
+        match self.kind {
+            LaunchKind::Ssh { client, .. } => client,
+            LaunchKind::Local { .. } => Client::Shell,
+        }
+    }
 }
 
 impl Session {
@@ -137,11 +159,14 @@ impl Session {
             Protocol::Ssh(target) => LaunchKind::Ssh {
                 target: target.clone(),
                 credential: self.credential,
+                client: Client::Shell,
             },
         };
         LaunchSpec {
             session_id: self.id.clone(),
             name: self.name.clone(),
+            tab_name: None,
+            files: false,
             kind,
         }
     }
@@ -640,7 +665,8 @@ mod tests {
             catalog.sessions[1].launch_spec().kind,
             LaunchKind::Ssh {
                 target,
-                credential: true
+                credential: true,
+                client: Client::Shell,
             }
         );
         assert_eq!(catalog.rows("bastion", &HashSet::new()).len(), 1);

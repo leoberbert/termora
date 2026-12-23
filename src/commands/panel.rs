@@ -994,6 +994,7 @@ impl CommandsPanel {
             RowStyle {
                 depth,
                 selected: self.is_cursor(SECTION_ALL, true, &id),
+                keyboard: self.tree_focused(),
                 width,
                 window_id,
             },
@@ -1101,6 +1102,7 @@ impl CommandsPanel {
             RowStyle {
                 depth,
                 selected,
+                keyboard: self.tree_focused(),
                 width,
                 window_id,
             },

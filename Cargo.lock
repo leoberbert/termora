@@ -6798,6 +6798,7 @@ dependencies = [
  "log",
  "open",
  "paste",
+ "polling",
  "regex",
  "ron",
  "rusqlite",

@@ -44,12 +44,16 @@ pub fn context_menu(
     key_binds: &HashMap<KeyBind, Action>,
     entity: segmented_button::Entity,
     link: Option<String>,
+    tab: TabState,
 ) -> Vec<widget::menu::Tree<Message>> {
     let item =
         |label: String, action: Action| MenuItem::Button(label, None, TabAction(entity, action));
 
     let mut items = vec![
         item(fl!("new-tab"), Action::TabNew),
+        item(fl!("rename-tab"), Action::TabRename),
+        item(fl!("duplicate-tab"), Action::TabDuplicate),
+        sftp_item(tab.ssh, TabAction(entity, Action::TabSftp)),
         MenuItem::Divider,
         item(fl!("copy"), Action::Copy),
         item(fl!("paste"), Action::Paste),
@@ -72,6 +76,8 @@ pub fn context_menu(
     #[cfg(feature = "password_manager")]
     items.push(item(fl!("menu-password-manager"), Action::PasswordManager));
     items.push(item(fl!("menu-settings"), Action::Settings));
+    // Next to the other actions on the tab.
+    items.splice(4..4, log_items(tab.logging, |a| TabAction(entity, a)));
     // If we have a link, prepend the link items
     if link.is_some() {
         items.insert(0, item(fl!("open-link"), Action::LaunchUrlByMenu));
@@ -84,6 +90,68 @@ pub fn context_menu(
         .map(|(key_bind, action)| (key_bind.clone(), TabAction(entity, *action)))
         .collect();
     widget::menu::items(&key_binds, items)
+}
+
+/// What a tab's menu depends on.
+#[derive(Clone, Copy)]
+pub struct TabState {
+    pub ssh: bool,
+    pub logging: bool,
+}
+
+fn log_items<A: MenuAction>(
+    logging: bool,
+    action: impl Fn(Action) -> A,
+) -> Vec<MenuItem<A, String>> {
+    let item = |label, a| MenuItem::Button(label, None, action(a));
+    if logging {
+        vec![
+            item(fl!("session-log-stop"), Action::TabLogStop),
+            item(fl!("session-log-folder"), Action::TabLogFolder),
+        ]
+    } else {
+        vec![item(fl!("session-log-start"), Action::TabLogStart)]
+    }
+}
+
+/// Only SSH tabs have a server to open `sftp` on. Disabled rather than left
+/// out, so the menu keeps its shape while it opens.
+fn sftp_item<A: MenuAction>(ssh: bool, action: A) -> MenuItem<A, String> {
+    if ssh {
+        MenuItem::Button(fl!("sftp-terminal"), None, action)
+    } else {
+        MenuItem::ButtonDisabled(fl!("sftp-terminal"), None, action)
+    }
+}
+
+/// Right click on a tab: the tab bar takes a single root with a menu for each
+/// tab, given in order. The pressed tab is active by then, and the actions are
+/// for that one: with more tabs than fit, the bar shows another tab's menu.
+pub fn tab_menus(
+    key_binds: &HashMap<KeyBind, Action>,
+    tabs: impl Iterator<Item = TabState>,
+) -> Vec<widget::menu::Tree<Message>> {
+    let item = |label: String, action: Action| MenuItem::Button(label, None, action);
+    let menus = tabs
+        .map(|tab| {
+            let mut items = vec![
+                item(fl!("rename-tab"), Action::TabRename),
+                item(fl!("duplicate-tab"), Action::TabDuplicate),
+                sftp_item(tab.ssh, Action::TabSftp),
+            ];
+            items.extend(log_items(tab.logging, |action| action));
+            items.push(MenuItem::Divider);
+            items.push(item(fl!("close-tab"), Action::TabClose));
+            widget::menu::Tree::with_children(
+                Element::from(widget::Space::new()),
+                widget::menu::items(key_binds, items),
+            )
+        })
+        .collect::<Vec<_>>();
+    vec![widget::menu::Tree::with_children(
+        Element::from(widget::Space::new()),
+        menus,
+    )]
 }
 
 pub fn color_scheme_menu<'a>(
@@ -168,6 +236,8 @@ pub fn menu_bar<'a>(
                         MenuItem::Folder(fl!("profile"), profile_items),
                         MenuItem::Button(fl!("menu-profiles"), None, Action::Profiles),
                         MenuItem::Divider,
+                        MenuItem::Button(fl!("rename-tab"), None, Action::TabRename),
+                        MenuItem::Button(fl!("duplicate-tab"), None, Action::TabDuplicate),
                         MenuItem::Button(fl!("close-tab"), None, Action::TabClose),
                         MenuItem::Divider,
                         MenuItem::Button(fl!("quit"), None, Action::WindowClose),
@@ -192,6 +262,7 @@ pub fn menu_bar<'a>(
                         MenuItem::Button(fl!("zoom-reset"), None, Action::ZoomReset),
                         MenuItem::Button(fl!("zoom-out"), None, Action::ZoomOut),
                         MenuItem::Divider,
+                        MenuItem::Button(fl!("toggle-sidebar"), None, Action::ToggleSidebar),
                         MenuItem::Button(fl!("toggle-sessions"), None, Action::ToggleSessions),
                         MenuItem::Button(fl!("toggle-broadcast"), None, Action::ToggleBroadcast),
                         MenuItem::Divider,
