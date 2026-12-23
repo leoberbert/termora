@@ -7278,7 +7278,10 @@ impl Application for App {
             .comments(fl!("app-description"))
             .license("GPL-3.0-only")
             .license_url("https://github.com/leoberbert/termora/blob/main/LICENSE")
-            .copyright("© 2026 Leonardo Berbert\n© System76")
+            .copyright(format!(
+                "© 2026 Leonardo Berbert\n{} · © System76",
+                fl!("about-upstream")
+            ))
             .links([
                 (fl!("repository"), "https://github.com/leoberbert/termora"),
                 (
@@ -7290,10 +7293,6 @@ impl Application for App {
                     "https://github.com/leoberbert/termora/blob/main/CHANGELOG.md",
                 ),
                 (fl!("about-author"), "https://github.com/leoberbert"),
-                (
-                    fl!("about-upstream"),
-                    "https://github.com/pop-os/cosmic-term",
-                ),
             ]);
 
         let key_binds = key_binds(&flags.shortcuts_config);
