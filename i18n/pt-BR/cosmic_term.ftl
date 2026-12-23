@@ -353,10 +353,6 @@ broadcast-select-others-tooltip = Seleciona os terminais conectados sem a tag PR
 broadcast-clear = Limpar
 broadcast-history = Histórico de envios
 broadcast-history-short = Histórico
-broadcast-history-empty = Nenhum comando enviado nesta execução
-broadcast-history-note = Somente em memória: é apagado ao fechar o Termora. “Enfileirado” não confirma a entrega nem a execução.
-broadcast-history-clear = Limpar histórico
-broadcast-reuse = Copiar para o campo de comando
 broadcast-hide = Ocultar painel (mantém rascunho e destinos)
 broadcast-no-targets = Nenhum destino selecionado. Escolha os terminais na barra lateral.
 broadcast-targets = { $count ->
@@ -638,3 +634,64 @@ commands-delete-folder-body = { $count ->
 composer-send = Enviar para este terminal
 composer-context = Verifique se o terminal está pronto para receber comandos.
 composer-tab = Enviar comando
+
+history-tab-connections = Conexões
+history-tab-commands = Comandos
+history-search = Buscar envios...
+history-filter-destination = Destino
+history-filter-outcome = Resultado
+history-today = Hoje
+history-yesterday = Ontem
+history-commands-empty = Nenhum comando no histórico.
+history-no-match = Nenhum envio encontrado.
+history-more = Mostrar mais
+history-count-filtered = { $shown } de { $count } registros
+history-clear-commands = Limpar histórico de comandos…
+history-clear-action = Limpar…
+history-prepare = Preparar novo envio
+history-save = Salvar em comandos
+history-back = Ver todos os envios
+history-single = Terminal único
+history-note = Enfileirado não confirma a entrega ou a execução do comando no terminal.
+history-delete-title = Excluir registro?
+history-delete-body = “{ $command }” será removido do histórico. Esta ação não pode ser desfeita.
+history-clear-title = Limpar histórico de comandos?
+history-offer = A gravação está desligada. Ligada, ela guarda neste computador, em texto claro, os comandos enviados pelo compositor. O histórico do Termora não registra o que você digita diretamente no terminal; o shell pode ter o seu próprio histórico.
+history-enable = Ligar gravação
+history-not-recorded = Comando não registrado
+history-error = Não foi possível acessar o histórico: { $error }
+composer-unrecorded = Não registrar este envio
+composer-unrecorded-tooltip = Use para comandos com senhas, tokens ou outros dados sensíveis
+composer-use-active = Usar terminal ativo
+composer-use-active-tooltip = Envia só para o terminal em foco agora
+settings-history = Histórico de comandos
+settings-history-record = Salvar histórico de comandos
+settings-history-record-description = Guarda neste computador, em texto claro, os comandos enviados pelo compositor. Não é um cofre de credenciais.
+settings-history-days = Manter por
+settings-history-days-description = Registros mais antigos são removidos ao abrir o Termora e a cada envio.
+settings-history-days-value = { $days } dias
+settings-history-entries = Limite de registros
+settings-history-clear = Limpar histórico de comandos
+settings-history-clear-description = Não afeta sessões, conexões nem comandos salvos.
+history-count = { $count ->
+    [0] nenhum registro
+    [one] 1 registro
+   *[other] { $count } registros
+}
+history-destinations = { $count ->
+    [one] 1 destino
+   *[other] { $count } destinos
+}
+history-removed = { $count ->
+    [0] Nenhum registro removido.
+    [one] 1 registro removido.
+   *[other] { $count } registros removidos.
+}
+history-clear-body = { $count ->
+    [0] Não há registros para remover.
+    [one] 1 registro será removido. Sessões, conexões e comandos salvos não são afetados. Cópias de segurança não são alteradas.
+   *[other] { $count } registros serão removidos. Sessões, conexões e comandos salvos não são afetados. Cópias de segurança não são alteradas.
+}
+history-clear-filters = Limpar filtros
+history-original = Destinos originais
+history-date = { $day }/{ $month }/{ $year }

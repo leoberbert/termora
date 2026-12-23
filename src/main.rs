@@ -70,6 +70,7 @@ mod broadcast;
 mod commands;
 mod connections;
 mod design;
+mod history;
 mod host;
 mod identity;
 mod localize;
@@ -500,6 +501,10 @@ pub enum Message {
     BroadcastToggle,
     Broadcast(broadcast::Message),
     Commands(commands::panel::Message),
+    History(history::panel::Message),
+    CommandHistory(bool),
+    CommandHistoryDays(usize),
+    CommandHistoryEntries(usize),
     /// A panel or bar text field took focus: terminals release the keyboard.
     FieldFocus,
     SshCloseTab(pane_grid::Pane, segmented_button::Entity),
@@ -647,6 +652,7 @@ pub struct App {
     background: HashMap<u64, BackgroundRun>,
     broadcast: broadcast::Broadcast,
     commands: commands::panel::CommandsPanel,
+    history: history::panel::HistoryPanel,
 }
 
 /// Identifies a local terminal (stored as tab data), from the same counter as
@@ -1702,10 +1708,51 @@ impl App {
                     ),
             );
 
+        let history_section = widget::settings::section()
+            .title(fl!("settings-history"))
+            .add(
+                widget::settings::item::builder(fl!("settings-history-record"))
+                    .description(fl!("settings-history-record-description"))
+                    .toggler(self.config.command_history, Message::CommandHistory),
+            )
+            .add(
+                widget::settings::item::builder(fl!("settings-history-days"))
+                    .description(fl!("settings-history-days-description"))
+                    .control(widget::dropdown(
+                        config::HISTORY_DAYS
+                            .map(|days| fl!("settings-history-days-value", days = days))
+                            .to_vec(),
+                        config::HISTORY_DAYS
+                            .iter()
+                            .position(|d| *d == self.config.command_history_days),
+                        Message::CommandHistoryDays,
+                    )),
+            )
+            .add(
+                widget::settings::item::builder(fl!("settings-history-entries")).control(
+                    widget::dropdown(
+                        config::HISTORY_ENTRIES.map(|n| n.to_string()).to_vec(),
+                        config::HISTORY_ENTRIES
+                            .iter()
+                            .position(|n| *n == self.config.command_history_entries),
+                        Message::CommandHistoryEntries,
+                    ),
+                ),
+            )
+            .add(
+                widget::settings::item::builder(fl!("settings-history-clear"))
+                    .description(fl!("settings-history-clear-description"))
+                    .control(
+                        widget::button::standard(fl!("history-clear-action"))
+                            .on_press(Message::History(history::panel::Message::AskClear)),
+                    ),
+            );
+
         widget::settings::view_column(vec![
             appearance_section.into(),
             font_section.into(),
             splits_section.into(),
+            history_section.into(),
             advanced_section.into(),
         ])
         .into()
@@ -2609,6 +2656,9 @@ impl App {
                 if self.commands_tree_focused() {
                     return self.update_commands(commands::panel::Message::Nav(nav));
                 }
+                if self.history_focused() {
+                    return self.update_history(history::panel::Message::Nav(nav));
+                }
                 return self.update(Message::Key(modifiers, physical, key));
             }
             Message::FieldEscape => {
@@ -2801,6 +2851,7 @@ impl App {
                 self.panel_focus = false;
                 self.sessions.blur_tree();
                 self.commands.blur_tree();
+                self.history.blur();
                 self.pane_model.set_focus(pane);
                 let title_task = self.update_title(Some(pane));
                 return Task::batch([self.update_focus(), title_task]);
@@ -3051,6 +3102,22 @@ impl App {
             Message::BroadcastToggle => return self.toggle_broadcast(),
             Message::Broadcast(message) => return self.update_broadcast(message),
             Message::Commands(message) => return self.update_commands(message),
+            Message::History(message) => return self.update_history(message),
+            Message::CommandHistory(on) => {
+                config_set!(command_history, on);
+            }
+            Message::CommandHistoryDays(index) => {
+                if let Some(days) = config::HISTORY_DAYS.get(index) {
+                    config_set!(command_history_days, *days);
+                    return self.history.prune(self.retention());
+                }
+            }
+            Message::CommandHistoryEntries(index) => {
+                if let Some(entries) = config::HISTORY_ENTRIES.get(index) {
+                    config_set!(command_history_entries, *entries);
+                    return self.history.prune(self.retention());
+                }
+            }
             Message::FieldFocus => {
                 self.panel_focus = true;
                 self.pane_model.unfocus_all_terminals();
@@ -4298,6 +4365,9 @@ impl App {
                         id: connection.id,
                         label: connection.name.clone(),
                         details: details(connection.target.display()),
+                        host: connection.target.host.clone(),
+                        port: connection.target.port,
+                        user: connection.target.user.clone(),
                         production: self.sessions.is_production(&connection.session_id),
                         state: connection.state,
                     });
@@ -4306,6 +4376,9 @@ impl App {
                         id: terminal.0,
                         label: fl!("composer-local-terminal"),
                         details: details(tabs.text(entity).unwrap_or_default().to_string()),
+                        host: String::new(),
+                        port: None,
+                        user: String::new(),
                         production: tabs
                             .data::<sessions::OpenedSession>(entity)
                             .is_some_and(|s| self.sessions.is_production(&s.0)),
@@ -4406,8 +4479,8 @@ impl App {
                 let targets = self.terminal_targets();
                 match self.broadcast.submit(&targets) {
                     Some(send) => {
-                        self.broadcast_deliver(send);
-                        return self.focus_composer();
+                        let record = self.broadcast_deliver(send);
+                        return Task::batch([record, self.focus_composer()]);
                     }
                     None if self.broadcast.reviewing() => {
                         self.pane_model.unfocus_all_terminals();
@@ -4417,10 +4490,11 @@ impl App {
             }
             M::Confirm => {
                 let targets = self.terminal_targets();
-                if let Some(send) = self.broadcast.confirm(&targets) {
-                    self.broadcast_deliver(send);
-                }
-                return self.focus_composer();
+                let record = match self.broadcast.confirm(&targets) {
+                    Some(send) => self.broadcast_deliver(send),
+                    None => Task::none(),
+                };
+                return Task::batch([record, self.focus_composer()]);
             }
             M::CancelReview => {
                 self.broadcast.cancel_review();
@@ -4458,11 +4532,13 @@ impl App {
                 self.broadcast.open = false;
                 self.sessions.show_files(tab);
             }
-            M::Reuse(index) => {
-                self.broadcast.reuse(index);
-                return self.after_prepare();
+            M::UseActive => {
+                if let Some(target) = self.active_target() {
+                    self.broadcast.address(target);
+                }
+                return self.focus_composer();
             }
-            M::ClearHistory => self.broadcast.clear_history(),
+            M::Unrecorded(unrecorded) => self.broadcast.set_unrecorded(unrecorded),
         }
         Task::none()
     }
@@ -4597,25 +4673,111 @@ impl App {
 
     /// Writes a reviewed command through each terminal's own input queue. The
     /// connection id is checked again right before each write.
-    fn broadcast_deliver(&mut self, send: broadcast::Send) {
+    /// The history is written afterwards, off the UI thread: whatever happens
+    /// to it, the command is not written again.
+    fn broadcast_deliver(&mut self, send: broadcast::Send) -> Task<Message> {
         let bytes = send.bytes();
         let panes = &self.pane_model.panes;
-        self.broadcast.deliver(send, local_time(), |target| {
-            for (_, tabs) in panes.iter() {
-                for entity in tabs.iter() {
-                    if takes_input(tabs, entity, target.id)
-                        && let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity)
-                    {
-                        return if terminal.lock().unwrap().try_input(bytes.clone()) {
-                            broadcast::Outcome::Queued
-                        } else {
-                            broadcast::Outcome::Failed
-                        };
+        let recording = self.config.command_history;
+        let sent_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let entry = self
+            .broadcast
+            .deliver(send, recording, local_time(), sent_at, |target| {
+                for (_, tabs) in panes.iter() {
+                    for entity in tabs.iter() {
+                        if takes_input(tabs, entity, target.id)
+                            && let Some(terminal) = tabs.data::<Mutex<Terminal>>(entity)
+                        {
+                            return if terminal.lock().unwrap().try_input(bytes.clone()) {
+                                history::Outcome::Queued
+                            } else {
+                                history::Outcome::Failed
+                            };
+                        }
                     }
                 }
+                history::Outcome::Skipped
+            });
+        match entry {
+            Some(entry) => self.history.record(entry, self.retention()),
+            None => Task::none(),
+        }
+    }
+
+    fn retention(&self) -> history::Retention {
+        history::Retention {
+            days: self.config.command_history_days,
+            entries: self.config.command_history_entries,
+        }
+    }
+
+    fn history_focused(&self) -> bool {
+        self.config.show_sessions
+            && self.sessions.current_view() == sessions::panel::View::History
+            && self.history.focused()
+    }
+
+    /// The stored commands are shown somewhere, or will be added to.
+    fn history_needed(&self) -> bool {
+        self.config.command_history
+            || (self.config.show_sessions
+                && self.sessions.current_view() == sessions::panel::View::History)
+            || (self.broadcast.open && self.broadcast.tab() == broadcast::Tab::History)
+            || (self.core.show_context() && self.context_page == ContextPage::Settings)
+    }
+
+    fn update_history(&mut self, message: history::panel::Message) -> Task<Message> {
+        use history::panel::{Message as M, Request};
+        match message {
+            M::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(
+                    action.map(Message::History),
+                ));
             }
-            broadcast::Outcome::Skipped
-        });
+            M::FieldFocus => {
+                self.history.blur();
+                return self.update(Message::FieldFocus);
+            }
+            _ => {}
+        }
+        let was_asking = self.history.asking();
+        let had_focus = self.history.focused();
+        let (task, request) = self.history.update(message);
+        let mut tasks = vec![task];
+        if !was_asking && self.history.asking() {
+            self.pane_model.unfocus_all_terminals();
+        } else if was_asking && !self.history.asking() {
+            self.panel_focus = false;
+            self.pane_model.update_terminal_focus();
+            tasks.push(self.update_focus());
+        }
+        if !had_focus && self.history.focused() {
+            tasks.push(self.update(Message::FieldFocus));
+        }
+        match request {
+            None => {}
+            Some(Request::Enable) => tasks.push(self.update(Message::CommandHistory(true))),
+            Some(Request::ShowDetails) => {
+                self.broadcast.open = true;
+                self.broadcast.show_tab(broadcast::Tab::History);
+            }
+            Some(Request::Prepare(command)) => {
+                self.broadcast
+                    .prepare(command, broadcast::Destination::Nobody);
+                tasks.push(self.show_view(sessions::panel::View::Broadcast));
+                tasks.push(self.after_prepare());
+            }
+            Some(Request::Save(command)) => {
+                if !self.commands.started() {
+                    let store = self.sessions.store().clone();
+                    tasks.push(self.commands.start(store));
+                }
+                tasks.push(self.update_commands(commands::panel::Message::NewFrom(command)));
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// A dialog owns the keyboard: neither the terminals nor the application
@@ -4624,6 +4786,7 @@ impl App {
         self.exit_prompt.is_some()
             || self.broadcast.reviewing()
             || self.commands.is_busy()
+            || self.history.asking()
             || self.sessions.is_busy()
             || self.shortcut_conflict.is_some()
     }
@@ -5454,6 +5617,7 @@ impl Application for App {
             background: HashMap::new(),
             broadcast: broadcast::Broadcast::default(),
             commands,
+            history: history::panel::HistoryPanel::default(),
         };
 
         app.set_curr_font_weights_and_stretches();
@@ -5477,6 +5641,11 @@ impl Application for App {
         if self.broadcast.reviewing() {
             return self.update_broadcast(broadcast::Message::CancelReview);
         }
+        if self.history.cancel() {
+            self.panel_focus = false;
+            self.pane_model.update_terminal_focus();
+            return self.update_focus();
+        }
         if self.commands.cancel_pending() {
             if !self.commands.is_busy() {
                 self.panel_focus = false;
@@ -5488,7 +5657,8 @@ impl Application for App {
         if self.sessions.cancel_sftp_form() {
             return Task::none();
         }
-        if self.sessions.tree_focused() || self.commands_tree_focused() {
+        if self.sessions.tree_focused() || self.commands_tree_focused() || self.history_focused() {
+            self.history.blur();
             self.sessions.blur_tree();
             self.commands.blur_tree();
             self.panel_focus = false;
@@ -5557,6 +5727,10 @@ impl Application for App {
             let load = self.commands.start(self.sessions.store().clone());
             return Task::batch([task, load]);
         }
+        if !self.history.started() && self.history_needed() {
+            let store = self.sessions.store().clone();
+            return Task::batch([task, self.history.start(store, self.retention())]);
+        }
         task
     }
 
@@ -5616,6 +5790,9 @@ impl Application for App {
         }
         if let Some(dialog) = self.commands.dialog() {
             return Some(dialog.map(Message::Commands));
+        }
+        if let Some(dialog) = self.history.dialog() {
+            return Some(dialog.map(Message::History));
         }
         let Some(conflict) = self.shortcut_conflict.as_ref() else {
             return self
@@ -5931,12 +6108,19 @@ impl Application for App {
                 } else {
                     self.files_height()
                 };
-                let body = if self.broadcast.tab() == broadcast::Tab::Commands {
-                    self.commands.details(width, height).map(Message::Commands)
-                } else {
-                    self.broadcast
-                        .body(&self.terminal_targets(), width, height)
-                        .map(Message::Broadcast)
+                let recording = self.config.command_history;
+                let body = match self.broadcast.tab() {
+                    broadcast::Tab::Commands => {
+                        self.commands.details(width, height).map(Message::Commands)
+                    }
+                    broadcast::Tab::History => self
+                        .history
+                        .details(recording, width, height)
+                        .map(Message::History),
+                    broadcast::Tab::Compose => self
+                        .broadcast
+                        .composer(&self.terminal_targets(), recording, width, height)
+                        .map(Message::Broadcast),
                 };
                 Some(
                     widget::column::with_capacity(2)
@@ -5996,6 +6180,24 @@ impl Application for App {
                             .commands
                             .view(width, self.core.main_window_id())
                             .map(Message::Commands)
+                            .apply(side_view),
+                        sessions::panel::View::History => widget::column::with_capacity(2)
+                            .push(self.history.header().map(Message::History))
+                            .push(match self.history.tab() {
+                                history::panel::Tab::Connections => {
+                                    self.sessions.connection_history().map(Message::Sessions)
+                                }
+                                history::panel::Tab::Commands => self
+                                    .history
+                                    .list(
+                                        self.config.command_history,
+                                        width,
+                                        self.core.main_window_id(),
+                                    )
+                                    .map(Message::History),
+                            })
+                            .spacing(8)
+                            .apply(Element::from)
                             .apply(side_view),
                         _ => self
                             .sessions

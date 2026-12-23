@@ -406,6 +406,7 @@ pub enum View {
     /// Drawn by the application, from [`crate::commands`].
     Commands,
     Workspaces,
+    /// Drawn by the application: connections and [`crate::history`].
     History,
     Data,
 }
@@ -2042,8 +2043,7 @@ impl SessionsPanel {
                     None => self.tools(View::Files, Vec::new(), self.files_empty()),
                 },
                 View::Tunnels => self.tunnels_view(window_id),
-                View::Broadcast | View::Commands => widget::Space::new().into(),
-                View::History => self.tools(View::History, Vec::new(), self.history_view()),
+                View::Broadcast | View::Commands | View::History => widget::Space::new().into(),
                 View::Workspaces => {
                     self.tools(View::Workspaces, Vec::new(), self.workspaces_view())
                 }
@@ -2554,8 +2554,8 @@ impl SessionsPanel {
             .into()
     }
 
-    fn history_view(&self) -> Element<'_, SessionsMessage> {
-        let spacing = cosmic::theme::active().cosmic().spacing;
+    /// Finished SSH connections, one of the lists of the History view.
+    pub fn connection_history(&self) -> Element<'_, SessionsMessage> {
         let mut list = widget::column::with_capacity(self.catalog.history.len() + 2).spacing(2);
         if self.catalog.history.is_empty() {
             list = list.push(widget::text::caption(fl!("history-empty")));
@@ -2596,8 +2596,7 @@ impl SessionsPanel {
             }
             list = list.push(button);
         }
-        let _ = spacing;
-        list.into()
+        widget::scrollable(list).height(Length::Fill).into()
     }
 
     fn workspaces_view(&self) -> Element<'_, SessionsMessage> {

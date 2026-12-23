@@ -55,6 +55,8 @@ pub enum Message {
     Scrolled(cosmic::iced::widget::scrollable::Viewport),
     Surface(cosmic::surface::Action<Message>),
     New(Option<String>),
+    /// New command with the text filled in.
+    NewFrom(String),
     NewFolder(Option<String>),
     Edit(String),
     EditFolder(String),
@@ -387,6 +389,16 @@ impl CommandsPanel {
                     }
                     _ => self.selected = None,
                 }
+                // An editor opened before the folders were known.
+                if let Mode::Editing(editor) = &self.mode {
+                    let parents = self.parents(
+                        editor.parents.ids[editor.parents.chosen].as_deref(),
+                        editor.id.as_deref().filter(|_| editor.folder),
+                    );
+                    if let Mode::Editing(editor) = &mut self.mode {
+                        editor.parents = parents;
+                    }
+                }
                 self.refresh();
                 Task::none()
             }
@@ -466,6 +478,14 @@ impl CommandsPanel {
             }
             Message::New(folder) => {
                 self.start_editor(None, false, folder);
+                Task::none()
+            }
+            Message::NewFrom(command) => {
+                self.start_editor(None, false, None);
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.command = Content::with_text(&command);
+                    editor.dirty = true;
+                }
                 Task::none()
             }
             Message::NewFolder(parent) => {

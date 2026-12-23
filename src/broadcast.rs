@@ -14,6 +14,7 @@ use crate::{
     commands::{Problem, check},
     connections::State,
     design, fl,
+    history::{self, Entry, Outcome},
     sessions::{panel::View, sftp_view::FilesTab},
     tree_view::with_menu,
 };
@@ -30,13 +31,7 @@ use cosmic::{
         text_editor::{Action, Binding, Content, KeyPress, TextEditor},
     },
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::LazyLock,
-};
-
-/// Sent commands kept in memory.
-const HISTORY_LIMIT: usize = 100;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 /// An open terminal. The sidebar lists only the SSH ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +43,10 @@ pub struct Target {
     pub label: String,
     /// Address and position of the tab, for the tooltip.
     pub details: String,
+    /// Empty for a local terminal.
+    pub host: String,
+    pub port: Option<u16>,
+    pub user: String,
     pub production: bool,
     pub state: State,
 }
@@ -56,18 +55,6 @@ impl Target {
     pub fn connected(&self) -> bool {
         self.state == State::Connected
     }
-}
-
-/// What happened to one destination. Queued says nothing about the write to
-/// the PTY nor about the command itself, so there is no "sent" or "succeeded".
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Outcome {
-    /// Accepted by the input queue of that terminal, and only that one.
-    Queued,
-    /// The terminal no longer takes input.
-    Failed,
-    /// Not the connection that was selected any more; nothing was written.
-    Skipped,
 }
 
 struct Review {
@@ -82,20 +69,15 @@ pub enum Destination {
     Terminal(Target),
     /// The terminals selected in the sidebar.
     Selection,
-    /// Whatever the composer is addressed to now.
-    Current,
-}
-
-struct Record {
-    time: String,
-    command: String,
-    results: Vec<(Target, Outcome)>,
+    /// Nobody yet: the user has to choose.
+    Nobody,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tab {
     #[default]
     Compose,
+    /// Drawn by the application, from [`crate::history`].
     History,
     /// Details of a saved command, drawn by the application.
     Commands,
@@ -124,9 +106,10 @@ pub enum Message {
     ShowTab(Tab),
     /// Switch the bottom panel to the file manager.
     ShowFiles(FilesTab),
-    /// Copies a sent command back to the composer; does not send it.
-    Reuse(usize),
-    ClearHistory,
+    /// Address the composer to the terminal the user is working in.
+    UseActive,
+    /// Keep the next send out of the history.
+    Unrecorded(bool),
 }
 
 #[derive(Default)]
@@ -150,7 +133,10 @@ pub struct Broadcast {
     /// Destinations were lost while a command was written, or replaced a
     /// single terminal: the next request shows them, production or not.
     changed: bool,
-    history: VecDeque<Record>,
+    /// The next send is not recorded.
+    unrecorded: bool,
+    /// Result of the last send; without its text when it was not recorded.
+    last: Option<Entry>,
 }
 
 /// A command ready to be written, with the destinations it was reviewed for.
@@ -210,7 +196,10 @@ impl Broadcast {
         match destination {
             Destination::Terminal(target) => self.single = Some(target),
             Destination::Selection => self.leave_single(),
-            Destination::Current => {}
+            Destination::Nobody => {
+                self.single = None;
+                self.clear();
+            }
         }
     }
 
@@ -250,6 +239,15 @@ impl Broadcast {
         for target in targets.iter().filter(|t| t.connected() && !t.production) {
             self.selected.insert(target.id, target.label.clone());
         }
+    }
+
+    pub fn address(&mut self, target: Target) {
+        self.notice = None;
+        self.single = Some(target);
+    }
+
+    pub fn set_unrecorded(&mut self, unrecorded: bool) {
+        self.unrecorded = unrecorded;
     }
 
     pub fn clear(&mut self) {
@@ -370,35 +368,49 @@ impl Broadcast {
         self.tab = tab;
     }
 
-    /// Writes to each destination once and records the result. The draft is
-    /// cleared so a second Ctrl+Enter cannot repeat the command.
-    pub fn deliver(&mut self, send: Send, time: String, mut write: impl FnMut(&Target) -> Outcome) {
-        let results = send
+    /// Writes to each destination once. Returns the entry for the history,
+    /// unless recording is off or this send was excluded; then no copy of the
+    /// text is kept, only the result. The draft is cleared so a second
+    /// Ctrl+Enter cannot repeat the command.
+    pub fn deliver(
+        &mut self,
+        send: Send,
+        recording: bool,
+        time: String,
+        sent_at: i64,
+        mut write: impl FnMut(&Target) -> Outcome,
+    ) -> Option<Entry> {
+        let targets = send
             .targets
             .into_iter()
-            .map(|target| {
-                let outcome = write(&target);
-                (target, outcome)
+            .map(|target| history::Destination {
+                outcome: write(&target),
+                name: target.label,
+                host: target.host,
+                port: target.port,
+                user: target.user,
+                production: target.production,
+                details: target.details,
             })
             .collect();
-        self.history.push_front(Record {
-            time,
+        let mut entry = Entry {
+            id: 0,
             command: send.command,
-            results,
-        });
-        self.history.truncate(HISTORY_LIMIT);
+            sent_at,
+            day: String::new(),
+            time,
+            broadcast: self.single.is_none(),
+            targets,
+        };
         self.draft = Content::new();
         self.changed &= self.single.is_some();
-    }
-
-    pub fn reuse(&mut self, index: usize) {
-        if let Some(record) = self.history.get(index) {
-            self.prepare(record.command.clone(), Destination::Current);
+        if std::mem::take(&mut self.unrecorded) || !recording {
+            entry.command.clear();
+            self.last = Some(entry);
+            return None;
         }
-    }
-
-    pub fn clear_history(&mut self) {
-        self.history.clear();
+        self.last = Some(entry.clone());
+        Some(entry)
     }
 
     /// Sidebar: which terminals receive the command.
@@ -658,16 +670,15 @@ impl Broadcast {
         header.into()
     }
 
-    /// Bottom panel content for the composer and the sent commands.
-    /// `targets` are all open terminals, local ones included.
-    pub fn body<'a>(&'a self, targets: &[Target], width: f32, height: f32) -> Element<'a, Message> {
-        match self.tab {
-            Tab::Compose | Tab::Commands => self.composer(targets, width, height),
-            Tab::History => self.history_view(),
-        }
-    }
-
-    fn composer<'a>(&'a self, targets: &[Target], width: f32, height: f32) -> Element<'a, Message> {
+    /// `targets` are all open terminals, local ones included. `recording` is
+    /// whether sends are stored.
+    pub fn composer<'a>(
+        &'a self,
+        targets: &[Target],
+        recording: bool,
+        width: f32,
+        height: f32,
+    ) -> Element<'a, Message> {
         let selection = self.selection(targets);
         let production = selection.iter().filter(|t| t.production).count();
         let command = self.command();
@@ -713,7 +724,15 @@ impl Broadcast {
                     widget::tooltip::Position::Top,
                 ));
         } else if selection.is_empty() {
-            to = to.push(muted(fl!("broadcast-no-targets")));
+            to = to
+                .push(widget::container(muted(fl!("broadcast-no-targets"))).width(Length::Fill))
+                .push(widget::tooltip(
+                    widget::button::text(fl!("composer-use-active"))
+                        .on_press(Message::UseActive)
+                        .padding([0, 4]),
+                    widget::text::caption(fl!("composer-use-active-tooltip")),
+                    widget::tooltip::Position::Top,
+                ));
         } else {
             to = to.push(widget::text::caption_heading(fl!(
                 "broadcast-targets",
@@ -799,75 +818,41 @@ impl Broadcast {
         if problem.is_none() && !selection.is_empty() && !self.reviewing() {
             send = send.on_press(Message::Submit);
         }
+        let mut left = widget::column::with_capacity(2).push(hint).spacing(4);
+        if recording {
+            left = left.push(widget::tooltip(
+                widget::checkbox(self.unrecorded)
+                    .label(fl!("composer-unrecorded"))
+                    .size(14)
+                    .text_size(12)
+                    .on_toggle(Message::Unrecorded),
+                widget::text::caption(fl!("composer-unrecorded-tooltip")),
+                widget::tooltip::Position::Top,
+            ));
+        }
         let mut column = widget::column::with_capacity(4)
             .push(to)
             .push(editor)
             .push(
                 widget::row::with_capacity(2)
-                    .push(widget::container(hint).width(Length::Fill))
+                    .push(widget::container(left).width(Length::Fill))
                     .push(send)
                     .spacing(8)
                     .align_y(Alignment::Center),
             )
             .spacing(6);
-        if let Some(last) = self.history.front() {
+        if let Some(last) = &self.last {
             // A short panel keeps one line; the history has the details.
             let mut summary = widget::column::with_capacity(3).spacing(4);
             if height >= 200.0 {
                 summary = summary
                     .push(section(fl!("broadcast-last")))
-                    .push(record_line(last))
-                    .push(results(last));
+                    .push(history::panel::line(last, last.time.clone()))
+                    .push(history::panel::results(last));
             } else {
-                summary = summary.push(record_line(last));
+                summary = summary.push(history::panel::line(last, last.time.clone()));
             }
             column = column.push(summary);
-        }
-        widget::scrollable(column.padding([0, 10, 0, 0]))
-            .height(Length::Fill)
-            .into()
-    }
-
-    fn history_view(&self) -> Element<'_, Message> {
-        if self.history.is_empty() {
-            return widget::container(muted(fl!("broadcast-history-empty")))
-                .center(Length::Fill)
-                .into();
-        }
-        let mut column = widget::column::with_capacity(self.history.len() + 1)
-            .push(
-                widget::row::with_capacity(2)
-                    .push(
-                        widget::container(muted(fl!("broadcast-history-note"))).width(Length::Fill),
-                    )
-                    .push(
-                        widget::button::text(fl!("broadcast-history-clear"))
-                            .on_press(Message::ClearHistory),
-                    )
-                    .align_y(Alignment::Center),
-            )
-            .spacing(6);
-        for (index, record) in self.history.iter().enumerate() {
-            column = column.push(
-                widget::container(
-                    widget::column::with_capacity(2)
-                        .push(
-                            widget::row::with_capacity(2)
-                                .push(widget::container(record_line(record)).width(Length::Fill))
-                                .push(icon_button(
-                                    "edit-copy-symbolic",
-                                    fl!("broadcast-reuse"),
-                                    Message::Reuse(index),
-                                ))
-                                .align_y(Alignment::Center),
-                        )
-                        .push(results(record))
-                        .spacing(4),
-                )
-                .padding([6, 10])
-                .width(Length::Fill)
-                .class(cosmic::theme::Container::custom(design::table_header_style)),
-            );
         }
         widget::scrollable(column.padding([0, 10, 0, 0]))
             .height(Length::Fill)
@@ -1057,65 +1042,6 @@ fn icon_button<'a>(icon: &'static str, tooltip: String, message: Message) -> Ele
     .into()
 }
 
-/// Time, command (one clipped line) and totals.
-fn record_line<'a>(record: &Record) -> Element<'a, Message> {
-    let count = |outcome| record.results.iter().filter(|(_, o)| *o == outcome).count();
-    let mut totals = fl!("broadcast-total-queued", count = count(Outcome::Queued));
-    let failed = count(Outcome::Failed);
-    if failed > 0 {
-        totals = format!(
-            "{totals} · {}",
-            fl!("broadcast-total-failed", count = failed)
-        );
-    }
-    let skipped = count(Outcome::Skipped);
-    if skipped > 0 {
-        totals = format!(
-            "{totals} · {}",
-            fl!("broadcast-total-skipped", count = skipped)
-        );
-    }
-    widget::row::with_capacity(3)
-        .push(muted(record.time.clone()))
-        .push(
-            widget::container(
-                widget::text::monotext(record.command.clone())
-                    .size(13)
-                    .wrapping(Wrapping::None),
-            )
-            .width(Length::Fill)
-            .clip(true),
-        )
-        .push(muted(totals))
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-/// One entry per destination: symbol, name and state in words.
-fn results<'a>(record: &Record) -> Element<'a, Message> {
-    let items = record
-        .results
-        .iter()
-        .map(|(target, outcome)| {
-            let (symbol, text, color) = match outcome {
-                Outcome::Queued => ("✓", fl!("broadcast-queued"), design::success_text()),
-                Outcome::Failed => ("✗", fl!("broadcast-failed"), design::error_text()),
-                Outcome::Skipped => ("–", fl!("broadcast-skipped"), design::warning_text()),
-            };
-            widget::row::with_capacity(2)
-                .push(widget::text::caption(target.label.clone()))
-                .push(colored(format!("{symbol} {text}"), color))
-                .spacing(6)
-                .into()
-        })
-        .collect();
-    widget::flex_row(items)
-        .column_spacing(16)
-        .row_spacing(4)
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1053,9 @@ mod tests {
             id,
             label: format!("s{id}"),
             details: String::new(),
+            host: format!("h{id}"),
+            port: None,
+            user: String::new(),
             production,
             state: State::Connected,
         }
@@ -1158,7 +1087,7 @@ mod tests {
         let send = b.submit(&targets).unwrap();
         assert_eq!(send.bytes(), b"hostname\r");
         let mut written = Vec::new();
-        b.deliver(send, String::new(), |t| {
+        b.deliver(send, true, String::new(), 0, |t| {
             written.push(t.id);
             if t.id == 3 {
                 Outcome::Failed
@@ -1167,12 +1096,10 @@ mod tests {
             }
         });
         assert_eq!(written, [1, 3]);
-        assert_eq!(b.history[0].results[1].1, Outcome::Failed);
+        assert_eq!(b.last.as_ref().unwrap().targets[1].outcome, Outcome::Failed);
         // The draft is gone, so repeating the shortcut sends nothing, and a
         // failed destination is not retried.
         assert!(b.submit(&targets).is_none());
-        b.reuse(0);
-        assert_eq!(b.command(), "hostname");
     }
 
     #[test]
@@ -1194,7 +1121,7 @@ mod tests {
         let send = b.confirm(&targets).unwrap();
         assert_eq!(send.targets.len(), 2);
         assert!(b.confirm(&targets).is_none(), "a repeated click sends once");
-        b.deliver(send, String::new(), |_| Outcome::Queued);
+        b.deliver(send, true, String::new(), 0, |_| Outcome::Queued);
         paste(&mut b, "uptime");
         assert!(b.submit(&targets).is_none(), "asked again");
         assert!(b.reviewing());
@@ -1228,7 +1155,7 @@ mod tests {
         assert!(b.reviewing());
         let send = b.confirm(&targets).unwrap();
         assert_eq!(send.targets.len(), 1);
-        b.deliver(send, String::new(), |_| Outcome::Queued);
+        b.deliver(send, true, String::new(), 0, |_| Outcome::Queued);
         paste(&mut b, "uptime");
         assert!(b.submit(&targets).is_some(), "reviewed once");
 
@@ -1246,7 +1173,7 @@ mod tests {
         b.prepare("uptime".into(), Destination::Terminal(targets[1].clone()));
         let send = b.submit(&targets).unwrap();
         assert_eq!(send.targets, [targets[1].clone()], "not the selection");
-        b.deliver(send, String::new(), |_| Outcome::Queued);
+        b.deliver(send, true, String::new(), 0, |_| Outcome::Queued);
 
         // Its terminal ended: nothing is sent anywhere until the user chooses.
         paste(&mut b, "uptime");
@@ -1291,19 +1218,49 @@ mod tests {
     }
 
     #[test]
-    fn history_is_bounded() {
+    fn a_send_is_handed_to_the_history_once_unless_excluded() {
+        let targets = [target(1, false), target(2, false)];
         let mut b = Broadcast::default();
-        for i in 0..HISTORY_LIMIT + 5 {
-            b.deliver(
-                Send {
-                    command: i.to_string(),
-                    targets: vec![],
-                },
-                String::new(),
-                |_| Outcome::Queued,
-            );
-        }
-        assert_eq!(b.history.len(), HISTORY_LIMIT);
-        assert_eq!(b.history[0].command, (HISTORY_LIMIT + 4).to_string());
+        b.toggle(1, &targets);
+        b.toggle(2, &targets);
+        paste(&mut b, "export TOKEN=x");
+        b.set_unrecorded(true);
+        let send = b.submit(&targets).unwrap();
+        assert!(
+            b.deliver(send, true, String::new(), 0, |_| Outcome::Queued)
+                .is_none()
+        );
+        let last = b.last.as_ref().unwrap();
+        assert!(last.command.is_empty(), "no copy of the text is kept");
+        assert_eq!(last.targets.len(), 2);
+        paste(&mut b, "ls");
+        let send = b.submit(&targets).unwrap();
+        assert!(
+            b.deliver(send, false, String::new(), 0, |_| Outcome::Queued)
+                .is_none(),
+            "recording is off"
+        );
+        assert!(b.last.as_ref().unwrap().command.is_empty());
+
+        // The choice is for one send.
+        paste(&mut b, "uptime");
+        let send = b.submit(&targets).unwrap();
+        let entry = b
+            .deliver(send, true, String::new(), 7, |_| Outcome::Queued)
+            .unwrap();
+        assert_eq!((entry.command.as_str(), entry.sent_at), ("uptime", 7));
+        assert!(entry.broadcast);
+    }
+
+    #[test]
+    fn a_command_from_the_history_has_no_destination() {
+        let targets = [target(1, false), target(2, false)];
+        let mut b = Broadcast::default();
+        b.toggle(1, &targets);
+        b.prepare("uptime".into(), Destination::Nobody);
+        assert!(!b.has_destinations());
+        assert!(b.submit(&targets).is_none());
+        b.address(targets[1].clone());
+        assert_eq!(b.submit(&targets).unwrap().targets[0].id, 2);
     }
 }

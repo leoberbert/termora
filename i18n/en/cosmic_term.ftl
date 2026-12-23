@@ -331,10 +331,6 @@ broadcast-select-others-tooltip = Selects connected terminals without the PROD t
 broadcast-clear = Clear
 broadcast-history = Sent commands
 broadcast-history-short = Sent
-broadcast-history-empty = No command sent since Termora started
-broadcast-history-note = In memory only: erased when Termora closes. “Queued” does not confirm delivery or execution.
-broadcast-history-clear = Clear history
-broadcast-reuse = Copy to the command field
 broadcast-hide = Hide panel (keeps draft and destinations)
 broadcast-no-targets = No destination selected. Choose terminals in the side panel.
 broadcast-targets = { $count ->
@@ -604,3 +600,62 @@ commands-delete-folder-body = { $count ->
 composer-send = Send to this terminal
 composer-context = Make sure the terminal is ready to receive commands.
 composer-tab = Send command
+
+history-tab-connections = Connections
+history-tab-commands = Commands
+history-search = Search sends...
+history-filter-destination = Destination
+history-filter-outcome = Result
+history-today = Today
+history-yesterday = Yesterday
+history-commands-empty = No command in the history.
+history-no-match = No send found.
+history-more = Show more
+history-count-filtered = { $shown } of { $count } entries
+history-clear-commands = Clear command history…
+history-clear-action = Clear…
+history-prepare = Prepare new send
+history-save = Save to commands
+history-back = Show all sends
+history-single = Single terminal
+history-note = Queued does not confirm that the command was delivered or run in the terminal.
+history-delete-title = Delete entry?
+history-delete-body = “{ $command }” will be removed from the history. This cannot be undone.
+history-clear-title = Clear command history?
+history-offer = Recording is off. When on, it keeps the commands sent from the composer on this computer, as plain text. Termora does not record what you type directly in a terminal; the shell may keep its own history.
+history-enable = Turn recording on
+history-not-recorded = Command not recorded
+history-error = The history could not be accessed: { $error }
+composer-unrecorded = Do not record this send
+composer-unrecorded-tooltip = Use it for commands with passwords, tokens or other sensitive data
+composer-use-active = Use active terminal
+composer-use-active-tooltip = Sends only to the terminal in focus now
+settings-history = Command history
+settings-history-record = Save command history
+settings-history-record-description = Keeps the commands sent from the composer on this computer, as plain text. It is not a credential vault.
+settings-history-days = Keep for
+settings-history-days-description = Older entries are removed when Termora opens and on every send.
+settings-history-days-value = { $days } days
+settings-history-entries = Entry limit
+settings-history-clear = Clear command history
+settings-history-clear-description = Does not affect sessions, connections or saved commands.
+history-count = { $count ->
+    [one] 1 entry
+   *[other] { $count } entries
+}
+history-destinations = { $count ->
+    [one] 1 destination
+   *[other] { $count } destinations
+}
+history-removed = { $count ->
+    [one] 1 entry removed.
+   *[other] { $count } entries removed.
+}
+history-clear-body = { $count ->
+    [0] There are no entries to remove.
+    [one] 1 entry will be removed. Sessions, connections and saved commands are not affected. Backups are not changed.
+   *[other] { $count } entries will be removed. Sessions, connections and saved commands are not affected. Backups are not changed.
+}
+history-clear-filters = Clear filters
+history-original = Original destinations
+history-date = { $year }-{ $month }-{ $day }

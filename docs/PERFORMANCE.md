@@ -227,6 +227,18 @@ Mesmo protocolo e mesma ressalva da seção anterior (máquina em uso; vale a co
 
 Leitura: diferenças de tempo dentro da dispersão. RSS do termora +0,7–0,8 MiB em relação à etapa anterior; a biblioteca só é lida do banco quando a visão Comandos aparece. Todas as 20 rodadas encerraram com código 0 e sem filho restante. Rebuild release incremental 42 s; 96 testes unitários em 0,3 s; 9 testes de ponta a ponta em 1,8 s. Binário: 69,3 MB.
 
+## Redesenho — histórico de comandos
+
+Medido num display virtual (`Xvfb`, `wgpu` por OpenGL em software), não na sessão gráfica: os valores absolutos não se comparam às seções anteriores, só entre as linhas da tabela. Mesmo programa no PTY, ordem alternada, n=6. Mediana [mín.–máx.].
+
+| Caso | Janela pronta (ms) | RSS idle (MiB) | CPU idle (%) | Lote PTY (ms) |
+|---|---:|---:|---:|---:|
+| cosmic-term | 572 [534–589] | 233,4 | 0 | 284 [252–303] |
+| termora, gravação desligada | 584 [558–880] | 237,9 | 0 | 260 [251–276] |
+| termora, gravação ligada e 1.000 registros com 3 destinos | 617 [581–869] | 241,3 | 0 | 262 [247–293] |
+
+Leitura: tempos dentro da dispersão. A diferença de RSS para o COSMIC Terminal continua em ~4,5 MiB; ler 1.000 registros na abertura soma ~3,4 MiB. Todas as 18 rodadas encerraram com código 0 e sem filho restante. Rebuild release incremental 45 s; 103 testes unitários em 0,3 s; 9 testes de ponta a ponta em 1,8 s. Binário: 70,0 MB.
+
 ## Limites e próximos recortes
 
 - Independência confirmada para **janela, shell local e saída/encerramento** fora do desktop COSMIC. Fase 1 adicionou a coexistência de configuração e janela (ver [UPSTREAM](UPSTREAM.md)); diálogos, portais, IME, clipboard, Secret Service e instalação dos ícones ainda não têm smoke específico.

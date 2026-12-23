@@ -297,6 +297,26 @@ pub struct Config {
     /// Bottom panel height while it shows the broadcast composer, percent.
     #[serde(default = "default_broadcast_height")]
     pub broadcast_height: u16,
+    /// Store the commands sent by the composer. Off by default: they are kept
+    /// as plain text.
+    #[serde(default)]
+    pub command_history: bool,
+    #[serde(default = "default_history_days")]
+    pub command_history_days: u16,
+    #[serde(default = "default_history_entries")]
+    pub command_history_entries: u16,
+}
+
+/// Choices offered in the settings.
+pub const HISTORY_DAYS: [u16; 4] = [7, 30, 90, 365];
+pub const HISTORY_ENTRIES: [u16; 3] = [500, 1000, 5000];
+
+fn default_history_days() -> u16 {
+    30
+}
+
+fn default_history_entries() -> u16 {
+    1000
 }
 
 pub const PANEL_WIDTH_DEFAULT: u16 = 244;
@@ -362,6 +382,9 @@ impl Default for Config {
             files_right: false,
             files_height: FILES_HEIGHT_DEFAULT,
             broadcast_height: BROADCAST_HEIGHT_DEFAULT,
+            command_history: false,
+            command_history_days: default_history_days(),
+            command_history_entries: default_history_entries(),
         }
     }
 }

@@ -205,6 +205,25 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE UNIQUE INDEX commands_sibling_name ON commands(COALESCE(folder_id, ''), name);
      CREATE INDEX commands_folder ON commands(folder_id);",
+    // 5: commands sent by the composer, with the destinations as they were
+    "CREATE TABLE command_history (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         command TEXT NOT NULL,
+         sent_at INTEGER NOT NULL,
+         mode TEXT NOT NULL
+     );
+     CREATE TABLE command_history_targets (
+         history_id INTEGER NOT NULL REFERENCES command_history(id) ON DELETE CASCADE,
+         position INTEGER NOT NULL,
+         name TEXT NOT NULL,
+         host TEXT NOT NULL,
+         port INTEGER,
+         username TEXT NOT NULL,
+         production INTEGER NOT NULL,
+         details TEXT NOT NULL,
+         outcome TEXT NOT NULL,
+         PRIMARY KEY (history_id, position)
+     );",
 ];
 
 /// History rows kept; older ones are dropped when a new one is recorded.
@@ -237,6 +256,8 @@ pub fn prepare(mut connection: Connection) -> Result<Connection, StoreError> {
     // WAL keeps writes from blocking reads; the pragma is a no-op for in-memory databases.
     let _: String = connection.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
+    // Deleted text (commands may hold secrets) is overwritten, not just unlinked.
+    connection.pragma_update(None, "secure_delete", true)?;
     migrate(&mut connection)?;
     Ok(connection)
 }
