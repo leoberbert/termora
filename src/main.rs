@@ -2988,6 +2988,7 @@ impl App {
                     Task::none()
                 };
                 if show && view == sessions::panel::View::Broadcast {
+                    self.broadcast.use_selection();
                     return Task::batch([toggle, self.update_broadcast(broadcast::Message::Open)]);
                 }
                 return toggle;
@@ -4702,18 +4703,8 @@ impl App {
         }
     }
 
-    /// Every SSH terminal, in pane and tab order. Local terminals are not
-    /// broadcast destinations.
-    fn broadcast_targets(&self) -> Vec<broadcast::Target> {
-        self.targets(false)
-    }
-
-    /// Every open terminal, for the composer: a single one may be local.
+    /// Every open terminal, in pane and tab order.
     fn terminal_targets(&self) -> Vec<broadcast::Target> {
-        self.targets(true)
-    }
-
-    fn targets(&self, local: bool) -> Vec<broadcast::Target> {
         let mut targets: Vec<broadcast::Target> = Vec::new();
         for (pane_index, tabs) in self.pane_model.panes.panes.values().enumerate() {
             for (tab_index, entity) in tabs.iter().enumerate() {
@@ -4749,19 +4740,27 @@ impl App {
                         port: connection.target.port,
                         user: connection.target.user.clone(),
                         production: self.on_production(connection),
+                        busy: false,
                         state: connection.state,
                     });
-                } else if local && let Some(terminal) = tabs.data::<LocalTerminal>(entity) {
+                } else if let Some(terminal) = tabs.data::<LocalTerminal>(entity) {
                     targets.push(broadcast::Target {
                         id: terminal.0,
-                        label: fl!("composer-local-terminal"),
-                        details: details(tabs.text(entity).unwrap_or_default().to_string()),
+                        // As the tab reads; its number may change with `cd`.
+                        label: tabs.data::<TabTitle>(entity).map_or_else(
+                            || fl!("composer-local-terminal"),
+                            |title| format!("{}{}", title.name, title.suffix()),
+                        ),
+                        details: details(fl!("composer-local-terminal")),
                         host: String::new(),
                         port: None,
                         user: String::new(),
                         production: tabs
                             .data::<sessions::OpenedSession>(entity)
                             .is_some_and(|s| self.sessions.is_production(&s.0)),
+                        busy: tabs
+                            .data::<Mutex<Terminal>>(entity)
+                            .is_some_and(|t| t.lock().unwrap().program_running()),
                         state: connections::State::Connected,
                     });
                 }
@@ -4795,6 +4794,12 @@ impl App {
                 .iter()
                 .any(|(_, tabs)| tabs.iter().any(|entity| takes_input(tabs, entity, id)))
         });
+        if let Some(id) = self.broadcast.following()
+            && self.active_terminal().is_some_and(|active| active != id)
+            && let Some(target) = self.active_target()
+        {
+            self.broadcast.address(target);
+        }
     }
 
     /// Shortcut and menu: show the destinations and the composer, or hide the
@@ -4803,6 +4808,7 @@ impl App {
         if self.broadcast.open {
             return self.update_broadcast(broadcast::Message::Hide);
         }
+        self.broadcast.use_selection();
         let show = self.show_view(sessions::panel::View::Broadcast);
         Task::batch([show, self.update_broadcast(broadcast::Message::Open)])
     }
@@ -4822,21 +4828,18 @@ impl App {
         }
         match message {
             M::Toggle(id) => {
-                let targets = self.broadcast_targets();
+                let targets = self.terminal_targets();
                 self.broadcast.toggle(id, &targets);
             }
             M::SelectOthers => {
-                let targets = self.broadcast_targets();
+                let targets = self.terminal_targets();
                 self.broadcast.select_others(&targets);
             }
             M::Clear => self.broadcast.clear(),
             M::Locate(id) => {
                 let found = self.pane_model.panes.iter().find_map(|(pane, tabs)| {
                     tabs.iter()
-                        .find(|entity| {
-                            tabs.data::<connections::Connection>(*entity)
-                                .is_some_and(|c| c.id == id)
-                        })
+                        .find(|entity| self.terminal_id(*pane, *entity) == Some(id))
                         .map(|entity| (*pane, entity))
                 });
                 if let Some((pane, entity)) = found {
@@ -4869,6 +4872,11 @@ impl App {
                     }
                     None if self.broadcast.reviewing() => {
                         self.pane_model.unfocus_all_terminals();
+                        // Once the dialog gave the focus to its first control.
+                        return cosmic::task::future(async {
+                            connections::background::after(Duration::from_millis(80)).await;
+                            Message::Broadcast(M::ReviewFocus)
+                        });
                     }
                     None => {}
                 }
@@ -4885,9 +4893,18 @@ impl App {
                 self.broadcast.cancel_review();
                 return self.focus_composer();
             }
+            M::ReviewFocus => {
+                if self.broadcast.reviewing() {
+                    return widget::button::focus(broadcast::Broadcast::cancel_id());
+                }
+            }
+            M::Remember(remember) => self.broadcast.set_remember(remember),
+            M::AskAgain => self.broadcast.ask_again(),
             M::UseSelection => {
                 self.broadcast.use_selection();
-                return self.focus_composer();
+                // The terminals are marked in the side panel.
+                let show = self.show_view(sessions::panel::View::Broadcast);
+                return Task::batch([show, self.focus_composer()]);
             }
             M::Open => {
                 self.broadcast.open = true;
@@ -5143,10 +5160,14 @@ impl App {
     }
 
     /// The terminal the user is working in.
+    fn active_terminal(&self) -> Option<u64> {
+        let entity = self.pane_model.active()?.active();
+        self.terminal_id(self.pane_model.focused(), entity)
+    }
+
+    /// The same, if a command can be sent to it.
     fn active_target(&self) -> Option<broadcast::Target> {
-        let tabs = self.pane_model.active()?;
-        let entity = tabs.active();
-        let id = self.terminal_id(self.pane_model.focused(), entity)?;
+        let id = self.active_terminal()?;
         self.terminal_targets().into_iter().find(|t| t.id == id)
     }
 
@@ -7889,10 +7910,15 @@ impl Application for App {
                         .history
                         .details(recording, width, height)
                         .map(Message::History),
-                    broadcast::Tab::Compose => self
-                        .broadcast
-                        .composer(&self.terminal_targets(), recording, width, height)
-                        .map(Message::Broadcast),
+                    broadcast::Tab::Compose => {
+                        let targets = self.terminal_targets();
+                        let active = self
+                            .active_terminal()
+                            .filter(|id| targets.iter().any(|t| t.id == *id));
+                        self.broadcast
+                            .composer(&targets, active, recording, width, height)
+                            .map(Message::Broadcast)
+                    }
                 };
                 Some(
                     widget::column::with_capacity(2)
@@ -7962,7 +7988,7 @@ impl Application for App {
                     widget::container(match self.sessions.current_view() {
                         sessions::panel::View::Broadcast => self
                             .broadcast
-                            .sidebar(&self.broadcast_targets(), width, self.core.main_window_id())
+                            .sidebar(&self.terminal_targets(), width, self.core.main_window_id())
                             .map(Message::Broadcast)
                             .apply(side_view),
                         sessions::panel::View::Commands => self

@@ -21,8 +21,10 @@ use std::{
 /// Time between the first two readings, which the processor usage needs.
 const FIRST: Duration = Duration::from_millis(700);
 /// Time between readings after that.
-const LOCAL_INTERVAL: Duration = Duration::from_secs(3);
-const REMOTE_INTERVAL: Duration = Duration::from_secs(5);
+const INTERVAL: Duration = Duration::from_secs(5);
+/// Points the processor or memory usage has to move to be shown again: every
+/// report redraws the window, and an idle computer always moves a little.
+const STEP: u8 = 3;
 /// A server that takes longer is not answering.
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Failures in a row before leaving a server alone: it may allow no second
@@ -71,6 +73,20 @@ pub struct Report {
     pub cpu: Option<u8>,
     pub memory: Option<u8>,
     pub disk: Option<u8>,
+}
+
+impl Report {
+    /// Whether it is worth replacing `shown`.
+    fn differs(&self, shown: &Self) -> bool {
+        let moved = |now: Option<u8>, shown: Option<u8>| match (now, shown) {
+            (Some(now), Some(shown)) => now.abs_diff(shown) >= STEP,
+            _ => now != shown,
+        };
+        self.distribution != shown.distribution
+            || self.disk != shown.disk
+            || moved(self.cpu, shown.cpu)
+            || moved(self.memory, shown.memory)
+    }
 }
 
 /// One reading. The processor counts time since the boot.
@@ -159,7 +175,7 @@ pub fn watch(source: &Source) -> UnboundedReceiver<(Option<u64>, Report)> {
                 Source::Local => {
                     let distribution = distribution();
                     let disk = disk_path();
-                    follow(&source, LOCAL_INTERVAL, &sender, || {
+                    follow(&source, &sender, || {
                         Some(Sample {
                             distribution: distribution.clone(),
                             cpu: fs::read_to_string("/proc/stat")
@@ -172,7 +188,7 @@ pub fn watch(source: &Source) -> UnboundedReceiver<(Option<u64>, Report)> {
                         })
                     });
                 }
-                Source::Remote(_, args) => follow(&source, REMOTE_INTERVAL, &sender, || {
+                Source::Remote(_, args) => follow(&source, &sender, || {
                     parse_remote(&run_remote(args, || sender.is_closed())?)
                 }),
             });
@@ -184,7 +200,6 @@ pub fn watch(source: &Source) -> UnboundedReceiver<(Option<u64>, Report)> {
 
 fn follow(
     source: &Source,
-    interval: Duration,
     sender: &UnboundedSender<(Option<u64>, Report)>,
     read: impl Fn() -> Option<Sample>,
 ) {
@@ -210,10 +225,10 @@ fn follow(
         let wait = if before.is_none() && sample.cpu.is_some() {
             FIRST
         } else {
-            interval
+            INTERVAL
         };
         before = sample.cpu;
-        if report != last {
+        if report.differs(&last) {
             last = report.clone();
             if sender
                 .unbounded_send((source.connection(), report))
@@ -400,6 +415,24 @@ mod tests {
         assert_eq!(cpu_usage(a, b), Some(10));
         assert_eq!(cpu_usage(a, a), None, "no time went by");
         assert_eq!(parse_cpu_times(""), None);
+    }
+
+    #[test]
+    fn small_changes_do_not_redraw() {
+        let report = |cpu, memory, disk| Report {
+            distribution: None,
+            cpu,
+            memory,
+            disk,
+        };
+        let shown = report(Some(5), Some(12), Some(27));
+        assert!(!report(Some(7), Some(11), Some(27)).differs(&shown));
+        assert!(!report(Some(3), Some(14), Some(27)).differs(&shown));
+        assert!(report(Some(8), Some(12), Some(27)).differs(&shown));
+        assert!(report(Some(5), Some(9), Some(27)).differs(&shown));
+        assert!(report(Some(5), Some(12), Some(28)).differs(&shown));
+        assert!(report(None, Some(12), Some(27)).differs(&shown));
+        assert!(shown.differs(&Report::default()));
     }
 
     #[test]

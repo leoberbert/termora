@@ -343,3 +343,15 @@ Histórico de rolagem cheio: 244,6 MiB com 1.000 linhas, 271,1 com 10.000 e 579,
 O arquivo ficou completo nas cinco repetições. Sem log, o custo por leitura do PTY é a consulta de um indicador atômico.
 
 Importação de 1.000 sessões do Zashterminal (Xvfb): 0,41 s do clique em importar até a gravação completa.
+
+## CPU em repouso com o uso do sistema na barra de status
+
+Xvfb, uma aba local, 60 s por binário, uma rodada, tempo de CPU somado de todas as threads (`schedstat`):
+
+| Binário | Renderização por software (%) | Renderizador padrão (%) |
+|---|---:|---:|
+| Pacote 1.0.0rc1-1, sem a informação | 0,00 | 0,01 |
+| Leitura a cada 3 s, toda mudança redesenha | 2,34 | 0,68 |
+| Leitura a cada 5 s, só mudanças de 3 pontos ou mais | 0,99 | 0,01 |
+
+O custo está no redesenho da janela, cerca de 110 ms de CPU por software e 28 ms no renderizador padrão, e não na leitura. O valor varia com a atividade do computador: quanto mais a CPU oscila, mais a barra é atualizada, no máximo uma vez a cada 5 s.

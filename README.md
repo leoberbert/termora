@@ -4,7 +4,7 @@
 
 # Termora
 
-### Your terminal. Reimagined.
+### Seu terminal. Reimaginado.
 **O terminal Linux para quem vive conectado em muitos servidores.**
 
 [![Rust Checks](https://github.com/leoberbert/termora/actions/workflows/rust-checks.yml/badge.svg)](https://github.com/leoberbert/termora/actions/workflows/rust-checks.yml)
@@ -35,9 +35,11 @@ Dezenas de servidores, um terminal por janela, senhas num arquivo de texto e um 
 | 🔑 **Senhas no chaveiro** | Segredos só no Secret Service do sistema, nunca no banco, em argv ou em log. |
 | 📁 **SFTP por aba** | Gerenciador de arquivos sob o terminal: navegar, renomear, permissões, upload, download, fila e cancelamento. |
 | 🚇 **Túneis `-L` `-R` `-D`** | Por sessão, com prontidão confirmada pelo OpenSSH, loopback por padrão e aviso quando expostos à rede. |
-| 📡 **Broadcast com revisão** | Destinos escolhidos um a um, e confirmação a cada envio quando há servidor de produção. |
+| 📡 **Broadcast com revisão** | Um comando para vários terminais, SSH ou locais: só recebe quem está marcado. Envios para servidores pedem confirmação, que pode ser lembrada; com produção, ela aparece sempre. |
 | 📥 **Importação** | `~/.ssh/config`, Zash Terminal e SecureCRT, sempre numa pasta nova e sem senhas. |
-| 📊 **Status do host** | CPU, memória, disco e distribuição do servidor da aba ativa, pela própria conexão. |
+| 📊 **Status do host** | CPU, memória, disco e distribuição do computador da aba ativa: este, ou o servidor, pela própria conexão. |
+| 📝 **Comandos e registro** | Comandos salvos, histórico opcional de envios, workspaces, terminal SFTP e log da sessão em arquivo. |
+| 🎨 **Temas** | Graphite, Obsidian, Nordic, Carbon e Paper, com densidade ajustável e esquemas de cores próprios do terminal. |
 
 ## Uso
 
@@ -76,7 +78,7 @@ O Termora não lê nem altera os dados do COSMIC Terminal; os dois podem rodar a
 
 </details>
 
-## Gerenciador de arquivos (SFTP)
+## Gerenciador de arquivos SFTP
 
 Cada aba SSH tem seu próprio gerenciador de arquivos, num painel sob o terminal, usando o `sftp` do OpenSSH.
 

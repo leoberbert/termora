@@ -313,7 +313,7 @@ workspaces-item = { $name } ({ $count })
 data-title = Importar / exportar
 data-exported = Salvo em { $path }
 sftp-terminal = Terminal SFTP
-sftp-open = Arquivos (SFTP)
+sftp-open = Arquivos SFTP
 sftp-connecting = Conectando…
 sftp-connection-closed = A conexão SFTP foi encerrada. Abra a sessão no terminal uma vez para aceitar a chave do host ou digitar a senha, ou guarde a senha na sessão.
 sftp-mkdir = Nova pasta
@@ -334,9 +334,9 @@ sftp-cancelled = Transferência cancelada.
 sftp-clear = Limpar concluídos
 broadcast-title = Broadcast
 broadcast-connected = { $count ->
-    [0] 0 conectados
-    [one] { $count } conectado
-   *[other] { $count } conectados
+    [0] 0 disponíveis
+    [one] { $count } disponível
+   *[other] { $count } disponíveis
 }
 broadcast-selected = { $count ->
     [0] 0 selecionados
@@ -345,24 +345,33 @@ broadcast-selected = { $count ->
 }
 broadcast-search = Buscar terminais...
 broadcast-no-match = Nenhum terminal encontrado
-broadcast-section-connected = TERMINAIS CONECTADOS
+broadcast-section-ssh = TERMINAIS SSH
+broadcast-section-local = TERMINAIS LOCAIS
 broadcast-section-unavailable = INDISPONÍVEIS
 broadcast-target-details = { $address } · painel { $pane }, aba { $tab }
-broadcast-empty-title = Nenhum terminal SSH aberto
-broadcast-empty-body = Abra sessões SSH em abas ou painéis e escolha aqui quais recebem o comando.
-broadcast-select-others = Selecionar sem tag PROD
-broadcast-select-others-short = + sem PROD
-broadcast-select-others-tooltip = Seleciona os terminais conectados sem a tag PROD. A falta da tag não garante que o ambiente seja seguro.
+broadcast-empty-title = Nenhum terminal disponível
+broadcast-empty-body = Abra terminais em abas ou painéis e escolha aqui quais recebem o comando.
+broadcast-select-others = Marcar SSH sem PROD
+broadcast-select-others-short = SSH sem PROD
+broadcast-select-others-tooltip = Marca os terminais SSH conectados sem a tag PROD. Os locais são marcados um a um. A falta da tag não garante que o ambiente seja seguro.
 broadcast-clear = Limpar
 broadcast-history = Histórico de envios
 broadcast-history-short = Histórico
 broadcast-hide = Ocultar painel (mantém rascunho e destinos)
-broadcast-no-targets = Nenhum destino selecionado. Escolha os terminais na barra lateral.
+broadcast-no-targets = Nenhum destino selecionado. Marque os terminais na barra lateral para enviar um comando.
 broadcast-targets = { $count ->
     [one] { $count } terminal selecionado
    *[other] { $count } terminais selecionados
 }
 broadcast-production-count = { $count } PROD
+broadcast-local-count = { $count ->
+    [one] { $count } local
+   *[other] { $count } locais
+}
+broadcast-busy = Há um programa em execução: é ele que vai receber o comando
+broadcast-busy-title = Enviar com um programa em execução?
+broadcast-mixed-title = Enviar também para este computador?
+broadcast-mixed-warning = Há terminais locais entre os destinos: o comando também será executado neste computador.
 broadcast-placeholder = Digite um comando...
 broadcast-hint = Ctrl+Enter para enviar
 broadcast-send-none = Enviar comando
@@ -370,8 +379,8 @@ broadcast-send = { $count ->
     [one] Enviar para { $count } terminal
    *[other] Enviar para { $count } terminais
 }
-broadcast-removed = Fora dos destinos, conexão encerrada: { $names }
-broadcast-review-cancelled = Envio cancelado: a conexão de { $names } foi encerrada. Nada foi enviado.
+broadcast-removed = Fora dos destinos, sessão encerrada: { $names }
+broadcast-review-cancelled = Envio cancelado, sessão encerrada: { $names }. Nada foi enviado.
 broadcast-review-changed = Envio cancelado: os destinos mudaram durante a revisão. Nada foi enviado.
 broadcast-last = ÚLTIMO ENVIO
 broadcast-total-queued = { $count ->
@@ -398,6 +407,11 @@ broadcast-confirm-body = O comando será enviado para { $count ->
 broadcast-confirm-targets = DESTINOS
 broadcast-confirm-note = Revise o comando e certifique-se de que todos os terminais estão no contexto correto.
 broadcast-confirm = Confirmar envio
+broadcast-ssh-title = Enviar comando para servidores SSH?
+broadcast-remember = Lembrar minha decisão para estes terminais
+broadcast-remember-tooltip = Vale até fechar o Termora. Produção, reconexões e outros terminais continuam pedindo confirmação.
+broadcast-remembered = Envio sem confirmação.
+broadcast-ask-again = Voltar a perguntar
 broadcast-context = Verifique se os terminais selecionados estão prontos para receber comandos.
 broadcast-context-short = Terminais prontos? · Ctrl+Enter envia
 broadcast-locate = Localizar terminal
@@ -616,10 +630,11 @@ command-problem-control = O texto contém caracteres de controle ou tabulações
 command-problem-invisible = O texto contém caracteres invisíveis que mudam sua leitura. Remova-os para continuar.
 command-problem-long = O comando excede o limite de 4095 bytes de uma linha de terminal.
 composer-single = Destino:
+composer-single-fixed = Destino fixado:
 composer-single-unavailable = { $name } não está disponível. Nada será enviado.
 composer-local-terminal = Terminal local
 composer-use-broadcast = Usar broadcast
-composer-use-broadcast-tooltip = Envia para os terminais selecionados na visão Broadcast
+composer-use-broadcast-tooltip = Envia para os terminais que você marcar na barra lateral
 composer-replace-title = Substituir o rascunho?
 composer-replace-body = O compositor já tem um comando que não foi enviado. Ele será trocado por:
 composer-replace-keep = Manter rascunho
@@ -639,7 +654,7 @@ commands-delete-folder-body = { $count ->
     [one] A pasta “{ $name }” e { $count } comando dentro dela serão excluídos. Esta ação não pode ser desfeita.
    *[other] A pasta “{ $name }” e { $count } comandos dentro dela serão excluídos. Esta ação não pode ser desfeita.
 }
-composer-send = Enviar para este terminal
+composer-send = Enviar para { $name }
 composer-context = Verifique se o terminal está pronto para receber comandos.
 composer-tab = Enviar comando
 

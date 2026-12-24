@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The command composer: sends one line to several connected SSH terminals,
-//! or to one terminal picked explicitly (which may be local).
+//! The command composer: sends one line to several open terminals, SSH or
+//! local, or to one picked explicitly.
 //!
 //! A destination is a connection *attempt* ([`crate::connections::Connection`]
 //! id), not a saved session or a tab: two tabs of the same session are two
@@ -32,15 +32,22 @@ use cosmic::{
         text_editor::{Action, Binding, Content, KeyPress, TextEditor},
     },
 };
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
-/// An open terminal. The sidebar lists only the SSH ones.
+/// Longest name in the composer; the side panel and the confirmation have it
+/// whole.
+const NAME_CHARS: usize = 24;
+
+/// An open terminal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
     /// Connection attempt id, or the id given to a local terminal; both come
     /// from one counter.
     pub id: u64,
-    /// Session name, numbered when several terminals share it.
+    /// Name of the tab, numbered when several terminals share it.
     pub label: String,
     /// Address and position of the tab, for the tooltip.
     pub details: String,
@@ -49,10 +56,26 @@ pub struct Target {
     pub port: Option<u16>,
     pub user: String,
     pub production: bool,
+    /// A local shell is running a program, which would get the command.
+    pub busy: bool,
     pub state: State,
 }
 
 impl Target {
+    pub fn local(&self) -> bool {
+        self.host.is_empty()
+    }
+
+    /// The name of a local terminal is its directory: the end says the most.
+    fn short_label(&self, max: usize) -> String {
+        if self.local() {
+            design::truncate_path(&self.label, max)
+        } else {
+            design::truncate_middle(&self.label, max)
+        }
+        .unwrap_or_else(|| self.label.clone())
+    }
+
     pub fn connected(&self) -> bool {
         self.state == State::Connected
     }
@@ -61,6 +84,13 @@ impl Target {
 struct Review {
     command: String,
     targets: Vec<Target>,
+    /// Whether "remember my decision" is offered, and checked.
+    remember: Option<bool>,
+}
+
+/// A command meant for servers may do harm here (`reboot`), and the reverse.
+fn mixed(targets: &[Target]) -> bool {
+    targets.iter().any(Target::local) && !targets.iter().all(Target::local)
 }
 
 /// Where a prepared command goes.
@@ -102,6 +132,12 @@ pub enum Message {
     CancelReview,
     /// Leave the single terminal and use the sidebar selection again.
     UseSelection,
+    /// The confirmation is on screen: Enter must be harmless in it.
+    ReviewFocus,
+    /// Do not ask again for the terminals under review.
+    Remember(bool),
+    /// Ask again for the remembered terminals.
+    AskAgain,
     /// Show the panel (status bar, sidebar).
     Open,
     Hide,
@@ -121,20 +157,24 @@ pub struct Broadcast {
     pub open: bool,
     pub maximized: bool,
     tab: Tab,
-    /// Selected connection ids and their names.
+    /// Selected connection ids and their names. Empty while there is a
+    /// `single`: what is marked is always what receives the command.
     selected: BTreeMap<u64, String>,
     filter: String,
     /// The only destination, while the composer is addressed to one terminal.
-    /// It never follows the active tab.
+    /// It follows the active tab only until a command is written.
     single: Option<Target>,
     draft: Content<cosmic::Renderer>,
     /// A prepared command waiting for the user to give up the current draft.
     replacement: Option<(String, Destination)>,
     review: Option<Review>,
+    /// Connections the user chose to send to without a confirmation, together
+    /// or in part. A reconnected terminal has a new id, so it asks again.
+    remembered: BTreeSet<u64>,
     /// Something changed the destinations without the user asking.
     notice: Option<String>,
-    /// Destinations were lost while a command was written, or replaced a
-    /// single terminal: the next request shows them, production or not.
+    /// Destinations were lost while a command was written: the next request
+    /// shows the ones left, production or not.
     changed: bool,
     /// The next send is not recorded.
     unrecorded: bool,
@@ -160,6 +200,11 @@ impl Send {
 
 impl Broadcast {
     pub fn composer_id() -> widget::Id {
+        static ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
+        ID.clone()
+    }
+
+    pub fn cancel_id() -> widget::Id {
         static ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
         ID.clone()
     }
@@ -197,8 +242,8 @@ impl Broadcast {
         self.draft = Content::with_text(&command);
         self.notice = None;
         match destination {
-            Destination::Terminal(target) => self.single = Some(target),
-            Destination::Selection => self.leave_single(),
+            Destination::Terminal(target) => self.address(target),
+            Destination::Selection => self.single = None,
             Destination::Nobody => {
                 self.single = None;
                 self.clear();
@@ -206,15 +251,17 @@ impl Broadcast {
         }
     }
 
+    /// Leaves the single terminal, with nothing selected in its place.
     pub fn use_selection(&mut self) {
-        self.notice = None;
-        self.leave_single();
+        if self.single.take().is_some() {
+            self.notice = None;
+        }
     }
 
-    /// Going from one terminal to the selection widens the destinations, so
-    /// the next send shows them, production or not.
-    fn leave_single(&mut self) {
-        self.changed |= self.single.take().is_some();
+    /// The single terminal, while it may still follow the active tab.
+    pub fn following(&self) -> Option<u64> {
+        let single = self.single.as_ref()?;
+        (self.command().is_empty() && !self.reviewing()).then_some(single.id)
     }
 
     pub fn selected(&self) -> usize {
@@ -226,26 +273,34 @@ impl Broadcast {
     }
 
     /// Adds or removes one destination; only connected terminals can be added.
+    /// Adding one leaves the single terminal, which does not come along.
     pub fn toggle(&mut self, id: u64, targets: &[Target]) {
         self.notice = None;
         if self.selected.remove(&id).is_none()
             && let Some(target) = targets.iter().find(|t| t.id == id && t.connected())
         {
+            self.single = None;
             self.selected.insert(id, target.label.clone());
         }
     }
 
-    /// Adds every connected terminal not marked as production. Production is
-    /// only ever selected one by one.
+    /// Adds every connected SSH terminal not marked as production. Production
+    /// and this computer are only ever selected one by one.
     pub fn select_others(&mut self, targets: &[Target]) {
         self.notice = None;
-        for target in targets.iter().filter(|t| t.connected() && !t.production) {
+        for target in targets.iter().filter(|t| Self::in_bulk(t)) {
+            self.single = None;
             self.selected.insert(target.id, target.label.clone());
         }
     }
 
+    fn in_bulk(target: &Target) -> bool {
+        target.connected() && !target.production && !target.local()
+    }
+
+    /// Makes one terminal the only destination, instead of the selected ones.
     pub fn address(&mut self, target: Target) {
-        self.notice = None;
+        self.clear();
         self.single = Some(target);
     }
 
@@ -280,7 +335,6 @@ impl Broadcast {
                     names = single.label.as_str()
                 ));
             }
-            self.changed |= !gone.is_empty() && !self.draft.is_empty();
         } else if !gone.is_empty() {
             let names = gone.join(", ");
             self.changed |= !self.draft.is_empty() || self.review.is_some();
@@ -310,9 +364,31 @@ impl Broadcast {
             .collect()
     }
 
-    /// Asks to send the draft. With a production destination, or after some
+    /// Whether these selected terminals include a server the user has not
+    /// chosen to stop being asked about.
+    fn asks(&self, targets: &[Target]) -> bool {
+        !targets.iter().all(Target::local)
+            && !targets.iter().all(|t| self.remembered.contains(&t.id))
+    }
+
+    pub fn set_remember(&mut self, remember: bool) {
+        if let Some(Review {
+            remember: Some(checked),
+            ..
+        }) = &mut self.review
+        {
+            *checked = remember;
+        }
+    }
+
+    pub fn ask_again(&mut self) {
+        self.remembered.clear();
+    }
+
+    /// Asks to send the draft. With a production destination, a selected
+    /// server, a program running in a selected local terminal, or after some
     /// were lost, this only opens the confirmation; otherwise it returns what
-    /// to write.
+    /// to write. Only the question about servers can be remembered.
     pub fn submit(&mut self, targets: &[Target]) -> Option<Send> {
         if self.reviewing() {
             return None;
@@ -323,16 +399,17 @@ impl Broadcast {
             return None;
         }
         self.notice = None;
-        if self.needs_review() || targets.iter().any(|t| t.production) {
-            self.review = Some(Review { command, targets });
+        let several = self.single.is_none();
+        let always = self.changed || targets.iter().any(|t| t.production || (several && t.busy));
+        if always || (several && self.asks(&targets)) {
+            self.review = Some(Review {
+                command,
+                targets,
+                remember: (!always).then_some(false),
+            });
             return None;
         }
         Some(Send { command, targets })
-    }
-
-    /// The selection is not what the user last reviewed or built.
-    fn needs_review(&self) -> bool {
-        self.changed && self.single.is_none()
     }
 
     /// The user confirmed. Sends exactly what was reviewed, or nothing when a
@@ -348,7 +425,10 @@ impl Broadcast {
             self.notice = Some(fl!("broadcast-review-changed"));
             return None;
         }
-        self.changed &= self.single.is_some();
+        self.changed = false;
+        if review.remember == Some(true) {
+            self.remembered = review.targets.iter().map(|t| t.id).collect();
+        }
         Some(Send {
             command: review.command,
             targets: review.targets,
@@ -406,7 +486,7 @@ impl Broadcast {
             targets,
         };
         self.draft = Content::new();
-        self.changed &= self.single.is_some();
+        self.changed = false;
         if std::mem::take(&mut self.unrecorded) || !recording {
             entry.command.clear();
             self.last = Some(entry);
@@ -455,6 +535,7 @@ impl Broadcast {
 
         let needle = self.filter.trim().to_lowercase();
         let shown = |t: &&Target| needle.is_empty() || t.label.to_lowercase().contains(&needle);
+        let gap = || widget::Space::new().height(8).width(1);
         // Checkbox, badge, paddings and scrollbar take about 100 px.
         let fit = (((width - 110.0) / 7.6).floor() as usize).max(6);
         let mut list = widget::column::with_capacity(targets.len() + 2).spacing(2);
@@ -463,15 +544,26 @@ impl Broadcast {
         if ready.is_empty() && unavailable.is_empty() {
             list = list.push(muted(fl!("broadcast-no-match")));
         }
-        if !ready.is_empty() {
-            list = list.push(section(fl!("broadcast-section-connected")));
+        let (local, ssh): (Vec<_>, Vec<_>) = ready.into_iter().partition(|t| t.local());
+        let both = !local.is_empty() && !ssh.is_empty();
+        if !ssh.is_empty() {
+            list = list.push(section(fl!("broadcast-section-ssh")));
         }
-        for target in ready {
+        for target in ssh {
+            list = list.push(self.target_row(target, fit, window_id));
+        }
+        if both {
+            list = list.push(gap());
+        }
+        if !local.is_empty() {
+            list = list.push(section(fl!("broadcast-section-local")));
+        }
+        for target in local {
             list = list.push(self.target_row(target, fit, window_id));
         }
         if !unavailable.is_empty() {
             list = list
-                .push(widget::Space::new().height(8).width(1))
+                .push(gap())
                 .push(section(fl!("broadcast-section-unavailable")));
         }
         for target in unavailable {
@@ -485,7 +577,7 @@ impl Broadcast {
 
         let others = targets
             .iter()
-            .any(|t| t.connected() && !t.production && !self.is_selected(t.id));
+            .any(|t| Self::in_bulk(t) && !self.is_selected(t.id));
         let mut select = widget::button::text(if width < 230.0 {
             fl!("broadcast-select-others-short")
         } else {
@@ -523,8 +615,7 @@ impl Broadcast {
         window_id: Option<window::Id>,
     ) -> Element<'a, Message> {
         let selected = self.is_selected(target.id);
-        let label =
-            design::truncate_middle(&target.label, fit).unwrap_or_else(|| target.label.clone());
+        let label = target.short_label(fit);
         let mut name = widget::text::body(label).wrapping(Wrapping::None);
         if !target.connected() {
             name = name.class(cosmic::theme::Text::Color(design::secondary_text()));
@@ -565,6 +656,9 @@ impl Broadcast {
         let mut tooltip = format!("{} · {state}\n{}", target.label, target.details);
         if target.production {
             tooltip = format!("{tooltip}\n{}", fl!("broadcast-production-tag"));
+        }
+        if target.busy {
+            tooltip = format!("{tooltip}\n{}", fl!("broadcast-busy"));
         }
         let row = widget::tooltip(
             button,
@@ -675,28 +769,44 @@ impl Broadcast {
         header.into()
     }
 
-    /// `targets` are all open terminals, local ones included. `recording` is
-    /// whether sends are stored.
+    /// `targets` are all open terminals, local ones included, and `active` the
+    /// one the user is working in. `recording` is whether sends are stored.
     pub fn composer<'a>(
         &'a self,
         targets: &[Target],
+        active: Option<u64>,
         recording: bool,
         width: f32,
         height: f32,
     ) -> Element<'a, Message> {
         let selection = self.selection(targets);
         let production = selection.iter().filter(|t| t.production).count();
+        let local = selection.iter().filter(|t| t.local()).count();
         let command = self.command();
         let problem = check(&command);
+        let use_active = || {
+            widget::tooltip(
+                widget::button::text(fl!("composer-use-active"))
+                    .on_press(Message::UseActive)
+                    .padding([0, 4]),
+                widget::text::caption(fl!("composer-use-active-tooltip")),
+                widget::tooltip::Position::Top,
+            )
+        };
 
         // Who receives it.
+        let mut names = None;
         let mut to = widget::row::with_capacity(4)
             .spacing(8)
             .align_y(Alignment::Center);
         if let Some(single) = &self.single {
             // Its own live state, not the one it had when it was picked.
             let live = selection.first();
-            to = to.push(widget::text::caption_heading(fl!("composer-single")));
+            to = to.push(widget::text::caption_heading(if command.is_empty() {
+                fl!("composer-single")
+            } else {
+                fl!("composer-single-fixed")
+            }));
             if live.unwrap_or(single).production {
                 to = to.push(badge());
             }
@@ -721,6 +831,7 @@ impl Broadcast {
                     .width(Length::Fill)
                     .clip(true),
                 )
+                .push(active.filter(|id| *id != single.id).map(|_| use_active()))
                 .push(widget::tooltip(
                     widget::button::text(fl!("composer-use-broadcast"))
                         .on_press(Message::UseSelection)
@@ -731,13 +842,7 @@ impl Broadcast {
         } else if selection.is_empty() {
             to = to
                 .push(widget::container(muted(fl!("broadcast-no-targets"))).width(Length::Fill))
-                .push(widget::tooltip(
-                    widget::button::text(fl!("composer-use-active"))
-                        .on_press(Message::UseActive)
-                        .padding([0, 4]),
-                    widget::text::caption(fl!("composer-use-active-tooltip")),
-                    widget::tooltip::Position::Top,
-                ));
+                .push(active.map(|_| use_active()));
         } else {
             to = to.push(widget::text::caption_heading(fl!(
                 "broadcast-targets",
@@ -756,19 +861,26 @@ impl Broadcast {
                     .class(cosmic::theme::Container::custom(design::badge_style)),
                 );
             }
-            let names: Vec<&str> = selection.iter().map(|t| t.label.as_str()).collect();
-            let names = names.join(", ");
-            to = to.push(widget::tooltip(
-                widget::container(
-                    widget::text::caption(names.clone())
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::theme::Text::Color(design::secondary_text())),
-                )
-                .max_width((width - 260.0).max(80.0))
-                .clip(true),
-                widget::text::caption(names),
-                widget::tooltip::Position::Top,
-            ));
+            if mixed(&selection) {
+                to = to.push(colored(
+                    fl!("broadcast-local-count", count = local),
+                    design::warning_text(),
+                ));
+            }
+            let shown: Vec<_> = selection
+                .iter()
+                .map(|target| target.short_label(NAME_CHARS))
+                .collect();
+            let shown = shown.join(", ");
+            // Every name: beside the count, or below it on as many lines as
+            // they take. The count, the badges and the button take 420 px.
+            if shown.chars().count() as f32 * 7.0 < width - 420.0 {
+                to = to.push(widget::container(muted(shown)).width(Length::Fill));
+            } else {
+                names = Some(muted(shown));
+                to = to.push(widget::Space::new().width(Length::Fill).height(1));
+            }
+            to = to.push(active.map(|_| use_active()));
         }
 
         // One line normally; a pasted block shows enough to be recognised.
@@ -811,19 +923,35 @@ impl Broadcast {
             }
             Some(problem) => colored(problem.message(), design::error_text()),
         };
-        let mut send = widget::button::suggested(if self.single.is_some() {
-            fl!("composer-send")
-        } else if selection.is_empty() {
-            fl!("broadcast-send-none")
-        } else if self.needs_review() {
-            fl!("broadcast-review")
-        } else {
-            fl!("broadcast-send", count = selection.len())
+        let mut send = widget::button::suggested(match selection.as_slice() {
+            [] => fl!("broadcast-send-none"),
+            _ if self.changed => fl!("broadcast-review"),
+            [target] => fl!("composer-send", name = target.short_label(NAME_CHARS)),
+            _ => fl!("broadcast-send", count = selection.len()),
         });
         if problem.is_none() && !selection.is_empty() && !self.reviewing() {
             send = send.on_press(Message::Submit);
         }
-        let mut left = widget::column::with_capacity(2).push(hint).spacing(4);
+        let mut left = widget::column::with_capacity(3).push(hint).spacing(4);
+        // A remembered decision is visible and can be taken back.
+        if self.single.is_none()
+            && !self.changed
+            && production == 0
+            && local < selection.len()
+            && !self.asks(&selection)
+        {
+            left = left.push(
+                widget::row::with_capacity(2)
+                    .push(muted(fl!("broadcast-remembered")))
+                    .push(
+                        widget::button::text(fl!("broadcast-ask-again"))
+                            .on_press(Message::AskAgain)
+                            .padding([0, 4]),
+                    )
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+            );
+        }
         if recording {
             left = left.push(widget::tooltip(
                 access(
@@ -838,8 +966,9 @@ impl Broadcast {
                 widget::tooltip::Position::Top,
             ));
         }
-        let mut column = widget::column::with_capacity(4)
+        let mut column = widget::column::with_capacity(5)
             .push(to)
+            .push(names)
             .push(editor)
             .push(
                 widget::row::with_capacity(2)
@@ -867,14 +996,16 @@ impl Broadcast {
             .into()
     }
 
-    /// Asked on every send with a production destination; there is no "do not
-    /// ask again".
+    /// Asked on every send with a production destination: "remember my
+    /// decision" is offered only for the other servers.
     pub fn dialog(&self) -> Option<Element<'_, Message>> {
         if let Some((command, _)) = &self.replacement {
             return Some(replacement_dialog(command));
         }
         let review = self.review.as_ref()?;
         let production = review.targets.iter().filter(|t| t.production).count();
+        let mixed = mixed(&review.targets);
+        let busy = review.targets.iter().any(|t| t.busy);
         let mut list = widget::column::with_capacity(review.targets.len()).spacing(4);
         for target in &review.targets {
             let mut row = widget::row::with_capacity(2)
@@ -887,7 +1018,12 @@ impl Broadcast {
             list = list.push(
                 widget::column::with_capacity(2)
                     .push(row)
-                    .push(muted(target.details.clone())),
+                    .push(muted(target.details.clone()))
+                    .push(
+                        target
+                            .busy
+                            .then(|| colored(fl!("broadcast-busy"), design::warning_text())),
+                    ),
             );
         }
         let list: Element<'_, Message> = if review.targets.len() > 4 {
@@ -908,7 +1044,7 @@ impl Broadcast {
         } else {
             command.into()
         };
-        let body = widget::column::with_capacity(5)
+        let body = widget::column::with_capacity(7)
             .push(widget::text::body(if production > 0 {
                 fl!(
                     "broadcast-confirm-body",
@@ -917,6 +1053,10 @@ impl Broadcast {
                 )
             } else {
                 fl!("broadcast-review-body", count = review.targets.len())
+            }))
+            .push(mixed.then(|| {
+                widget::text::body(fl!("broadcast-mixed-warning"))
+                    .class(cosmic::theme::Text::Color(design::warning_text()))
             }))
             .push(
                 widget::container(command)
@@ -927,17 +1067,37 @@ impl Broadcast {
             .push(section(fl!("broadcast-confirm-targets")))
             .push(list)
             .push(muted(fl!("broadcast-confirm-note")))
+            .push(review.remember.map(|checked| {
+                widget::tooltip(
+                    access(
+                        widget::checkbox(checked)
+                            .label(fl!("broadcast-remember"))
+                            .on_toggle(Message::Remember),
+                        Kind::Click,
+                    ),
+                    widget::text::caption(fl!("broadcast-remember-tooltip")),
+                    widget::tooltip::Position::Top,
+                )
+            }))
             .spacing(12);
         Some(
             widget::dialog()
                 .title(if production > 0 {
                     fl!("broadcast-confirm-title")
+                } else if mixed {
+                    fl!("broadcast-mixed-title")
+                } else if busy {
+                    fl!("broadcast-busy-title")
+                } else if review.remember.is_some() {
+                    fl!("broadcast-ssh-title")
                 } else {
                     fl!("broadcast-review-title")
                 })
                 .control(body)
                 .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::CancelReview),
+                    widget::button::standard(fl!("cancel"))
+                        .id(Self::cancel_id())
+                        .on_press(Message::CancelReview),
                 )
                 .primary_action(if production > 0 {
                     widget::button::custom(widget::text::body(fl!("broadcast-confirm")))
@@ -1065,7 +1225,16 @@ mod tests {
             port: None,
             user: String::new(),
             production,
+            busy: false,
             state: State::Connected,
+        }
+    }
+
+    fn local(id: u64, busy: bool) -> Target {
+        Target {
+            host: String::new(),
+            busy,
+            ..target(id, false)
         }
     }
 
@@ -1092,7 +1261,8 @@ mod tests {
         assert!(b.submit(&targets).is_none(), "nothing selected");
         b.toggle(1, &targets);
         b.toggle(3, &targets);
-        let send = b.submit(&targets).unwrap();
+        assert!(b.submit(&targets).is_none(), "servers are confirmed");
+        let send = b.confirm(&targets).unwrap();
         assert_eq!(send.bytes(), b"hostname\r");
         let mut written = Vec::new();
         b.deliver(send, true, String::new(), 0, |t| {
@@ -1165,7 +1335,13 @@ mod tests {
         assert_eq!(send.targets.len(), 1);
         b.deliver(send, true, String::new(), 0, |_| Outcome::Queued);
         paste(&mut b, "uptime");
-        assert!(b.submit(&targets).is_some(), "reviewed once");
+        b.submit(&targets);
+        assert_eq!(
+            b.review.as_ref().unwrap().remember,
+            Some(false),
+            "the change was reviewed once; this is the usual question"
+        );
+        b.cancel_review();
 
         // Terminals that are not connected cannot be added.
         targets[0].state = State::Connecting;
@@ -1179,6 +1355,7 @@ mod tests {
         let mut b = Broadcast::default();
         b.toggle(1, &targets);
         b.prepare("uptime".into(), Destination::Terminal(targets[1].clone()));
+        assert_eq!(b.selected(), 0, "nothing looks selected");
         let send = b.submit(&targets).unwrap();
         assert_eq!(send.targets, [targets[1].clone()], "not the selection");
         b.deliver(send, true, String::new(), 0, |_| Outcome::Queued);
@@ -1188,13 +1365,9 @@ mod tests {
         targets.remove(1);
         b.retain_connected(|id| targets.iter().any(|t| t.id == id));
         assert!(b.submit(&targets).is_none());
-        assert_eq!(b.selected(), 1);
         b.use_selection();
-        assert!(
-            b.submit(&targets).is_none(),
-            "the new destinations are shown"
-        );
-        assert_eq!(b.confirm(&targets).unwrap().targets[0].id, 1);
+        assert!(b.submit(&targets).is_none(), "nothing is selected for them");
+        assert!(!b.reviewing());
 
         // Production asks here too.
         b.draft = Content::new();
@@ -1204,6 +1377,123 @@ mod tests {
         b.retain_connected(|id| id == 1);
         assert!(!b.reviewing(), "lost during the confirmation");
         assert!(b.confirm(&targets).is_none());
+    }
+
+    #[test]
+    fn this_computer_is_marked_by_hand_and_confirmed_along_with_servers() {
+        let targets = [local(1, false), local(2, false), target(3, false)];
+        let mut b = Broadcast::default();
+        b.select_others(&targets);
+        assert!(b.is_selected(3) && b.selected() == 1, "never in bulk");
+        b.clear();
+
+        b.toggle(1, &targets);
+        b.toggle(2, &targets);
+        paste(&mut b, "uptime");
+        assert_eq!(b.submit(&targets).unwrap().targets.len(), 2, "only local");
+
+        b.toggle(3, &targets);
+        assert!(b.submit(&targets).is_none());
+        assert!(b.reviewing());
+        assert_eq!(b.confirm(&targets).unwrap().targets.len(), 3);
+
+        // A program started while the dialog was open.
+        b.submit(&targets);
+        let started = [local(1, true), local(2, false), target(3, false)];
+        assert!(b.confirm(&started).is_none());
+        b.clear();
+        b.toggle(1, &started);
+        assert!(b.submit(&started).is_none(), "the program would get it");
+        assert!(b.confirm(&started).is_some());
+    }
+
+    #[test]
+    fn a_remembered_decision_covers_only_those_servers() {
+        let mut targets = vec![
+            target(1, false),
+            target(2, false),
+            target(3, false),
+            target(4, true),
+            local(5, false),
+        ];
+        let mut b = Broadcast::default();
+        b.toggle(1, &targets);
+        b.toggle(2, &targets);
+        paste(&mut b, "uptime");
+
+        // Checked, but cancelled: nothing is remembered.
+        assert!(b.submit(&targets).is_none());
+        b.set_remember(true);
+        b.cancel_review();
+        assert!(b.submit(&targets).is_none());
+        assert!(b.confirm(&targets).is_some(), "confirmed without checking");
+        assert!(b.submit(&targets).is_none(), "so it asks again");
+        b.set_remember(true);
+        assert!(b.confirm(&targets).is_some());
+        assert_eq!(b.submit(&targets).unwrap().targets.len(), 2);
+        b.toggle(2, &targets);
+        assert!(b.submit(&targets).is_some(), "part of what was approved");
+
+        // Another server, this computer or production was not approved.
+        for (id, offered) in [(3, true), (5, true), (4, false)] {
+            b.toggle(id, &targets);
+            assert!(b.submit(&targets).is_none());
+            assert_eq!(b.review.as_ref().unwrap().remember.is_some(), offered);
+            b.set_remember(true);
+            if offered {
+                b.cancel_review();
+            } else {
+                assert!(b.confirm(&targets).is_some());
+                assert!(b.submit(&targets).is_none(), "production always asks");
+                b.cancel_review();
+            }
+            b.toggle(id, &targets);
+        }
+
+        // Marked as production later, or reconnected.
+        targets[0].production = true;
+        assert!(b.submit(&targets).is_none());
+        b.cancel_review();
+        targets[0] = target(9, false);
+        b.toggle(1, &targets);
+        b.toggle(9, &targets);
+        assert!(b.submit(&targets).is_none());
+        b.set_remember(true);
+        assert!(b.confirm(&targets).is_some());
+        assert!(b.submit(&targets).is_some());
+        b.ask_again();
+        assert!(b.submit(&targets).is_none());
+    }
+
+    #[test]
+    fn marking_terminals_replaces_the_single_one() {
+        let targets = [target(1, false), target(2, false), target(3, true)];
+        let ids = |send: Send| send.targets.iter().map(|t| t.id).collect::<Vec<_>>();
+        let mut b = Broadcast {
+            remembered: BTreeSet::from([1, 2]),
+            ..Default::default()
+        };
+        b.address(targets[0].clone());
+        assert_eq!(b.following(), Some(1));
+        paste(&mut b, "uptime");
+        assert_eq!(b.following(), None, "a written command keeps its terminal");
+        b.toggle(2, &targets);
+        assert_eq!(b.command(), "uptime");
+        assert_eq!(ids(b.submit(&targets).unwrap()), [2], "1 was not marked");
+        b.toggle(1, &targets);
+        assert_eq!(ids(b.submit(&targets).unwrap()), [1, 2]);
+
+        // Unmarking all of them does not bring the single one back.
+        b.toggle(1, &targets);
+        b.toggle(2, &targets);
+        assert!(b.submit(&targets).is_none());
+
+        b.address(targets[0].clone());
+        b.select_others(&targets);
+        assert_eq!(ids(b.submit(&targets).unwrap()), [1, 2]);
+        b.address(targets[1].clone());
+        assert_eq!(b.selected(), 0);
+        assert_eq!(ids(b.submit(&targets).unwrap()), [2]);
     }
 
     #[test]
@@ -1228,7 +1518,10 @@ mod tests {
     #[test]
     fn a_send_is_handed_to_the_history_once_unless_excluded() {
         let targets = [target(1, false), target(2, false)];
-        let mut b = Broadcast::default();
+        let mut b = Broadcast {
+            remembered: BTreeSet::from([1, 2]),
+            ..Default::default()
+        };
         b.toggle(1, &targets);
         b.toggle(2, &targets);
         paste(&mut b, "export TOKEN=x");

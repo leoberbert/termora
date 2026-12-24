@@ -299,7 +299,7 @@ workspaces-item = { $name } ({ $count })
 data-title = Import / export
 data-exported = Saved to { $path }
 sftp-terminal = SFTP terminal
-sftp-open = Files (SFTP)
+sftp-open = SFTP files
 sftp-connecting = Connecting…
 sftp-connection-closed = The SFTP connection closed. Open the session in a terminal once to accept the host key or type the password, or store it in the session.
 sftp-mkdir = New folder
@@ -319,28 +319,34 @@ sftp-done = done
 sftp-cancelled = cancelled
 sftp-clear = Clear finished
 broadcast-title = Broadcast
-broadcast-connected = { $count } connected
+broadcast-connected = { $count } available
 broadcast-selected = { $count } selected
 broadcast-search = Search terminals...
 broadcast-no-match = No terminal found
-broadcast-section-connected = CONNECTED TERMINALS
+broadcast-section-ssh = SSH TERMINALS
+broadcast-section-local = LOCAL TERMINALS
 broadcast-section-unavailable = UNAVAILABLE
 broadcast-target-details = { $address } · pane { $pane }, tab { $tab }
-broadcast-empty-title = No SSH terminal open
-broadcast-empty-body = Open SSH sessions in tabs or panes, then choose here which ones receive the command.
-broadcast-select-others = Select without PROD tag
-broadcast-select-others-short = + no PROD
-broadcast-select-others-tooltip = Selects connected terminals without the PROD tag. A missing tag does not make an environment safe.
+broadcast-empty-title = No terminal available
+broadcast-empty-body = Open terminals in tabs or panes, then choose here which ones receive the command.
+broadcast-select-others = Mark SSH without PROD
+broadcast-select-others-short = SSH, no PROD
+broadcast-select-others-tooltip = Selects connected SSH terminals without the PROD tag. Local ones are marked one by one. A missing tag does not mean the environment is safe.
 broadcast-clear = Clear
 broadcast-history = Sent commands
 broadcast-history-short = Sent
 broadcast-hide = Hide panel (keeps draft and destinations)
-broadcast-no-targets = No destination selected. Choose terminals in the side panel.
+broadcast-no-targets = No destination selected. Mark terminals in the side panel to send a command.
 broadcast-targets = { $count ->
     [one] 1 terminal selected
    *[other] { $count } terminals selected
 }
 broadcast-production-count = { $count } PROD
+broadcast-local-count = { $count } local
+broadcast-busy = A program is running: it will get the command
+broadcast-busy-title = Send while a program is running?
+broadcast-mixed-title = Send to this computer too?
+broadcast-mixed-warning = There are local terminals among the destinations: the command will run on this computer as well.
 broadcast-placeholder = Type a command...
 broadcast-hint = Ctrl+Enter to send
 broadcast-send-none = Send command
@@ -348,8 +354,8 @@ broadcast-send = { $count ->
     [one] Send to 1 terminal
    *[other] Send to { $count } terminals
 }
-broadcast-removed = No longer a destination, connection ended: { $names }
-broadcast-review-cancelled = Not sent: the connection to { $names } ended.
+broadcast-removed = No longer a destination, session ended: { $names }
+broadcast-review-cancelled = Not sent, session ended: { $names }. Nothing was sent.
 broadcast-review-changed = Not sent: the destinations changed during the review.
 broadcast-last = LAST COMMAND
 broadcast-total-queued = { $count } queued
@@ -366,6 +372,11 @@ broadcast-confirm-body = The command will be sent to { $count ->
 broadcast-confirm-targets = DESTINATIONS
 broadcast-confirm-note = Review the command and make sure every terminal is in the right context.
 broadcast-confirm = Confirm and send
+broadcast-ssh-title = Send command to SSH servers?
+broadcast-remember = Remember my decision for these terminals
+broadcast-remember-tooltip = Until Termora is closed. Production, reconnections and other terminals still ask for confirmation.
+broadcast-remembered = Sent without asking.
+broadcast-ask-again = Ask again
 broadcast-context = Make sure the selected terminals are ready to receive commands.
 broadcast-context-short = Terminals ready? · Ctrl+Enter sends
 broadcast-locate = Locate terminal
@@ -583,10 +594,11 @@ command-problem-control = The text contains control characters or tabs. Remove t
 command-problem-invisible = The text contains invisible characters that change how it reads. Remove them to continue.
 command-problem-long = The command exceeds the 4095 bytes of a terminal line.
 composer-single = Destination:
+composer-single-fixed = Fixed destination:
 composer-single-unavailable = { $name } is not available. Nothing will be sent.
 composer-local-terminal = Local terminal
 composer-use-broadcast = Use broadcast
-composer-use-broadcast-tooltip = Sends to the terminals selected in the Broadcast view
+composer-use-broadcast-tooltip = Sends to the terminals you mark in the side panel
 composer-replace-title = Replace the draft?
 composer-replace-body = The composer already has a command that was not sent. It will be replaced by:
 composer-replace-keep = Keep draft
@@ -604,7 +616,7 @@ commands-delete-folder-body = { $count ->
     [one] The folder “{ $name }” and 1 command inside it will be deleted. This cannot be undone.
    *[other] The folder “{ $name }” and { $count } commands inside it will be deleted. This cannot be undone.
 }
-composer-send = Send to this terminal
+composer-send = Send to { $name }
 composer-context = Make sure the terminal is ready to receive commands.
 composer-tab = Send command
 
