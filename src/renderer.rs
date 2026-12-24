@@ -4,33 +4,20 @@
 //!
 //! A graphics driver may drop the application's device, which iced does not
 //! recover from: the window freezes and the next menu or tooltip panics. The
-//! software renderer never opens the device. iced only takes the choice from
+//! software renderer never opens the device, but every frame costs far more, so
+//! it is off unless the user asks for it. iced only takes the choice from
 //! the environment, once, when the first window is created.
 
 use std::{
     collections::HashMap,
     env,
-    path::Path,
-    sync::{
-        LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const BACKEND: &str = "ICED_BACKEND";
 
 /// This process set [`BACKEND`]; it was not in the user's environment.
 static SET: AtomicBool = AtomicBool::new(false);
-
-/// The user's choice, or else on for the NVIDIA driver on Wayland: the only
-/// combination the failure was seen on.
-pub fn software(choice: Option<bool>) -> bool {
-    static AFFECTED: LazyLock<bool> = LazyLock::new(|| {
-        env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
-            && Path::new("/sys/module/nvidia").exists()
-    });
-    choice.unwrap_or_else(|| *AFFECTED)
-}
 
 /// Applies the preference. A backend chosen in the environment wins.
 ///

@@ -237,7 +237,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Override TERM for better compatibility
     unsafe {
         env::set_var("TERM", "xterm-256color");
-        renderer::select(renderer::software(config.software_rendering));
+        renderer::select(config.software_rendering);
     }
 
     // Set settings
@@ -3660,7 +3660,7 @@ impl App {
                 }
             }
             Message::SoftwareRendering(software) => {
-                config_set!(software_rendering, Some(software));
+                config_set!(software_rendering, software);
             }
             Message::UseBrightBold(use_bright_bold) => {
                 if use_bright_bold != self.config.use_bright_bold {

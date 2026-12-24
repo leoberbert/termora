@@ -358,7 +358,7 @@ O custo está no redesenho da janela, cerca de 110 ms de CPU por software e 28 m
 
 ## Desenhar sem a placa de vídeo (2026-12-24)
 
-Opção de Configurações → Avançado, ligada por padrão só em NVIDIA com Wayland. Niri em Wayland, RTX 3060, tela cheia em 1920×1080, uma medição de cada. Repouso em 12 s; "saída" é a CPU do Termora em `seq 300000`.
+Opção de Configurações → Avançado, desligada por padrão. Niri em Wayland, RTX 3060, tela cheia em 1920×1080, uma medição de cada. Repouso em 12 s; "saída" é a CPU do Termora em `seq 300000`.
 
 | Modo | Repouso | Saída |
 |---|---|---|
@@ -366,3 +366,12 @@ Opção de Configurações → Avançado, ligada por padrão só em NVIDIA com W
 | Sem a placa | 0,33% | 0,99 s |
 
 Em 1280×860, o RSS foi de 228 MiB com a placa e 54 MiB sem ela.
+
+Fluidez ao mover o ponteiro sobre a barra lateral, 3 s em tela cheia, uma rodada de cada:
+
+| Compilação | Placa (Vulkan) | Sem a placa |
+|---|---:|---:|
+| `--release` | 45 quadros/s, 19% de CPU | 18 quadros/s, 81% de CPU |
+| sem `--release` | 31 quadros/s, 71% de CPU | 0,7 quadro/s, 104% de CPU |
+
+Repouso e saída não mostram esse custo. Por isso a opção não vem ligada, nem em NVIDIA.

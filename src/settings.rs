@@ -821,7 +821,7 @@ impl App {
                     widget::settings::item::builder(fl!("settings-software-rendering"))
                         .description(fl!("settings-software-rendering-description"))
                         .control(access::toggler(
-                            crate::renderer::software(self.config.software_rendering),
+                            self.config.software_rendering,
                             Message::SoftwareRendering,
                         )),
                 )
