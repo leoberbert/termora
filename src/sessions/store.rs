@@ -616,6 +616,8 @@ pub struct ImportSummary {
     pub folder: String,
     pub imported: usize,
     pub skipped: Vec<String>,
+    /// Id each session of the plan got, if it was imported.
+    pub ids: Vec<Option<String>>,
 }
 
 /// Imports a plan into a new top-level folder named after `source`, in one
@@ -654,6 +656,7 @@ pub fn import_plan(
         folder: root_name,
         imported: 0,
         skipped: plan.skipped.clone(),
+        ids: vec![None; plan.sessions.len()],
     };
 
     fn folder_for(
@@ -680,7 +683,7 @@ pub fn import_plan(
             summary.skipped.push(format!("{}: {error}", path.join("/")));
         }
     }
-    for item in &plan.sessions {
+    for (index, item) in plan.sessions.iter().enumerate() {
         let folder = match folder_for(&tx, &mut folders, &item.folder) {
             Ok(id) => id,
             Err(error) => {
@@ -716,7 +719,7 @@ pub fn import_plan(
             name = format!("{} ({n})", draft.name);
             n += 1;
         }
-        insert_session(&tx, &SessionDraft { name, ..draft })?;
+        summary.ids[index] = Some(insert_session(&tx, &SessionDraft { name, ..draft })?);
         summary.imported += 1;
     }
     tx.commit()?;

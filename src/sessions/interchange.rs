@@ -3,24 +3,31 @@
 //! Import and export of the session catalog.
 //!
 //! Exports and backups never contain secrets: only the session settings.
-//! Importers read settings only; passwords found in foreign formats are
-//! ignored. Nothing imported is executed. Every import lands in a new folder,
+//! Passwords found in foreign formats are kept apart from the settings, closed
+//! as they were (see [`foreign_secrets`](super::foreign_secrets)). Nothing imported is executed. Every import lands in a new folder,
 //! so it cannot overwrite or rename existing sessions.
 
-use super::{Catalog, Protocol, SessionDraft};
-use crate::connections::ssh::{AuthMethod, SshTarget};
+use super::{Catalog, Protocol, SessionDraft, foreign_secrets::Found};
+use crate::connections::{
+    ssh::{AuthMethod, SshTarget},
+    ssh_config,
+};
 use crate::fl;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const FORMAT: &str = "termora-sessions";
 pub const VERSION: u32 = 1;
+/// How the description of a session imported from OpenSSH starts.
+pub const OPENSSH_ORIGIN: &str = "ssh_config: ";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImportedSession {
     /// Folder path below the import folder.
     pub folder: Vec<String>,
     pub draft: SessionDraft,
+    /// Never part of the draft, which goes to the database.
+    pub secret: Option<Found>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -163,6 +170,7 @@ pub fn parse_termora(text: &str) -> Result<ImportPlan, String> {
                 protocol,
                 tunnels: s.tunnels,
             },
+            secret: None,
         });
     }
     Ok(plan)
@@ -182,6 +190,7 @@ fn ssh_session(
             protocol: Protocol::Ssh(target),
             ..SessionDraft::default()
         },
+        secret: None,
     }
 }
 
@@ -199,7 +208,7 @@ pub fn parse_openssh(text: &str) -> ImportPlan {
             for alias in aliases.drain(..) {
                 let description = host_name
                     .as_ref()
-                    .map(|h| format!("ssh_config: {h}"))
+                    .map(|h| format!("{OPENSSH_ORIGIN}{h}"))
                     .unwrap_or_default();
                 plan.sessions.push(ssh_session(
                     &alias,
@@ -213,20 +222,8 @@ pub fn parse_openssh(text: &str) -> ImportPlan {
             }
             *host_name = None;
         };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
-            Some((k, v)) => (
-                k.to_ascii_lowercase(),
-                v.trim_start_matches(|c: char| c.is_whitespace() || c == '=')
-                    .trim(),
-            ),
-            None => continue,
-        };
-        match key.as_str() {
+    for (key, value) in text.lines().filter_map(ssh_config::directive) {
+        match key.to_ascii_lowercase().as_str() {
             "host" => {
                 flush(&mut aliases, &mut host_name, &mut plan);
                 for pattern in value.split_whitespace() {
@@ -253,7 +250,7 @@ pub fn parse_openssh(text: &str) -> ImportPlan {
     plan
 }
 
-/// Reads a Zash Terminal `sessions.json`. Stored passwords are ignored.
+/// Reads a Zash Terminal `sessions.json`.
 pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| fl!("import-not-zash"))?;
@@ -302,6 +299,11 @@ pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
                     host: string(s, "host"),
                     port,
                     user: string(s, "user"),
+                    auth: if string(s, "auth_type") == "password" {
+                        AuthMethod::Password
+                    } else {
+                        AuthMethod::Auto
+                    },
                     identity_file,
                     proxy_jump: string(s, "proxy_jump"),
                     ..SshTarget::default()
@@ -315,6 +317,16 @@ pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
                 continue;
             }
         };
+        let secret = matches!(
+            &protocol,
+            Protocol::Ssh(target) if target.auth == AuthMethod::Password
+        )
+        .then(|| match string(s, "auth_value") {
+            value if value.is_empty() => Some(Found::ZashKeyring),
+            value if value.starts_with("02:") => Found::password_v2(&value),
+            value => Some(Found::Plain(value.into())),
+        })
+        .flatten();
         let mut tunnels = Vec::new();
         for t in s
             .get("port_forwardings")
@@ -360,14 +372,16 @@ pub fn parse_zash(text: &str) -> Result<ImportPlan, String> {
                 tunnels: tunnels.join(", "),
                 ..SessionDraft::default()
             },
+            secret,
         });
     }
     Ok(plan)
 }
 
-/// Reads one SecureCRT session file (`S:"Hostname"=...`). Password fields are
-/// never read.
-fn parse_securecrt_file(text: &str) -> Result<SshTarget, String> {
+/// Reads one SecureCRT session file (`S:"Hostname"=...`). Its password,
+/// if any, stays closed.
+fn parse_securecrt_file(text: &str) -> Result<(SshTarget, Option<Found>), String> {
+    let mut secret = None;
     let mut target = SshTarget::default();
     let mut protocol = String::new();
     for line in text.lines() {
@@ -379,6 +393,7 @@ fn parse_securecrt_file(text: &str) -> Result<SshTarget, String> {
             "S:\"Hostname\"" => target.host = value.trim().to_string(),
             "S:\"Username\"" => target.user = value.trim().to_string(),
             "S:\"Protocol Name\"" => protocol = value.trim().to_string(),
+            "S:\"Password V2\"" => secret = Found::password_v2(value),
             "D:\"[SSH2] Port\"" => {
                 target.port = u16::from_str_radix(value.trim(), 16)
                     .ok()
@@ -393,7 +408,7 @@ fn parse_securecrt_file(text: &str) -> Result<SshTarget, String> {
     if target.host.is_empty() {
         return Err(fl!("import-no-host"));
     }
-    Ok(target)
+    Ok((target, secret))
 }
 
 /// Reads a SecureCRT `Sessions` directory; subdirectories become folders.
@@ -428,12 +443,10 @@ pub fn parse_securecrt(dir: &Path) -> Result<ImportPlan, String> {
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 match parse_securecrt_file(&text) {
-                    Ok(target) => plan.sessions.push(ssh_session(
-                        stem,
-                        folder.to_vec(),
-                        target,
-                        String::new(),
-                    )),
+                    Ok((target, secret)) => plan.sessions.push(ImportedSession {
+                        secret,
+                        ..ssh_session(stem, folder.to_vec(), target, String::new())
+                    }),
                     Err(reason) => plan.skipped.push(format!("{stem}: {reason}")),
                 }
             }
@@ -518,26 +531,35 @@ mod tests {
     }
 
     #[test]
-    fn zash_sessions_keep_folders_and_drop_passwords() {
+    fn zash_sessions_keep_folders_and_passwords_apart() {
         let plan = parse_zash(
             r#"{"folders":[{"path":"/Prod/Empty"}],"sessions":[
             {"name":"web","session_type":"ssh","host":"10.0.0.1","user":"root","port":22,
-             "auth_type":"password","auth_value":"SECRET","folder_path":"/Prod","favorite":true,
+             "auth_type":"password","auth_value":"hunter2","folder_path":"/Prod","favorite":true,
              "port_forwardings":[{"local_host":"localhost","local_port":8080,"remote_host":"","remote_port":80}]},
             {"name":"key","host":"h","port":2200,"auth_type":"key","auth_value":"/k/id"},
             {"name":"sh","session_type":"local","local_startup_command":"htop"},
             {"name":"tty","session_type":"serial"}]}"#,
         )
         .unwrap();
-        assert!(!format!("{plan:?}").contains("SECRET"));
+        assert!(!format!("{plan:?}").contains("hunter2"));
+        assert_eq!(
+            plan.sessions[0].secret,
+            Some(Found::Plain("hunter2".into()))
+        );
+        assert_eq!(plan.sessions[1].secret, None, "a key path is no password");
         assert_eq!(plan.sessions[0].folder, ["Prod"]);
         assert_eq!(
             plan.sessions[0].draft.tunnels,
             "L 127.0.0.1:8080:localhost:80"
         );
-        let Protocol::Ssh(key) = &plan.sessions[1].draft.protocol else {
-            panic!()
+        let ssh = |index: usize| match &plan.sessions[index].draft.protocol {
+            Protocol::Ssh(target) => target,
+            Protocol::Local => panic!(),
         };
+        assert_eq!(ssh(0).auth, AuthMethod::Password);
+        let key = ssh(1);
+        assert_eq!(key.auth, AuthMethod::Auto);
         assert_eq!(
             (key.port, key.identity_file.as_str()),
             (Some(2200), "/k/id")
@@ -547,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn securecrt_reads_hosts_and_folders_without_passwords() {
+    fn securecrt_reads_hosts_folders_and_closed_passwords() {
         let dir = std::env::temp_dir().join(format!("termora-crt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Prod/DB")).unwrap();
@@ -571,6 +593,10 @@ mod tests {
         assert_eq!(
             (t.host.as_str(), t.user.as_str(), t.port),
             ("10.1.1.1", "dba", Some(2222))
+        );
+        assert_eq!(
+            plan.sessions[0].secret,
+            Some(Found::Encrypted("abcdef".into()))
         );
         assert!(!format!("{plan:?}").contains("abcdef"));
         assert_eq!(plan.skipped.len(), 1);

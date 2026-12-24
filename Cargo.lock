@@ -6783,7 +6783,9 @@ dependencies = [
 name = "termora"
 version = "1.0.0-rc.1"
 dependencies = [
+ "aes",
  "alacritty_terminal",
+ "cbc",
  "clap_lex",
  "cosmic-files",
  "cosmic-text",
@@ -6807,6 +6809,7 @@ dependencies = [
  "secstr",
  "serde",
  "serde_json",
+ "sha2",
  "shlex",
  "thiserror 2.0.21",
  "tokio",

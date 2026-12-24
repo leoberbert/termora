@@ -596,6 +596,7 @@ pub enum Message {
     ShowPaneBorders(bool),
     UiDensity(Density),
     SyntaxTheme(ColorSchemeKind, usize),
+    ThemeColors(bool),
     SystemThemeChange,
     TabNewInheritWorkingDirectory(bool),
     TabActivate(segmented_button::Entity),
@@ -3099,6 +3100,13 @@ impl App {
             Message::InWindow(id, message) => {
                 let picker = self.dialog_opt.as_ref().map(|d| d.window_id());
                 let main = self.core.main_window_id();
+                if picker == Some(id) && matches!(*message, Message::CloseRequested) {
+                    // Closed by the compositor, which the picker does not
+                    // report: left open here, no other one could be shown.
+                    self.dialog_opt = None;
+                    self.sessions.forget_pick();
+                    return window::close(id);
+                }
                 let own = match *message {
                     Message::WindowSize(..) | Message::CloseRequested => main == Some(id),
                     _ => picker != Some(id),
@@ -3658,6 +3666,10 @@ impl App {
                 if show_pane_borders != self.config.show_pane_borders {
                     config_set!(show_pane_borders, show_pane_borders);
                 }
+            }
+            Message::ThemeColors(on) => {
+                config_set!(theme_colors, Some(on));
+                return self.update_config();
             }
             Message::SoftwareRendering(software) => {
                 config_set!(software_rendering, software);
@@ -5700,8 +5712,12 @@ impl App {
                         DialogKind::OpenFile
                     }
                 };
+                let mut settings = DialogSettings::new().kind(kind);
+                if let Some(folder) = self.sessions.start_folder(purpose) {
+                    settings = settings.path(folder);
+                }
                 let (dialog, command) = Dialog::new(
-                    DialogSettings::new().kind(kind),
+                    settings,
                     |msg| Message::DialogMessage(Box::new(msg)),
                     move |result| Message::SessionsDialogResult(purpose, result),
                 );

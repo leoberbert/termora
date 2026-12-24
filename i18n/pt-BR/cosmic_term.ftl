@@ -518,6 +518,22 @@ editor-tags = Tags
 editor-favorite = Adicionar aos favoritos
 editor-host-placeholder = nome, IP ou alias do ssh_config
 editor-openssh-default = padrão do OpenSSH
+editor-identity-placeholder = padrão do OpenSSH (~/.ssh)
+editor-openssh-decides = definido pelo OpenSSH ao conectar
+editor-inherited = Herdado do OpenSSH
+editor-overridden = Definido no Termora (no OpenSSH: { $value })
+editor-linked = SSH · vinculada ao OpenSSH
+editor-alias = Apelido em ~/.ssh/config
+editor-alias-server = Apelido em ~/.ssh/config · servidor { $server }
+editor-alias-missing = Este apelido não está mais em ~/.ssh/config: usuário, porta e chave que vinham de lá não serão usados.
+editor-openssh-others = Também vale para este servidor, de ~/.ssh/config: { $options }. O Termora não edita estas opções.
+editor-secret-saved = Salva no chaveiro
+editor-secret-show = Mostrar
+editor-secret-hide = Ocultar
+editor-secret-none = Nenhuma credencial salva
+editor-secret-removing = Será removida ao salvar
+editor-secret-add = Adicionar…
+editor-secret-undo = Desfazer
 editor-command-placeholder = shell padrão
 editor-directory-placeholder = diretório pessoal
 editor-jump-placeholder = usuário@host:porta, separados por vírgula
@@ -526,8 +542,7 @@ editor-tags-placeholder = separadas por vírgula
 editor-secret-any = Credencial de autenticação (senha ou passphrase da chave)
 editor-secret-password = Senha
 editor-secret-passphrase = Passphrase da chave privada
-editor-secret-keep = Manter a credencial salva
-editor-secret-replace = Substituir
+editor-secret-replace = Alterar…
 editor-secret-remove = Remover
 editor-secret-keyring = Guardada no chaveiro do sistema, nunca nos arquivos do Termora.
 ssh-close-terminal = Fechar terminal
@@ -812,6 +827,8 @@ settings-shortcuts-restore = Restaurar atalhos
 settings-shortcuts-restore-title = Restaurar todos os atalhos?
 settings-shortcuts-restore-body = Todas as combinações personalizadas voltam ao padrão. As demais preferências não mudam.
 settings-ssh-note = Endereço, autenticação e tempo de conexão são definidos em cada sessão. Os encaminhamentos são gerenciados na área Túneis.
+theme-colors = Usar as cores do tema
+theme-colors-description = O terminal acompanha o tema escolhido. Desligue para usar outro esquema de cores.
 settings-terminal-colors = Cores do terminal
 settings-transfers = Transferências
 settings-tunnel-timeout = Tempo adicional para iniciar túneis
@@ -905,14 +922,14 @@ paste-confirm-description = Mostra o texto antes. Sessões de produção sempre 
 data-help = Traga suas sessões de outro programa ou guarde uma cópia de segurança.
 data-import-from = Importar sessões
 data-export-title = Exportar
-data-openssh-about = Arquivo ~/.ssh/config
+data-openssh-about = Vincula ao ~/.ssh/config
 data-zash-about = Arquivo sessions.json
 data-securecrt-about = Pasta Sessions
 data-termora-source = Backup do Termora
 data-termora-about = Arquivo JSON
 data-export = Exportar backup
 data-export-about = Salva as sessões em um arquivo JSON
-data-no-passwords = Senhas nunca são importadas nem exportadas.
+data-no-passwords = Senhas do Zashterminal e do SecureCRT vão para o chaveiro do sistema. Nunca são exportadas.
 data-open-folder = Abrir pasta
 data-export-failed = Não foi possível salvar o backup.
 data-export-empty = Não há sessões para exportar.
@@ -953,6 +970,21 @@ import-skipped-title = { $count ->
    *[other] { $count } itens não podem ser importados
 }
 import-safe = Vão para uma pasta nova. As sessões existentes não mudam, e senhas não são importadas.
+import-safe-passwords = Vão para uma pasta nova. As sessões existentes não mudam, e as senhas ficam só no chaveiro do sistema.
+import-passwords = Importar também as senhas
+import-with-password = com senha
+import-passphrase = Frase-mestra do { $source }
+import-passphrase-wrong = Esta frase-mestra não abre as senhas. Corrija-a ou desmarque a importação das senhas. Nada foi importado.
+import-passwords-keeping = Guardando as senhas no chaveiro…
+import-passwords-kept = { $count ->
+    [one] { $count } senha guardada no chaveiro do sistema.
+   *[other] { $count } senhas guardadas no chaveiro do sistema.
+}
+import-passwords-left = { $count ->
+    [one] { $count } senha não foi guardada.
+   *[other] { $count } senhas não foram guardadas.
+}
+import-passwords-unread = Senhas que não puderam ser lidas: { $names }
 import-go = { $count ->
     [one] Importar { $count } sessão
    *[other] Importar { $count } sessões
@@ -973,7 +1005,7 @@ import-done-duplicates = { $count ->
     [one] { $count } que já existia ficou de fora.
    *[other] { $count } que já existiam ficaram de fora.
 }
-import-done-safe = Nenhuma sessão existente foi alterada. Senhas não foram importadas.
+import-done-safe = Nenhuma sessão existente foi alterada.
 import-reveal = Ver sessões importadas
 import-missing = Arquivo não encontrado: { $path }
 import-denied = Sem permissão para ler este arquivo.

@@ -5,8 +5,11 @@ use alacritty_terminal::{
 use hex_color::HexColor;
 use std::{collections::HashMap, fs};
 
-use crate::config::{
-    COSMIC_THEME_DARK, COSMIC_THEME_LIGHT, ColorScheme, ColorSchemeAnsi, ColorSchemeKind,
+use crate::{
+    config::{
+        COSMIC_THEME_DARK, COSMIC_THEME_LIGHT, ColorScheme, ColorSchemeAnsi, ColorSchemeKind,
+    },
+    design::{self, Palette},
 };
 
 fn auto_colors() -> Colors {
@@ -252,7 +255,109 @@ pub fn terminal_themes() -> HashMap<(String, ColorSchemeKind), Colors> {
         (COSMIC_THEME_LIGHT.to_string(), ColorSchemeKind::Light),
         cosmic_light(),
     );
+    for (palette, ansi) in &THEMED {
+        let kind = if palette.dark {
+            ColorSchemeKind::Dark
+        } else {
+            ColorSchemeKind::Light
+        };
+        themes.insert((palette.name.to_string(), kind), themed(palette, ansi));
+    }
     themes
+}
+
+/// Normal and bright ANSI colors, from black to white.
+type Ansi = [[u32; 8]; 2];
+
+/// Terminal colors of each interface theme, on that theme's background.
+const THEMED: [(Palette, Ansi); 5] = [
+    (
+        design::GRAPHITE,
+        [
+            [
+                0x2A2F3A, 0xE07A84, 0x8CC2A0, 0xD6B777, 0x7FA6DB, 0xB79AE0, 0x74BFCC, 0xC8CEDA,
+            ],
+            [
+                0x747D90, 0xF0959D, 0xA6D8B8, 0xE8CD93, 0x9DBEEA, 0xCCB4F0, 0x93D4DF, 0xF0F3F8,
+            ],
+        ],
+    ),
+    (
+        design::OBSIDIAN,
+        [
+            [
+                0x2B2B2B, 0xDB7F7F, 0x93BF93, 0xD1B878, 0x8FAFCF, 0xBE9CC9, 0x8ABFBF, 0xCCCCCC,
+            ],
+            [
+                0x7D7D7D, 0xEE9B9B, 0xAFD6AF, 0xE6D096, 0xABC8E4, 0xD4B6DE, 0xA6D6D6, 0xF2F2F2,
+            ],
+        ],
+    ),
+    (
+        design::NORDIC,
+        [
+            [
+                0x3B4252, 0xD8808A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xC49BBB, 0x88C0D0, 0xE5E9F0,
+            ],
+            [
+                0x7B88A1, 0xE79AA2, 0xB8D3A1, 0xF5DCA6, 0x9BBBDC, 0xD6B1CE, 0xA3D7E1, 0xF7F9FC,
+            ],
+        ],
+    ),
+    (
+        design::CARBON,
+        [
+            [
+                0x272D2E, 0xDC8080, 0x74C294, 0xD3B773, 0x7DABD0, 0xB99BD0, 0x66BFB0, 0xCAD3CE,
+            ],
+            [
+                0x75807C, 0xEF9C9C, 0x94D9AE, 0xE7CE92, 0x9CC4E4, 0xD0B5E4, 0x88D6C8, 0xEFF5F1,
+            ],
+        ],
+    ),
+    (
+        design::PAPER,
+        [
+            [
+                0x1F2329, 0xA32633, 0x1C6540, 0x705000, 0x28589C, 0x7F358C, 0x0D626E, 0xD3D7DE,
+            ],
+            [
+                0x5F6773, 0xBE2B39, 0x1A7747, 0x835D00, 0x2E68B8, 0x9841A8, 0x0B7280, 0xE8EAEE,
+            ],
+        ],
+    ),
+];
+
+fn themed(palette: &Palette, ansi: &Ansi) -> Colors {
+    /// How far dim text fades into the background.
+    const DIM: f32 = 0.3;
+    let color = |hex: u32| Rgb {
+        r: (hex >> 16) as u8,
+        g: (hex >> 8) as u8,
+        b: hex as u8,
+    };
+    let dim = |hex: u32| {
+        let c = design::mix(design::rgba(hex), design::rgba(palette.background), DIM);
+        let byte = |v: f32| (v * 255.0).round() as u8;
+        Rgb {
+            r: byte(c.red),
+            g: byte(c.green),
+            b: byte(c.blue),
+        }
+    };
+    let mut colors = auto_colors();
+    let [normal, bright] = ansi;
+    for (i, (normal, bright)) in normal.iter().zip(bright).enumerate() {
+        colors[NamedColor::Black as usize + i] = Some(color(*normal));
+        colors[NamedColor::BrightBlack as usize + i] = Some(color(*bright));
+        colors[NamedColor::DimBlack as usize + i] = Some(dim(*normal));
+    }
+    // The background is left out: it is the interface theme's own.
+    colors[NamedColor::Foreground] = Some(color(palette.text));
+    colors[NamedColor::Cursor] = Some(color(palette.text));
+    colors[NamedColor::BrightForeground] = Some(color(palette.text));
+    colors[NamedColor::DimForeground] = Some(dim(palette.text));
+    colors
 }
 
 // Helper function to export builtin themes to theme files
@@ -285,6 +390,33 @@ pub fn export() {
             Err(err) => {
                 log::error!("failed to esport {path:?}: {err}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_colors_are_readable_on_their_background() {
+        for (palette, ansi) in &THEMED {
+            let colors = themed(palette, ansi);
+            let ratio = |index: usize| {
+                let c = colors[index].unwrap();
+                let hex = u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b);
+                design::contrast(design::rgba(hex), design::rgba(palette.background))
+            };
+            let name = palette.name;
+            for i in 1..=6 {
+                assert!(ratio(i) >= 4.5, "{name} {i}: {}", ratio(i));
+                assert!(ratio(8 + i) >= 4.5, "{name} bright {i}: {}", ratio(8 + i));
+                let dim = ratio(NamedColor::DimBlack as usize + i);
+                assert!(dim >= 3.0, "{name} dim {i}: {dim}");
+            }
+            // Comments, hints and suggestions.
+            assert!(ratio(8) >= 3.5, "{name} bright black: {}", ratio(8));
+            assert!(ratio(NamedColor::Foreground as usize) >= 7.0, "{name} text");
         }
     }
 }

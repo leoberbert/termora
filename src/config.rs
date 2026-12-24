@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use crate::{fl, localize::LANGUAGE_SORTER, shortcuts::Shortcuts};
+use crate::{design, fl, localize::LANGUAGE_SORTER, shortcuts::Shortcuts};
 
 pub const CONFIG_VERSION: u64 = 1;
 pub const COSMIC_THEME_DARK: &str = "COSMIC Dark";
@@ -49,12 +49,22 @@ impl AppTheme {
                 t
             }
             Self::System => theme::system_preference(),
-            Self::Graphite => crate::design::GRAPHITE.theme(),
-            Self::Obsidian => crate::design::OBSIDIAN.theme(),
-            Self::Nordic => crate::design::NORDIC.theme(),
-            Self::Carbon => crate::design::CARBON.theme(),
-            Self::Paper => crate::design::PAPER.theme(),
+            Self::Graphite | Self::Obsidian | Self::Nordic | Self::Carbon | Self::Paper => {
+                self.palette().unwrap_or(&design::NORDIC).theme()
+            }
         }
+    }
+
+    /// Tokens of Termora's own themes; `None` for the desktop's.
+    pub fn palette(&self) -> Option<&'static design::Palette> {
+        Some(match self {
+            Self::Graphite => &design::GRAPHITE,
+            Self::Obsidian => &design::OBSIDIAN,
+            Self::Nordic => &design::NORDIC,
+            Self::Carbon => &design::CARBON,
+            Self::Paper => &design::PAPER,
+            Self::Dark | Self::Light | Self::System => return None,
+        })
     }
 
     /// Order of the settings list (after "match desktop", dark and light).
@@ -263,6 +273,9 @@ pub struct Config {
     pub use_bright_bold: bool,
     pub syntax_theme_dark: String,
     pub syntax_theme_light: String,
+    /// See [`Config::uses_theme_colors`].
+    #[serde(default)]
+    pub theme_colors: Option<bool>,
     pub focus_follow_mouse: bool,
     #[serde(default)]
     pub tab_new_inherit_working_directory: bool,
@@ -421,6 +434,7 @@ impl Default for Config {
             show_pane_borders: false,
             syntax_theme_dark: COSMIC_THEME_DARK.to_string(),
             syntax_theme_light: COSMIC_THEME_LIGHT.to_string(),
+            theme_colors: None,
             use_bright_bold: false,
             default_profile: None,
             shortcuts_custom: Shortcuts::default(),
@@ -460,6 +474,7 @@ impl Config {
             show_headerbar,
             syntax_theme_dark,
             syntax_theme_light,
+            theme_colors,
             font_name,
             font_size,
             font_weight,
@@ -486,6 +501,7 @@ impl Config {
             show_headerbar,
             syntax_theme_dark,
             syntax_theme_light,
+            theme_colors,
             font_name,
             font_size,
             font_weight,
@@ -615,23 +631,39 @@ impl Config {
         profile_names
     }
 
+    /// Terminals follow the interface theme. Until the user decides, only a
+    /// color scheme they had already picked says otherwise.
+    pub fn uses_theme_colors(&self) -> bool {
+        self.theme_colors.unwrap_or(
+            self.syntax_theme_dark == COSMIC_THEME_DARK
+                && self.syntax_theme_light == COSMIC_THEME_LIGHT,
+        )
+    }
+
     // Get current syntax theme based on dark mode
     pub fn syntax_theme(
         &self,
         color_scheme_kind: ColorSchemeKind,
         profile_id_opt: Option<ProfileId>,
     ) -> (String, ColorSchemeKind) {
-        let theme_name = match profile_id_opt.and_then(|profile_id| self.profiles.get(&profile_id))
-        {
-            Some(profile) => match color_scheme_kind {
-                ColorSchemeKind::Dark => profile.syntax_theme_dark.clone(),
-                ColorSchemeKind::Light => profile.syntax_theme_light.clone(),
-            },
-            None => match color_scheme_kind {
-                ColorSchemeKind::Dark => self.syntax_theme_dark.clone(),
-                ColorSchemeKind::Light => self.syntax_theme_light.clone(),
-            },
+        let profile = profile_id_opt.and_then(|profile_id| self.profiles.get(&profile_id));
+        let (own, standard) = match color_scheme_kind {
+            ColorSchemeKind::Dark => (
+                profile.map_or(&self.syntax_theme_dark, |p| &p.syntax_theme_dark),
+                COSMIC_THEME_DARK,
+            ),
+            ColorSchemeKind::Light => (
+                profile.map_or(&self.syntax_theme_light, |p| &p.syntax_theme_light),
+                COSMIC_THEME_LIGHT,
+            ),
         };
+        // A scheme chosen in a profile wins over the interface theme.
+        let theme_name = if self.uses_theme_colors() && (profile.is_none() || own == standard) {
+            self.app_theme.palette().map_or(standard, |p| p.name)
+        } else {
+            own
+        }
+        .to_string();
         (theme_name, color_scheme_kind)
     }
 
@@ -662,6 +694,33 @@ mod tests {
     #[test]
     fn the_light_style_is_light_on_every_desktop() {
         assert!(!AppTheme::Light.theme().cosmic().is_dark);
+    }
+
+    #[test]
+    fn terminal_colors_follow_the_theme_unless_a_scheme_was_chosen() {
+        let dark = |config: &Config, profile| config.syntax_theme(ColorSchemeKind::Dark, profile).0;
+        let mut config = Config::default();
+        assert_eq!(dark(&config, None), "Nordic");
+        config.app_theme = AppTheme::Dark;
+        assert_eq!(dark(&config, None), COSMIC_THEME_DARK);
+        config.app_theme = AppTheme::Carbon;
+        // Profiles follow too, except the ones with a scheme of their own.
+        let own = Profile {
+            syntax_theme_dark: "Mine".into(),
+            ..Profile::default()
+        };
+        config.profiles.insert(ProfileId(1), Profile::default());
+        config.profiles.insert(ProfileId(2), own);
+        assert_eq!(dark(&config, Some(ProfileId(1))), "Carbon");
+        assert_eq!(dark(&config, Some(ProfileId(2))), "Mine");
+        // Updating keeps a scheme picked before this setting existed.
+        config.syntax_theme_dark = "Mine".into();
+        assert_eq!(dark(&config, None), "Mine");
+        config.theme_colors = Some(true);
+        assert_eq!(dark(&config, None), "Carbon");
+        config.theme_colors = Some(false);
+        assert_eq!(dark(&config, None), "Mine");
+        assert_eq!(dark(&config, Some(ProfileId(1))), COSMIC_THEME_DARK);
     }
 
     #[test]

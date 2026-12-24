@@ -2,8 +2,8 @@
 
 //! Termora's interface themes, built on libcosmic's theme builder.
 //!
-//! A theme only styles the interface (surfaces, text, accent, states, radii).
-//! Terminal colors stay with the ANSI color scheme chosen separately.
+//! A theme styles the interface (surfaces, text, accent, states, radii). Its
+//! ANSI colors live in `terminal_theme`, which the user may replace.
 
 use cosmic::cosmic_theme::{
     Component, Container, CornerRadii, Density, ThemeBuilder,
@@ -105,7 +105,7 @@ fn rgb(hex: u32) -> Srgb {
     )
 }
 
-fn rgba(hex: u32) -> Srgba {
+pub(crate) fn rgba(hex: u32) -> Srgba {
     let c = rgb(hex);
     Srgba::new(c.red, c.green, c.blue, 1.0)
 }
@@ -130,7 +130,7 @@ const FILLED_STEPS: [f32; 2] = [5.0, 10.0];
 const TEXT_BUTTON_CONTRAST: f32 = 4.7;
 
 /// `amount` of `b` over `a`, in sRGB.
-fn mix(a: Srgba, b: Srgba, amount: f32) -> Srgba {
+pub(crate) fn mix(a: Srgba, b: Srgba, amount: f32) -> Srgba {
     let channel = |a: f32, b: f32| ((a + (b - a) * amount) * 255.0).round() / 255.0;
     Srgba::new(
         channel(a.red, b.red),
@@ -158,7 +158,7 @@ fn luminance(c: Srgba) -> f32 {
 }
 
 /// WCAG contrast ratio between two opaque colors.
-fn contrast(a: Srgba, b: Srgba) -> f32 {
+pub(crate) fn contrast(a: Srgba, b: Srgba) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }

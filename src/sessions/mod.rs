@@ -12,6 +12,7 @@ use std::{
     path::PathBuf,
 };
 
+mod foreign_secrets;
 mod import_view;
 pub mod interchange;
 pub mod panel;

@@ -375,3 +375,13 @@ Fluidez ao mover o ponteiro sobre a barra lateral, 3 s em tela cheia, uma rodada
 | sem `--release` | 31 quadros/s, 71% de CPU | 0,7 quadro/s, 104% de CPU |
 
 Repouso e saída não mostram esse custo. Por isso a opção não vem ligada, nem em NVIDIA.
+
+## Origem dos campos no editor e cores por tema (2026-12-24)
+
+Niri em Wayland, RTX 3060, `--release`, 1280×860, duas rodadas; repouso em 12 s e CPU do Termora em `seq 300000`.
+
+| Repouso | Saída | RSS |
+|---:|---:|---:|
+| 0,04% / 0,04% | 0,52 s / 0,59 s | 230 / 230 MiB |
+
+Antes: 0,00%, 0,77 s (em tela cheia) e 228 MiB. O `~/.ssh/config` só é lido ao abrir o editor, fora da interface. Encerramento e tempo até a janela não foram medidos nesta etapa.

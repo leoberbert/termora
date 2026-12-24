@@ -92,11 +92,19 @@ mod imp {
 
     pub async fn store(session: String, label: String, secret: SecUtf8) -> Result<(), Error> {
         let ss = connect().await?;
-        unlocked(&ss)
-            .await?
+        create(&unlocked(&ss).await?, &session, &label, &secret).await
+    }
+
+    async fn create(
+        collection: &Collection<'_>,
+        session: &str,
+        label: &str,
+        secret: &SecUtf8,
+    ) -> Result<(), Error> {
+        collection
             .create_item(
                 &format!("{APP_NAME} SSH - {label}"),
-                attributes(&session),
+                attributes(session),
                 secret.unsecure().as_bytes(),
                 true,
                 "text/plain",
@@ -105,10 +113,49 @@ mod imp {
         Ok(())
     }
 
+    /// Stores many at once, asking to unlock only once. How many of them, in
+    /// order, are there; the first failure ends it.
+    pub async fn store_all(items: &[(String, String, SecUtf8)]) -> (usize, Option<Error>) {
+        let mut stored = 0;
+        let result = async {
+            let ss = connect().await?;
+            let collection = unlocked(&ss).await?;
+            for (session, label, secret) in items {
+                create(&collection, session, label, secret).await?;
+                stored += 1;
+            }
+            Ok(())
+        }
+        .await;
+        (stored, result.err())
+    }
+
     pub async fn load(session: String) -> Result<Option<SecUtf8>, Error> {
         let ss = connect().await?;
         let collection = unlocked(&ss).await?;
-        let items = collection.search_items(attributes(&session)).await?;
+        first(&collection, attributes(&session)).await
+    }
+
+    /// Passwords Zashterminal keeps under these session names.
+    pub async fn load_zash(names: Vec<String>) -> Result<Vec<Option<SecUtf8>>, Error> {
+        let ss = connect().await?;
+        let collection = unlocked(&ss).await?;
+        let mut found = Vec::with_capacity(names.len());
+        for name in &names {
+            let attributes = HashMap::from([
+                ("xdg:schema", "org.leoberbert.zashterminal.Password"),
+                ("session_name", name.as_str()),
+            ]);
+            found.push(first(&collection, attributes).await?);
+        }
+        Ok(found)
+    }
+
+    async fn first(
+        collection: &Collection<'_>,
+        attributes: HashMap<&str, &str>,
+    ) -> Result<Option<SecUtf8>, Error> {
+        let items = collection.search_items(attributes).await?;
         let Some(item) = items.first() else {
             return Ok(None);
         };
@@ -142,7 +189,15 @@ mod imp {
         Err(Error::Unavailable)
     }
 
+    pub async fn store_all(_items: &[(String, String, SecUtf8)]) -> (usize, Option<Error>) {
+        (0, Some(Error::Unavailable))
+    }
+
     pub async fn load(_session: String) -> Result<Option<SecUtf8>, Error> {
+        Err(Error::Unavailable)
+    }
+
+    pub async fn load_zash(_names: Vec<String>) -> Result<Vec<Option<SecUtf8>>, Error> {
         Err(Error::Unavailable)
     }
 
@@ -156,7 +211,7 @@ pub const AVAILABLE: bool = cfg!(feature = "password_manager");
 
 #[cfg(feature = "password_manager")]
 pub use imp::{connect, unlocked};
-pub use imp::{delete, load, store};
+pub use imp::{delete, load, load_zash, store, store_all};
 
 #[cfg(all(test, feature = "password_manager"))]
 mod tests {

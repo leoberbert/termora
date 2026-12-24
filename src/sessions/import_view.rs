@@ -5,11 +5,13 @@
 
 use super::{
     Catalog, Protocol,
+    foreign_secrets::Found,
     interchange::{ImportPlan, ImportedSession},
     store::{self, ImportSummary},
 };
 use crate::{
     access::{Kind, access},
+    connections::credentials,
     design, fl,
 };
 use cosmic::{
@@ -17,6 +19,7 @@ use cosmic::{
     iced::{Alignment, Length},
     widget,
 };
+use secstr::SecUtf8;
 use std::collections::HashSet;
 
 /// Rows drawn at once; the search reaches the others.
@@ -29,14 +32,34 @@ pub enum ImportMessage {
     /// Every session the search shows.
     ToggleShown(bool),
     ShowSkipped(bool),
+    /// Whether the passwords come too.
+    Passwords(bool),
+    /// What opens them in the program they come from.
+    Passphrase(SecUtf8),
+    ShowPassphrase,
     Confirm,
-    Written(Result<ImportSummary, String>),
+    Written(Result<Box<Written>, String>),
+    /// The keyring took the first ones; the others and why they are left.
+    Kept(usize, Vec<Secret>, Option<String>),
+    RetryPasswords,
     /// Not written: the sessions changed meanwhile, as this shows.
     Changed(Box<Review>),
     /// Goes to the folder that was created.
     Reveal,
     /// The search field took the focus.
     Focus,
+}
+
+/// A password on its way to the keyring: session id, its name and the secret.
+pub type Secret = (String, String, SecUtf8);
+
+/// Sessions that are in the database now.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub summary: ImportSummary,
+    pub secrets: Vec<Secret>,
+    /// Sessions whose password could not be read where it came from.
+    pub unread: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +81,11 @@ pub struct Review {
     skipped: Vec<String>,
     filter: String,
     show_skipped: bool,
+    passwords: bool,
+    /// Some passwords need the passphrase.
+    locked: bool,
+    passphrase: SecUtf8,
+    passphrase_visible: bool,
     pub writing: bool,
     pub error: Option<String>,
 }
@@ -65,6 +93,12 @@ pub struct Review {
 #[derive(Clone, Debug)]
 pub struct Outcome {
     pub summary: ImportSummary,
+    /// Passwords the keyring has.
+    kept: usize,
+    /// Passwords it does not have yet; asked for while there is no error.
+    secrets: Vec<Secret>,
+    error: Option<String>,
+    unread: Vec<String>,
     duplicates: usize,
     show_skipped: bool,
 }
@@ -109,6 +143,9 @@ impl Review {
             match store::check_import(&session) {
                 Ok(draft) => {
                     session.draft = draft;
+                    if !credentials::AVAILABLE {
+                        session.secret = None;
+                    }
                     items.push(Item {
                         session,
                         duplicate: false,
@@ -118,9 +155,16 @@ impl Review {
                 Err(error) => skipped.push(format!("{}: {error}", session.draft.name)),
             }
         }
+        let locked = items
+            .iter()
+            .any(|item| item.session.secret.as_ref().is_some_and(Found::is_locked));
         Self {
             source,
             origin,
+            passwords: true,
+            locked,
+            passphrase: SecUtf8::from(""),
+            passphrase_visible: false,
             items,
             folders: plan.folders,
             skipped,
@@ -185,6 +229,15 @@ impl Review {
                 }
             }
             ImportMessage::ShowSkipped(on) => self.show_skipped = *on,
+            ImportMessage::Passwords(on) => {
+                self.passwords = *on;
+                self.error = None;
+            }
+            ImportMessage::Passphrase(text) => {
+                self.passphrase = text.clone();
+                self.error = None;
+            }
+            ImportMessage::ShowPassphrase => self.passphrase_visible = !self.passphrase_visible,
             _ => {}
         }
     }
@@ -196,7 +249,10 @@ impl Review {
             .items
             .iter()
             .filter(|item| item.selected)
-            .map(|item| item.session.clone())
+            .map(|item| ImportedSession {
+                secret: item.session.secret.clone().filter(|_| self.passwords),
+                ..item.session.clone()
+            })
             .collect();
         let all = sessions.len() == self.items.len();
         (!sessions.is_empty()).then(|| ImportPlan {
@@ -210,9 +266,21 @@ impl Review {
         })
     }
 
-    pub fn outcome(&self, summary: ImportSummary) -> Outcome {
+    pub fn passphrase(&self) -> SecUtf8 {
+        self.passphrase.clone()
+    }
+
+    fn has_passwords(&self) -> bool {
+        self.items.iter().any(|item| item.session.secret.is_some())
+    }
+
+    pub fn outcome(&self, written: Written) -> Outcome {
         Outcome {
-            summary,
+            summary: written.summary,
+            kept: 0,
+            secrets: written.secrets,
+            error: None,
+            unread: written.unread,
             duplicates: self
                 .items
                 .iter()
@@ -301,12 +369,46 @@ impl Review {
             if self.error.is_some() {
                 around += 60.0;
             }
+            if self.has_passwords() {
+                around += 34.0;
+                if self.locked && self.passwords {
+                    around += 68.0;
+                }
+            }
             control = control.push(
                 widget::scrollable(list.padding([0, 14, 0, 0]))
                     .height(Length::Fixed((max_height - around).clamp(60.0, 340.0))),
             );
         }
         control = control.push_maybe(skipped_view(&self.skipped, self.show_skipped));
+        if self.has_passwords() {
+            control = control.push(access(
+                widget::checkbox(self.passwords)
+                    .label(fl!("import-passwords"))
+                    .on_toggle(ImportMessage::Passwords),
+                Kind::Click,
+            ));
+            if self.locked && self.passwords {
+                control = control.push(
+                    widget::column::with_capacity(2)
+                        .push(widget::text::caption(fl!(
+                            "import-passphrase",
+                            source = self.source.as_str()
+                        )))
+                        .push(
+                            widget::secure_input(
+                                "",
+                                self.passphrase.unsecure(),
+                                Some(ImportMessage::ShowPassphrase),
+                                !self.passphrase_visible,
+                            )
+                            .on_input(|text| ImportMessage::Passphrase(text.into()))
+                            .on_focus(ImportMessage::Focus),
+                        )
+                        .spacing(4),
+                );
+            }
+        }
         if let Some(error) = &self.error {
             control = control.push(
                 widget::text::body(error.clone())
@@ -314,7 +416,11 @@ impl Review {
             );
         }
         if !self.items.is_empty() {
-            control = control.push(caption(fl!("import-safe")));
+            control = control.push(caption(if self.has_passwords() {
+                fl!("import-safe-passwords")
+            } else {
+                fl!("import-safe")
+            }));
         }
         control.into()
     }
@@ -349,7 +455,12 @@ impl Review {
         let address = Some(address(&item.session))
             .filter(|address| *address != item.session.draft.name)
             .unwrap_or_else(|| item.session.draft.description.clone());
-        let details = [address, folder]
+        // Whether the keyring has one is only known after asking it.
+        let password = match &item.session.secret {
+            Some(Found::Encrypted(_) | Found::Plain(_)) => fl!("import-with-password"),
+            _ => String::new(),
+        };
+        let details = [address, folder, password]
             .into_iter()
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
@@ -394,6 +505,64 @@ impl Outcome {
         self.show_skipped = on;
     }
 
+    /// Passwords to hand to the keyring, again or for the first time.
+    pub fn take_secrets(&mut self) -> Vec<Secret> {
+        self.error = None;
+        self.secrets.clone()
+    }
+
+    pub fn kept(&mut self, count: usize, left: Vec<Secret>, error: Option<String>) {
+        self.kept += count;
+        self.secrets = left;
+        self.error = error;
+    }
+
+    fn passwords_view(&self) -> Option<Element<'_, ImportMessage>> {
+        /// Names shown before the rest is only counted.
+        const NAMES: usize = 5;
+        let mut column = widget::column::with_capacity(4).spacing(10);
+        let lines = usize::from(self.kept > 0)
+            + usize::from(!self.secrets.is_empty())
+            + usize::from(!self.unread.is_empty());
+        if lines == 0 {
+            return None;
+        }
+        if self.kept > 0 {
+            column = column.push(widget::text::body(fl!(
+                "import-passwords-kept",
+                count = self.kept
+            )));
+        }
+        let warning = |text| {
+            widget::text::body(text).class(cosmic::theme::Text::Color(design::warning_text()))
+        };
+        match &self.error {
+            Some(error) => {
+                column = column
+                    .push(warning(format!(
+                        "{} {error}",
+                        fl!("import-passwords-left", count = self.secrets.len())
+                    )))
+                    .push(
+                        widget::button::standard(fl!("keyring-retry"))
+                            .on_press(ImportMessage::RetryPasswords),
+                    );
+            }
+            None if !self.secrets.is_empty() => {
+                column = column.push(widget::text::body(fl!("import-passwords-keeping")));
+            }
+            None => {}
+        }
+        if !self.unread.is_empty() {
+            let mut names = self.unread[..self.unread.len().min(NAMES)].join(", ");
+            if self.unread.len() > NAMES {
+                names.push_str(&format!(" +{}", self.unread.len() - NAMES));
+            }
+            column = column.push(warning(fl!("import-passwords-unread", names = names)));
+        }
+        Some(column.into())
+    }
+
     pub fn view(&self) -> Element<'_, ImportMessage> {
         let muted = design::secondary_text();
         let mut column = widget::column::with_capacity(6)
@@ -406,6 +575,7 @@ impl Outcome {
                 folder = self.summary.folder.as_str()
             )))
             .spacing(10);
+        column = column.push_maybe(self.passwords_view());
         if self.duplicates > 0 {
             column = column.push(widget::text::body(fl!(
                 "import-done-duplicates",
@@ -492,6 +662,7 @@ mod tests {
                 }),
                 ..SessionDraft::default()
             },
+            secret: None,
         }
     }
 
@@ -545,6 +716,23 @@ mod tests {
         assert!(!r.compare(&having("web", "10.0.0.1")));
         let all = r.chosen().unwrap();
         assert_eq!((all.sessions.len(), all.folders.len()), (3, 1));
+    }
+
+    #[test]
+    fn passwords_come_along_only_when_asked_for() {
+        let mut with = found("web", "10.0.0.1");
+        with.secret = Some(Found::Plain("hunter2".into()));
+        let mut r = review(vec![with, found("db", "b")]);
+        assert!(r.has_passwords() && !format!("{r:?}").contains("hunter2"));
+        let secrets = |r: &Review| -> Vec<bool> {
+            let sessions = r.chosen().unwrap().sessions;
+            sessions.iter().map(|s| s.secret.is_some()).collect()
+        };
+        assert_eq!(secrets(&r), [true, false]);
+        r.update(&ImportMessage::Passwords(false));
+        assert_eq!(secrets(&r), [false, false]);
+        // The password is no part of what makes a session known.
+        assert!(r.compare(&having("web", "10.0.0.1")));
     }
 
     #[test]

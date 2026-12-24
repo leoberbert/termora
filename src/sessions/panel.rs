@@ -2,7 +2,8 @@
 
 //! Sidebar with the session tree: state, update logic and view.
 
-use super::import_view::{ImportMessage, Outcome, Review};
+use super::foreign_secrets;
+use super::import_view::{ImportMessage, Outcome, Review, Secret, Written};
 use super::{
     Catalog, HistoryEntry, LaunchSpec, Protocol, Row, Session, SessionDraft, interchange,
     sftp_view::{SftpMessage, SftpRequest, SftpView},
@@ -14,6 +15,7 @@ use crate::{
     connections::{
         credentials,
         ssh::{AuthMethod, Client, SshTarget},
+        ssh_config::{self, Inherited, Value},
         tunnels::{self, Kind, Tunnel},
     },
     fl, row_actions,
@@ -65,13 +67,28 @@ impl Field {
         match self {
             Self::Host => fl!("editor-host-placeholder"),
             Self::Port => "22".into(),
-            Self::User | Self::IdentityFile => fl!("editor-openssh-default"),
+            Self::User => fl!("editor-openssh-default"),
+            Self::IdentityFile => fl!("editor-identity-placeholder"),
             Self::Command => fl!("editor-command-placeholder"),
             Self::Directory => fl!("editor-directory-placeholder"),
             Self::ProxyJump => fl!("editor-jump-placeholder"),
             Self::Keepalive | Self::Timeout => fl!("editor-optional"),
             Self::Tags => fl!("editor-tags-placeholder"),
             Self::Name | Self::Description => String::new(),
+        }
+    }
+
+    /// What `~/.ssh/config` gives this field when it is left empty. The host
+    /// itself is always the session's own.
+    fn inherited(self, from: &Inherited) -> &Value {
+        match self {
+            Self::User => &from.user,
+            Self::Port => &from.port,
+            Self::IdentityFile => &from.identity_file,
+            Self::ProxyJump => &from.proxy_jump,
+            Self::Keepalive => &from.keepalive,
+            Self::Timeout => &from.connect_timeout,
+            _ => &Value::Unset,
         }
     }
 
@@ -253,6 +270,9 @@ pub enum SessionsMessage {
     Secret(SecUtf8),
     ToggleSecretVisible,
     SecretChoice(SecretAction),
+    /// Shows or hides the stored secret of the session being edited.
+    ShowSecret(bool),
+    SecretRead(String, Result<Option<SecUtf8>, credentials::Error>),
     Save,
     Cancel,
     Duplicate(String),
@@ -313,6 +333,8 @@ pub enum SessionsMessage {
     OpenWorkspace(String),
     DeleteWorkspace(String),
     ImportOpenSsh,
+    /// `~/.ssh/config`, for the session being edited.
+    SshConfigRead(Option<ssh_config::Config>),
     EditorPage(Page),
     DiscardChanges,
     KeepEditing,
@@ -504,6 +526,7 @@ impl View {
 }
 
 const TREE_ID: &str = "sessions-tree";
+const SECRET_ID: &str = "sessions-field-secret";
 
 #[derive(Clone, Debug)]
 struct Editor {
@@ -541,6 +564,13 @@ struct Editor {
     has_secret: bool,
     /// What happens to a stored secret; never inferred from an empty field.
     secret_action: SecretAction,
+    stored_secret: StoredSecret,
+    /// `~/.ssh/config`, once read; `None` too if it could not be.
+    ssh_config: Option<ssh_config::Config>,
+    /// What it gives the current host.
+    inherited: Inherited,
+    /// Imported from an alias, which should still be in the file.
+    imported_alias: Option<String>,
     parents: Vec<Option<String>>,
     parent_labels: Vec<String>,
     parent: usize,
@@ -552,6 +582,58 @@ struct Editor {
     confirm_discard: bool,
     /// Save is running (the keyring may be waiting for the user to unlock it).
     saving: bool,
+}
+
+impl Editor {
+    fn find_inherited(&mut self) {
+        self.inherited = self
+            .ssh_config
+            .as_ref()
+            .map(|config| config.inherited(self.host.trim()))
+            .unwrap_or_default();
+    }
+
+    /// Folders a key is likely in, best first: the one of the key in use,
+    /// then OpenSSH's.
+    fn key_folders(&self, home: &std::path::Path) -> Vec<PathBuf> {
+        let own = self.identity_file.trim();
+        let keys: Vec<&str> = if own.is_empty() {
+            let inherited = self.inherited.identity_file.known().unwrap_or_default();
+            inherited.split(", ").collect()
+        } else {
+            vec![own]
+        };
+        let mut folders: Vec<PathBuf> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let path = match key.strip_prefix("~/").or_else(|| key.strip_prefix("%d/")) {
+                    Some(rest) => home.join(rest),
+                    None => PathBuf::from(key),
+                };
+                let folder = path.parent()?;
+                folder.is_absolute().then(|| folder.to_path_buf())
+            })
+            .collect();
+        folders.push(home.join(".ssh"));
+        folders
+    }
+
+    /// The alias this session was imported from is gone from the file.
+    fn alias_missing(&self) -> bool {
+        self.imported_alias.as_deref() == Some(self.host.trim())
+            && !self.inherited.alias
+            && self.ssh_config.as_ref().is_some_and(|c| !c.is_partial())
+    }
+}
+
+/// The stored secret, which only leaves the keyring when asked to be seen.
+#[derive(Clone, Debug, Default)]
+enum StoredSecret {
+    #[default]
+    Hidden,
+    Asking,
+    Shown(SecUtf8),
+    Failed(String),
 }
 
 /// Explicit choice for a session that already has a keyring secret.
@@ -1375,6 +1457,21 @@ impl SessionsPanel {
         self.mutate(move |c| store::record_history(c, &entry))
     }
 
+    /// Where the file picker starts, when what is asked for has a usual place.
+    pub fn start_folder(&self, purpose: Purpose) -> Option<PathBuf> {
+        let home = std::env::home_dir()?;
+        let folders = match (purpose, &self.mode) {
+            (Purpose::IdentityFile, Mode::Editing(editor)) => editor.key_folders(&home),
+            (Purpose::ImportZash, _) => vec![
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map_or_else(|| home.join(".config"), PathBuf::from)
+                    .join("zashterminal"),
+            ],
+            _ => return None,
+        };
+        folders.into_iter().find(|folder| folder.is_dir())
+    }
+
     pub fn save_workspace(
         &mut self,
         name: String,
@@ -1410,6 +1507,33 @@ impl SessionsPanel {
         })
     }
 
+    /// Hands imported passwords to the keyring and marks their sessions.
+    fn keep_secrets(&mut self, mut secrets: Vec<Secret>) -> Task<cosmic::Action<Message>> {
+        if secrets.is_empty() {
+            return Task::none();
+        }
+        let store = self.store().clone();
+        cosmic::task::future(async move {
+            let (mut stored, error) = credentials::store_all(&secrets).await;
+            let mut error = error.map(|e| e.to_string());
+            let ids: Vec<String> = secrets[..stored].iter().map(|s| s.0.clone()).collect();
+            let marked = store.run(move |c| {
+                ids.iter()
+                    .try_for_each(|id| store::set_credential(c, id, true))
+            });
+            if let Err(e) = marked.await {
+                // Unmarked, they would not be used: all of them again.
+                stored = 0;
+                error = Some(e.to_string());
+            }
+            to_app(SessionsMessage::Import(ImportMessage::Kept(
+                stored,
+                secrets.split_off(stored),
+                error,
+            )))
+        })
+    }
+
     fn update_import(&mut self, message: ImportMessage) -> Task<cosmic::Action<Message>> {
         match (&mut self.mode, message) {
             (Mode::Importing(review), ImportMessage::Confirm) => {
@@ -1419,18 +1543,37 @@ impl SessionsPanel {
                 review.writing = true;
                 review.error = None;
                 let mut check = review.clone();
-                let work = self.store().run(move |c| {
-                    // Another window may have changed the sessions.
-                    if check.compare(&store::load_catalog(c)?) {
-                        check.writing = false;
-                        check.error = Some(fl!("import-changed"));
-                        return Ok(Err(check));
-                    }
-                    store::import_plan(c, &check.source, &plan).map(Ok)
-                });
+                let store = self.store().clone();
                 cosmic::task::future(async move {
+                    // Before anything is written: a wrong passphrase only
+                    // needs to be typed again.
+                    let opened = foreign_secrets::open(&plan.sessions, &check.passphrase()).await;
+                    if opened.wrong_passphrase {
+                        check.writing = false;
+                        check.error = Some(fl!("import-passphrase-wrong"));
+                        return to_app(SessionsMessage::Import(ImportMessage::Changed(check)));
+                    }
+                    let work = store.run(move |c| {
+                        // Another window may have changed the sessions.
+                        if check.compare(&store::load_catalog(c)?) {
+                            check.writing = false;
+                            check.error = Some(fl!("import-changed"));
+                            return Ok(Err(check));
+                        }
+                        let summary = store::import_plan(c, &check.source, &plan)?;
+                        let secrets = (summary.ids.iter().zip(opened.secrets).zip(plan.sessions))
+                            .filter_map(|((id, secret), session)| {
+                                Some((id.clone()?, session.draft.name, secret?))
+                            })
+                            .collect();
+                        Ok(Ok(Box::new(Written {
+                            summary,
+                            secrets,
+                            unread: opened.unread,
+                        })))
+                    });
                     to_app(SessionsMessage::Import(match work.await {
-                        Ok(Ok(summary)) => ImportMessage::Written(Ok(summary)),
+                        Ok(Ok(written)) => ImportMessage::Written(Ok(written)),
                         Ok(Err(review)) => ImportMessage::Changed(review),
                         Err(error) => ImportMessage::Written(Err(error.to_string())),
                     }))
@@ -1443,9 +1586,11 @@ impl SessionsPanel {
             (Mode::Importing(review), ImportMessage::Written(result)) => {
                 review.writing = false;
                 match result {
-                    Ok(summary) => {
-                        let outcome = review.outcome(summary);
-                        self.mode = Mode::Imported(Box::new(outcome));
+                    Ok(written) => {
+                        let mut outcome = Box::new(review.outcome(*written));
+                        let secrets = outcome.take_secrets();
+                        self.mode = Mode::Imported(outcome);
+                        return Task::batch([self.reload(), self.keep_secrets(secrets)]);
                     }
                     // One transaction: it was undone as a whole.
                     Err(error) => {
@@ -1454,8 +1599,16 @@ impl SessionsPanel {
                 }
                 self.reload()
             }
+            (Mode::Imported(outcome), ImportMessage::Kept(count, left, error)) => {
+                outcome.kept(count, left, error);
+                self.reload()
+            }
+            (Mode::Imported(outcome), ImportMessage::RetryPasswords) => {
+                let secrets = outcome.take_secrets();
+                self.keep_secrets(secrets)
+            }
             // The dialog was closed; the sessions are there all the same.
-            (_, ImportMessage::Written(_)) => self.reload(),
+            (_, ImportMessage::Written(_) | ImportMessage::Kept(..)) => self.reload(),
             (Mode::Importing(review), message) => {
                 review.update(&message);
                 Task::none()
@@ -1731,11 +1884,11 @@ impl SessionsPanel {
             }
             SessionsMessage::EditTunnels(id) => {
                 self.tunnel_pick = false;
-                self.start_editor(Some(id), false, None);
+                let task = self.start_editor(Some(id), false, None);
                 if let Mode::Editing(editor) = &mut self.mode {
                     editor.page = Page::Tunnels;
                 }
-                Task::none()
+                task
             }
             SessionsMessage::CopyText(text) => cosmic::iced::clipboard::write(text),
             SessionsMessage::TunnelAdd => {
@@ -2182,20 +2335,15 @@ impl SessionsPanel {
                     .collect();
                 return self.open_specs(sessions);
             }
-            SessionsMessage::NewSession(folder) => {
-                self.start_editor(None, false, folder);
-                Task::none()
-            }
-            SessionsMessage::NewFolder(parent) => {
-                self.start_editor(None, true, parent);
-                Task::none()
-            }
-            SessionsMessage::EditSession(id) => {
-                self.start_editor(Some(id), false, None);
-                Task::none()
-            }
-            SessionsMessage::EditFolder(id) => {
-                self.start_editor(Some(id), true, None);
+            SessionsMessage::NewSession(folder) => self.start_editor(None, false, folder),
+            SessionsMessage::NewFolder(parent) => self.start_editor(None, true, parent),
+            SessionsMessage::EditSession(id) => self.start_editor(Some(id), false, None),
+            SessionsMessage::EditFolder(id) => self.start_editor(Some(id), true, None),
+            SessionsMessage::SshConfigRead(config) => {
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.ssh_config = config;
+                    editor.find_inherited();
+                }
                 Task::none()
             }
             SessionsMessage::Field(field, value) => {
@@ -2207,7 +2355,10 @@ impl SessionsPanel {
                         Field::Command => editor.command = value,
                         Field::Directory => editor.directory = value,
                         Field::Tags => editor.tags = value,
-                        Field::Host => editor.host = value,
+                        Field::Host => {
+                            editor.host = value;
+                            editor.find_inherited();
+                        }
                         Field::Port => editor.port = value,
                         Field::User => editor.user = value,
                         Field::IdentityFile => editor.identity_file = value,
@@ -2270,9 +2421,14 @@ impl SessionsPanel {
                 if let Mode::Editing(editor) = &mut self.mode {
                     editor.dirty = true;
                     editor.secret_action = action;
-                    if action != SecretAction::Replace {
-                        editor.secret = SecUtf8::from("");
+                    editor.stored_secret = StoredSecret::Hidden;
+                    if action == SecretAction::Replace {
+                        return (
+                            widget::text_input::focus(widget::Id::new(SECRET_ID)),
+                            Vec::new(),
+                        );
                     }
+                    editor.secret = SecUtf8::from("");
                 }
                 Task::none()
             }
@@ -2297,6 +2453,37 @@ impl SessionsPanel {
             SessionsMessage::EditorPage(page) => {
                 if let Mode::Editing(editor) = &mut self.mode {
                     editor.page = page;
+                    editor.stored_secret = StoredSecret::Hidden;
+                }
+                Task::none()
+            }
+            SessionsMessage::ShowSecret(show) => {
+                let Mode::Editing(editor) = &mut self.mode else {
+                    return (Task::none(), Vec::new());
+                };
+                editor.stored_secret = StoredSecret::Hidden;
+                match editor.id.clone().filter(|_| show && editor.has_secret) {
+                    Some(id) => {
+                        editor.stored_secret = StoredSecret::Asking;
+                        cosmic::task::future(async move {
+                            let secret = credentials::load(id.clone()).await;
+                            to_app(SessionsMessage::SecretRead(id, secret))
+                        })
+                    }
+                    None => Task::none(),
+                }
+            }
+            SessionsMessage::SecretRead(id, secret) => {
+                // Only while this very session still waits for it.
+                if let Mode::Editing(editor) = &mut self.mode
+                    && editor.id.as_ref() == Some(&id)
+                    && matches!(editor.stored_secret, StoredSecret::Asking)
+                {
+                    editor.stored_secret = match secret {
+                        Ok(Some(secret)) => StoredSecret::Shown(secret),
+                        Ok(None) => StoredSecret::Failed(credentials::Error::NotFound.to_string()),
+                        Err(error) => StoredSecret::Failed(error.to_string()),
+                    };
                 }
                 Task::none()
             }
@@ -2356,7 +2543,12 @@ impl SessionsPanel {
         (task, Vec::new())
     }
 
-    fn start_editor(&mut self, id: Option<String>, is_folder: bool, parent: Option<String>) {
+    fn start_editor(
+        &mut self,
+        id: Option<String>,
+        is_folder: bool,
+        parent: Option<String>,
+    ) -> Task<cosmic::Action<Message>> {
         let session = id
             .as_deref()
             .and_then(|id| self.catalog.session(id))
@@ -2366,7 +2558,7 @@ impl SessionsPanel {
             .and_then(|id| self.catalog.folder(id))
             .cloned();
         if id.is_some() && session.is_none() && folder.is_none() {
-            return;
+            return Task::none();
         }
         // A folder cannot become a child of itself or of its descendants.
         let excluded = match (&folder, is_folder) {
@@ -2422,6 +2614,10 @@ impl SessionsPanel {
             secret_visible: false,
             has_secret: false,
             secret_action: SecretAction::Keep,
+            stored_secret: StoredSecret::Hidden,
+            ssh_config: None,
+            inherited: Inherited::default(),
+            imported_alias: None,
             parents,
             parent_labels,
             parent: selected,
@@ -2447,6 +2643,10 @@ impl SessionsPanel {
             editor.ssh = false;
             if let Protocol::Ssh(t) = s.protocol {
                 editor.ssh = true;
+                editor.imported_alias = editor
+                    .description
+                    .starts_with(interchange::OPENSSH_ORIGIN)
+                    .then(|| t.host.clone());
                 editor.host = t.host;
                 editor.port = t.port.map(|p| p.to_string()).unwrap_or_default();
                 editor.user = t.user;
@@ -2461,6 +2661,23 @@ impl SessionsPanel {
             }
         }
         self.mode = Mode::Editing(Box::new(editor));
+        if is_folder {
+            return Task::none();
+        }
+        let (done, config) = cosmic::iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let text = std::env::home_dir()
+                .map(|home| std::fs::read_to_string(home.join(".ssh/config")))
+                .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()));
+            let _ = done.send(match text {
+                Ok(text) => Some(ssh_config::Config::parse(&text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Default::default()),
+                Err(_) => None,
+            });
+        });
+        cosmic::task::future(async move {
+            to_app(SessionsMessage::SshConfigRead(config.await.ok().flatten()))
+        })
     }
 
     fn save(&mut self) -> Task<cosmic::Action<Message>> {
@@ -2468,6 +2685,7 @@ impl SessionsPanel {
             return Task::none();
         };
         editor.error = None;
+        editor.stored_secret = StoredSecret::Hidden;
         let parent = editor.parents.get(editor.parent).cloned().flatten();
         let id = editor.id.clone();
         let name = editor.name.clone();
@@ -3991,15 +4209,39 @@ impl SessionsPanel {
             (false, false) => fl!("sessions-create-session"),
             (false, true) => fl!("sessions-edit-session"),
         };
+        let hint = |text: String| {
+            widget::text::caption(text).class(cosmic::theme::Text::Color(muted_color()))
+        };
+        let from = &editor.inherited;
         let field = |label: String, value: &'a str, field: Field| -> Element<'a, SessionsMessage> {
-            widget::column::with_capacity(2)
+            // An empty field shows what the connection will really use.
+            let (placeholder, origin) = match field.inherited(from) {
+                Value::Unset => (field.placeholder(), None),
+                Value::Unknown => (fl!("editor-openssh-decides"), None),
+                Value::Known(theirs) if value.trim().is_empty() => {
+                    (theirs.clone(), Some(fl!("editor-inherited")))
+                }
+                Value::Known(theirs) => (
+                    theirs.clone(),
+                    Some(fl!("editor-overridden", value = theirs.as_str())),
+                ),
+            };
+            let origin = match (field, &from.host_name) {
+                (Field::Host, Value::Known(server)) => {
+                    Some(fl!("editor-alias-server", server = server.as_str()))
+                }
+                (Field::Host, _) if from.alias => Some(fl!("editor-alias")),
+                _ => origin,
+            };
+            widget::column::with_capacity(3)
                 .push(widget::text::caption(label))
                 .push(
-                    widget::text_input(field.placeholder(), value)
+                    widget::text_input(placeholder, value)
                         .on_input(move |v| SessionsMessage::Field(field, v))
                         .id(field.id())
                         .on_focus(SessionsMessage::InputFocus),
                 )
+                .push_maybe(origin.map(hint))
                 .spacing(4)
                 .width(Length::Fill)
                 .into()
@@ -4059,11 +4301,14 @@ impl SessionsPanel {
                                         &editor.port,
                                         Field::Port,
                                     ))
-                                    .width(Length::Fixed(120.0)),
+                                    .width(Length::Fixed(140.0)),
                                 )
                                 .spacing(spacing.space_s)
                                 .into(),
                         );
+                        if editor.alias_missing() {
+                            rows.push(widget::text::caption(fl!("editor-alias-missing")).into());
+                        }
                         rows.push(field(fl!("editor-user"), &editor.user, Field::User));
                     } else {
                         rows.push(field(
@@ -4090,21 +4335,19 @@ impl SessionsPanel {
                         editor.auth,
                         SessionsMessage::AuthChoice,
                     ));
-                    rows.push(
-                        widget::row::with_capacity(2)
-                            .push(field(
-                                fl!("editor-identity-file"),
-                                &editor.identity_file,
-                                Field::IdentityFile,
-                            ))
-                            .push(
-                                widget::button::standard(fl!("editor-browse"))
-                                    .on_press(SessionsMessage::PickFile(Purpose::IdentityFile)),
-                            )
-                            .spacing(spacing.space_xs)
-                            .align_y(Alignment::End)
-                            .into(),
-                    );
+                    // A key plays no part when only the password is offered.
+                    if AuthMethod::ALL.get(editor.auth) != Some(&AuthMethod::Password) {
+                        rows.push(field(
+                            fl!("editor-identity-file"),
+                            &editor.identity_file,
+                            Field::IdentityFile,
+                        ));
+                        rows.push(
+                            widget::button::standard(fl!("editor-browse"))
+                                .on_press(SessionsMessage::PickFile(Purpose::IdentityFile))
+                                .into(),
+                        );
+                    }
                     if credentials::AVAILABLE {
                         // One stored secret: its label follows the method so it
                         // never looks like two independent credentials.
@@ -4113,37 +4356,81 @@ impl SessionsPanel {
                             Some(AuthMethod::PublicKey) => fl!("editor-secret-passphrase"),
                             _ => fl!("editor-secret-any"),
                         };
-                        let mut secret = widget::column::with_capacity(4)
+                        let mut secret = widget::column::with_capacity(5)
                             .push(widget::text::caption(label))
                             .spacing(6);
-                        if editor.has_secret {
-                            for (action, text) in [
-                                (SecretAction::Keep, fl!("editor-secret-keep")),
-                                (SecretAction::Replace, fl!("editor-secret-replace")),
-                                (SecretAction::Remove, fl!("editor-secret-remove")),
-                            ] {
-                                secret = secret.push(access(
-                                    widget::radio(
-                                        widget::text::body(text),
-                                        action,
-                                        Some(editor.secret_action),
-                                        SessionsMessage::SecretChoice,
-                                    ),
-                                    Control::Click,
-                                ));
+                        let (state, actions) = match (editor.secret_action, editor.has_secret) {
+                            (SecretAction::Replace, _) => {
+                                (None, vec![(SecretAction::Keep, fl!("cancel"))])
                             }
-                        }
-                        if !editor.has_secret || editor.secret_action == SecretAction::Replace {
-                            secret = secret.push(
+                            (SecretAction::Remove, _) => (
+                                Some(fl!("editor-secret-removing")),
+                                vec![(SecretAction::Keep, fl!("editor-secret-undo"))],
+                            ),
+                            (SecretAction::Keep, true) => (
+                                Some(fl!("editor-secret-saved")),
+                                vec![
+                                    (SecretAction::Replace, fl!("editor-secret-replace")),
+                                    (SecretAction::Remove, fl!("editor-secret-remove")),
+                                ],
+                            ),
+                            (SecretAction::Keep, false) => (
+                                Some(fl!("editor-secret-none")),
+                                vec![(SecretAction::Replace, fl!("editor-secret-add"))],
+                            ),
+                        };
+                        let mut row = widget::row::with_capacity(4)
+                            .spacing(spacing.space_xs)
+                            .align_y(Alignment::Center);
+                        row = match state {
+                            Some(text) => row.push(widget::text::body(text).width(Length::Fill)),
+                            None => row.push(
                                 widget::secure_input(
                                     "",
                                     editor.secret.unsecure(),
                                     Some(SessionsMessage::ToggleSecretVisible),
                                     !editor.secret_visible,
                                 )
+                                .id(widget::Id::new(SECRET_ID))
                                 .on_input(|v| SessionsMessage::Secret(SecUtf8::from(v))),
+                            ),
+                        };
+                        if editor.has_secret && editor.secret_action == SecretAction::Keep {
+                            let shown = !matches!(
+                                editor.stored_secret,
+                                StoredSecret::Hidden | StoredSecret::Failed(_)
+                            );
+                            row = row.push(
+                                widget::button::standard(if shown {
+                                    fl!("editor-secret-hide")
+                                } else {
+                                    fl!("editor-secret-show")
+                                })
+                                .on_press(SessionsMessage::ShowSecret(!shown)),
                             );
                         }
+                        for (action, text) in actions {
+                            row = row.push(
+                                widget::button::standard(text)
+                                    .on_press(SessionsMessage::SecretChoice(action)),
+                            );
+                        }
+                        secret = secret.push(row);
+                        secret = secret.push_maybe(match &editor.stored_secret {
+                            StoredSecret::Hidden => None,
+                            StoredSecret::Asking => {
+                                Some(widget::text::body(fl!("keyring-waiting")))
+                            }
+                            StoredSecret::Shown(secret) => Some(
+                                widget::text::monotext(secret.unsecure())
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::Glyph),
+                            ),
+                            StoredSecret::Failed(error) => {
+                                Some(widget::text::body(error.as_str()).class(
+                                    cosmic::theme::Text::Color(crate::design::warning_text()),
+                                ))
+                            }
+                        });
                         secret = secret.push(
                             widget::text::caption(fl!("editor-secret-keyring"))
                                 .class(cosmic::theme::Text::Color(muted_color())),
@@ -4174,6 +4461,15 @@ impl SessionsPanel {
                             .spacing(spacing.space_s)
                             .into(),
                     );
+                    if !from.others.is_empty() {
+                        rows.push(
+                            hint(fl!(
+                                "editor-openssh-others",
+                                options = from.others.join(", ")
+                            ))
+                            .into(),
+                        );
+                    }
                 }
                 Page::Tunnels => rows.extend(match &editor.tunnel_form {
                     Some(form) => tunnel_form_view(form, &form_others(editor, form)),
@@ -4200,7 +4496,7 @@ impl SessionsPanel {
             .padding(cosmic::iced::Padding::ZERO.right(spacing.space_s));
         // Dialog chrome (title, identity, actions, padding) takes about
         // 230 px; 24 more keep a margin from the window edges.
-        let body_height = (max_height - 254.0).clamp(160.0, 460.0);
+        let body_height = (max_height - 254.0).clamp(160.0, 500.0);
         let mut content = widget::column::with_capacity(2).spacing(spacing.space_s);
         if let Some(error) = &editor.error {
             content = content.push(
@@ -4254,7 +4550,9 @@ impl SessionsPanel {
                 );
             }
             identity = identity.push(
-                widget::text::caption(if editor.ssh {
+                widget::text::caption(if editor.ssh && editor.inherited.alias {
+                    fl!("editor-linked")
+                } else if editor.ssh {
                     fl!("editor-protocol-ssh")
                 } else {
                     fl!("editor-protocol-local")
@@ -5097,9 +5395,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stored_secret_is_only_shown_to_the_editor_that_asked() {
+        let mut panel = panel();
+        let _ = panel.start_editor(Some("s1".into()), false, None);
+        let editor = |panel: &mut SessionsPanel| match &mut panel.mode {
+            Mode::Editing(editor) => editor.as_ref().clone(),
+            _ => unreachable!(),
+        };
+        let answer = |id: &str| SessionsMessage::SecretRead(id.into(), Ok(Some("hunter2".into())));
+        // Nobody asked.
+        let _ = panel.update(answer("s1"));
+        assert!(matches!(
+            editor(&mut panel).stored_secret,
+            StoredSecret::Hidden
+        ));
+        if let Mode::Editing(editor) = &mut panel.mode {
+            editor.has_secret = true;
+        }
+        let _ = panel.update(SessionsMessage::ShowSecret(true));
+        let _ = panel.update(answer("another"));
+        assert!(matches!(
+            editor(&mut panel).stored_secret,
+            StoredSecret::Asking
+        ));
+        let _ = panel.update(answer("s1"));
+        let shown = editor(&mut panel);
+        assert!(matches!(shown.stored_secret, StoredSecret::Shown(_)));
+        assert!(!format!("{shown:?}").contains("hunter2"));
+        assert!(!shown.dirty, "looking changes nothing");
+        // Leaving the page hides it.
+        let _ = panel.update(SessionsMessage::EditorPage(Page::General));
+        assert!(matches!(
+            editor(&mut panel).stored_secret,
+            StoredSecret::Hidden
+        ));
+    }
+
+    #[test]
+    fn the_key_picker_starts_where_the_key_in_use_is() {
+        let mut panel = panel();
+        let _ = panel.start_editor(Some("s1".into()), false, None);
+        let Mode::Editing(editor) = &mut panel.mode else {
+            unreachable!()
+        };
+        let mut first = |own: &str, inherited: Value| {
+            editor.identity_file = own.into();
+            editor.inherited.identity_file = inherited;
+            editor.key_folders("/home/u".as_ref()).remove(0)
+        };
+        let inherited = Value::Known("~/OCI/server.key, /srv/b".into());
+        assert_eq!(first("", Value::Unset), PathBuf::from("/home/u/.ssh"));
+        assert_eq!(first("", Value::Unknown), PathBuf::from("/home/u/.ssh"));
+        assert_eq!(first("", inherited.clone()), PathBuf::from("/home/u/OCI"));
+        assert_eq!(first("/srv/keys/a", inherited), PathBuf::from("/srv/keys"));
+        assert_eq!(first("a.key", Value::Unset), PathBuf::from("/home/u/.ssh"));
+    }
+
+    #[test]
     fn a_background_write_leaves_the_open_editor_alone() {
         let mut panel = panel();
-        panel.start_editor(Some("s1".into()), false, None);
+        let _ = panel.start_editor(Some("s1".into()), false, None);
         let _ = panel.update(SessionsMessage::Mutated(Ok(())));
         assert!(matches!(panel.mode, Mode::Editing(_)));
         // Nor does the answer to an earlier editor close this one.

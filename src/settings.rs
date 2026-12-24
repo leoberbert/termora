@@ -257,7 +257,34 @@ impl App {
             .iter()
             .position(|name| name == &self.config.syntax_theme_light);
         let kind = self.config.color_scheme_kind(self.core.system_theme());
-        vec![
+        let themed = self.config.uses_theme_colors();
+        let mut colors = widget::settings::section()
+            .title(fl!("settings-terminal-colors"))
+            .add(
+                widget::settings::item::builder(fl!("theme-colors"))
+                    .description(fl!("theme-colors-description"))
+                    .control(access::toggler(themed, Message::ThemeColors)),
+            );
+        // Only what has an effect: the desktop may switch between both.
+        let both = self.config.app_theme == AppTheme::System;
+        if !themed && (both || kind == ColorSchemeKind::Dark) {
+            colors = colors.add(widget::settings::item::builder(fl!("syntax-dark")).control(
+                access::dropdown(&self.theme_names_dark, dark, Length::Shrink, |index| {
+                    Message::SyntaxTheme(ColorSchemeKind::Dark, index)
+                }),
+            ));
+        }
+        if !themed && (both || kind == ColorSchemeKind::Light) {
+            colors = colors.add(
+                widget::settings::item::builder(fl!("syntax-light")).control(access::dropdown(
+                    &self.theme_names_light,
+                    light,
+                    Length::Shrink,
+                    |index| Message::SyntaxTheme(ColorSchemeKind::Light, index),
+                )),
+            );
+        }
+        let mut page = vec![
             widget::settings::section()
                 .title(fl!("settings-interface"))
                 .add(
@@ -304,30 +331,15 @@ impl App {
                         )),
                 )
                 .into(),
-            widget::settings::section()
-                .title(fl!("settings-terminal-colors"))
-                .add(
-                    widget::settings::item::builder(fl!("syntax-dark")).control(access::dropdown(
-                        &self.theme_names_dark,
-                        dark,
-                        Length::Shrink,
-                        |index| Message::SyntaxTheme(ColorSchemeKind::Dark, index),
-                    )),
-                )
-                .add(
-                    widget::settings::item::builder(fl!("syntax-light")).control(access::dropdown(
-                        &self.theme_names_light,
-                        light,
-                        Length::Shrink,
-                        |index| Message::SyntaxTheme(ColorSchemeKind::Light, index),
-                    )),
-                )
-                .into(),
-            open_page(
+            colors.into(),
+        ];
+        if !themed {
+            page.push(open_page(
                 fl!("settings-manage-schemes"),
                 ContextPage::ColorSchemes(kind),
-            ),
-        ]
+            ));
+        }
+        page
     }
 
     fn terminal_page(&self) -> Vec<Element<'_, Message>> {

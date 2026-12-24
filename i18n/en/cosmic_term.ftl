@@ -483,6 +483,22 @@ editor-tags = Tags
 editor-favorite = Add to favorites
 editor-host-placeholder = name, IP or ssh_config alias
 editor-openssh-default = OpenSSH default
+editor-identity-placeholder = OpenSSH default (~/.ssh)
+editor-openssh-decides = set by OpenSSH when connecting
+editor-inherited = Inherited from OpenSSH
+editor-overridden = Set in Termora (in OpenSSH: { $value })
+editor-linked = SSH · linked to OpenSSH
+editor-alias = Alias in ~/.ssh/config
+editor-alias-server = Alias in ~/.ssh/config · server { $server }
+editor-alias-missing = This alias is no longer in ~/.ssh/config: the user, port and key that came from it will not be used.
+editor-openssh-others = Also applies to this server, from ~/.ssh/config: { $options }. Termora does not edit these options.
+editor-secret-saved = Saved in the keyring
+editor-secret-show = Show
+editor-secret-hide = Hide
+editor-secret-none = No saved credential
+editor-secret-removing = Will be removed when saved
+editor-secret-add = Add…
+editor-secret-undo = Undo
 editor-command-placeholder = default shell
 editor-directory-placeholder = home directory
 editor-jump-placeholder = user@host:port, separated by commas
@@ -491,9 +507,8 @@ editor-tags-placeholder = separated by commas
 editor-secret-any = Authentication credential (password or key passphrase)
 editor-secret-password = Password
 editor-secret-passphrase = Private key passphrase
-editor-secret-keep = Keep the saved credential
-editor-secret-replace = Replace it
-editor-secret-remove = Remove it
+editor-secret-replace = Change…
+editor-secret-remove = Remove
 editor-secret-keyring = Stored in the system keyring, never in Termora's files.
 ssh-close-terminal = Close terminal
 editor-saving = Saving…
@@ -772,6 +787,8 @@ settings-shortcuts-restore = Restore shortcuts
 settings-shortcuts-restore-title = Restore all shortcuts?
 settings-shortcuts-restore-body = Every customized key combination goes back to its default. Other preferences do not change.
 settings-ssh-note = Address, authentication and connect timeout belong to each session. Forwards are managed in the Tunnels view.
+theme-colors = Use the theme colors
+theme-colors-description = The terminal follows the chosen theme. Turn off to use another color scheme.
 settings-terminal-colors = Terminal colors
 settings-transfers = Transfers
 settings-tunnel-timeout = Extra time to start tunnels
@@ -865,14 +882,14 @@ paste-confirm-description = Shows the text first. Production sessions always ask
 data-help = Bring your sessions from another program, or keep a backup.
 data-import-from = Import sessions
 data-export-title = Export
-data-openssh-about = The ~/.ssh/config file
+data-openssh-about = Links to ~/.ssh/config
 data-zash-about = The sessions.json file
 data-securecrt-about = The Sessions folder
 data-termora-source = Termora backup
 data-termora-about = A JSON file
 data-export = Export backup
 data-export-about = Saves the sessions to a JSON file
-data-no-passwords = Passwords are never imported or exported.
+data-no-passwords = Passwords from Zashterminal and SecureCRT go to the system keyring. They are never exported.
 data-open-folder = Open folder
 data-export-failed = The backup could not be saved.
 data-export-empty = There are no sessions to export.
@@ -913,6 +930,21 @@ import-skipped-title = { $count ->
    *[other] { $count } items cannot be imported
 }
 import-safe = They go to a new folder. Existing sessions are not changed, and passwords are not imported.
+import-safe-passwords = They go to a new folder. Existing sessions are not changed, and passwords are only kept in the system keyring.
+import-passwords = Import the passwords too
+import-with-password = with password
+import-passphrase = { $source } passphrase
+import-passphrase-wrong = This passphrase does not open the passwords. Correct it or uncheck the passwords. Nothing was imported.
+import-passwords-keeping = Saving the passwords in the keyring…
+import-passwords-kept = { $count ->
+    [one] { $count } password saved in the system keyring.
+   *[other] { $count } passwords saved in the system keyring.
+}
+import-passwords-left = { $count ->
+    [one] { $count } password was not saved.
+   *[other] { $count } passwords were not saved.
+}
+import-passwords-unread = Passwords that could not be read: { $names }
 import-go = { $count ->
     [one] Import { $count } session
    *[other] Import { $count } sessions
@@ -933,7 +965,7 @@ import-done-duplicates = { $count ->
     [one] { $count } that already existed was left out.
    *[other] { $count } that already existed were left out.
 }
-import-done-safe = No existing session was changed. Passwords were not imported.
+import-done-safe = No existing session was changed.
 import-reveal = Show imported sessions
 import-missing = File not found: { $path }
 import-denied = No permission to read this file.
