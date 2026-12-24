@@ -76,6 +76,21 @@ O Termora não lê nem altera os dados do COSMIC Terminal; os dois podem rodar a
 
 </details>
 
+## Gerenciador de arquivos (SFTP)
+
+Cada aba SSH tem seu próprio gerenciador de arquivos, num painel sob o terminal, usando o `sftp` do OpenSSH.
+
+| Recurso | Detalhes |
+| --- | --- |
+| 🗂️ **Navegação** | Tabela com colunas que se ajustam à largura, ordenação, filtro e arquivos ocultos |
+| ✏️ **Operações** | Nova pasta, renomear, permissões e exclusão com confirmação |
+| ⬆️ **Envio** | Pelo seletor de arquivos, sem sobrescrever o que já existe |
+| ⬇️ **Download** | Para `~/Downloads`, com progresso e cancelamento |
+| 📋 **Transferências** | Fila configurável (1 a 4 simultâneas) numa aba própria |
+| 🪟 **Painel** | Maximizar, recolher e redimensionar pela alça |
+
+Um erro de operação, como caminho inexistente ou falta de permissão, aparece só no aviso e não derruba a conexão. Nada passa por shell: o SFTP usa `sftp -b` com caminhos entre aspas, numa conexão de controle própria.
+
 ## Compatibilidade
 
 | Formato | Status |

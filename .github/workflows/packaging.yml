@@ -37,11 +37,11 @@ jobs:
     name: Source tarball (vendored)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: extractions/setup-just@v2
+      - uses: extractions/setup-just@v4
       - run: just dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: {name: dist, path: dist/*.tar.gz, retention-days: 3}
 
   arch:
@@ -50,8 +50,8 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: {name: dist, path: dist}
       - name: Build
         run: packaging/ci/build-arch.sh dist/*.tar.gz out
@@ -66,7 +66,7 @@ jobs:
           cp packaging/arch/PKGBUILD /home/checker/ && chown checker /home/checker/PKGBUILD
           su checker -c 'cd ~ && makepkg --printsrcinfo' > SRCINFO
           cat SRCINFO
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: {name: arch, path: out/*.pkg.tar.zst, retention-days: 3}
 
   flatpak:
@@ -77,8 +77,8 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: {name: dist, path: dist}
       - name: Point the manifest at this tarball
         run: |
