@@ -830,12 +830,11 @@ impl App {
             widget::settings::section()
                 .title(fl!("settings-graphics"))
                 .add(
-                    widget::settings::item::builder(fl!("settings-software-rendering"))
-                        .description(fl!("settings-software-rendering-description"))
-                        .control(access::toggler(
-                            self.config.software_rendering,
-                            Message::SoftwareRendering,
-                        )),
+                    widget::settings::item::builder(fl!("settings-use-gpu"))
+                        .description(fl!("settings-use-gpu-description"))
+                        .control(access::toggler(!self.config.software_rendering, |on| {
+                            Message::SoftwareRendering(!on)
+                        })),
                 )
                 .into(),
             widget::settings::section()

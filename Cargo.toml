@@ -80,6 +80,11 @@ wgpu = ["libcosmic/wgpu", "cosmic-files/wgpu"]
 wayland = ["libcosmic/wayland", "cosmic-files/wayland"]
 password_manager = ["secret-service", "thiserror", "aes", "cbc", "sha2"]
 
+# Drawing goes through the dependencies: unoptimized, `cargo run` is too slow
+# to use.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release-with-debug]
 inherits = "release"
 debug = true

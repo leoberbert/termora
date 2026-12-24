@@ -374,7 +374,19 @@ Fluidez ao mover o ponteiro sobre a barra lateral, 3 s em tela cheia, uma rodada
 | `--release` | 45 quadros/s, 19% de CPU | 18 quadros/s, 81% de CPU |
 | sem `--release` | 31 quadros/s, 71% de CPU | 0,7 quadro/s, 104% de CPU |
 
-Repouso e saída não mostram esse custo. Por isso a opção não vem ligada, nem em NVIDIA.
+Repouso e saída não mostram esse custo. Por isso a placa vem em uso, inclusive em NVIDIA.
+
+### Abertura de menus
+
+Do soltar do botão ao primeiro quadro do menu, medido por `WAYLAND_DEBUG` em 1280×860 (cinco aberturas na barra de menus e três com o botão direito numa sessão, em ms):
+
+| Compilação | Placa (Vulkan) | Sem a placa |
+|---|---:|---:|
+| `--release` | 80–91 | 61–138 |
+| sem `--release`, antes | 191–263 | mais de 1000 |
+| sem `--release`, dependências otimizadas | 89–98 | 119–200 |
+
+Cada menu é uma janela nova. Com a placa e `--release`, cerca de 50 ms são a criação da superfície Vulkan pelo driver, fora do código do Termora. Otimizar também o Termora no perfil `dev` não melhora os menus com a placa de forma perceptível (80–89 ms) e dobra a recompilação, de 37 s para 80 s. A primeira compilação das dependências otimizadas leva cerca de 8 minutos.
 
 ## Origem dos campos no editor e cores por tema (2026-12-24)
 
