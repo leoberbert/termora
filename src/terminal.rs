@@ -340,6 +340,7 @@ impl Terminal {
 
         let window_id = 0;
         let mut options = options;
+        crate::renderer::hide(&mut options.env);
         if options.shell.is_none() {
             options.shell = crate::host::default_shell(&options.env);
         }

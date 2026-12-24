@@ -355,3 +355,14 @@ Xvfb, uma aba local, 60 s por binário, uma rodada, tempo de CPU somado de todas
 | Leitura a cada 5 s, só mudanças de 3 pontos ou mais | 0,99 | 0,01 |
 
 O custo está no redesenho da janela, cerca de 110 ms de CPU por software e 28 ms no renderizador padrão, e não na leitura. O valor varia com a atividade do computador: quanto mais a CPU oscila, mais a barra é atualizada, no máximo uma vez a cada 5 s.
+
+## Desenhar sem a placa de vídeo (2026-12-24)
+
+Opção de Configurações → Avançado, ligada por padrão só em NVIDIA com Wayland. Niri em Wayland, RTX 3060, tela cheia em 1920×1080, uma medição de cada. Repouso em 12 s; "saída" é a CPU do Termora em `seq 300000`.
+
+| Modo | Repouso | Saída |
+|---|---|---|
+| Placa (Vulkan) | 0,00% | 0,77 s |
+| Sem a placa | 0,33% | 0,99 s |
+
+Em 1280×860, o RSS foi de 228 MiB com a placa e 54 MiB sem ela.

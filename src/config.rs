@@ -269,6 +269,11 @@ pub struct Config {
     /// Ask before pasting several lines; production always asks.
     #[serde(default = "default_paste_confirm")]
     pub paste_confirm: bool,
+    /// Draw without the graphics card, from the next start; not set, it depends
+    /// on the driver ([`crate::renderer::software`]). Not a preference to
+    /// restore: it works around a driver.
+    #[serde(default)]
+    pub software_rendering: Option<bool>,
     pub default_profile: Option<ProfileId>,
     #[serde(default)]
     pub shortcuts_custom: Shortcuts,
@@ -397,7 +402,7 @@ fn default_sftp_width() -> u16 {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            app_theme: AppTheme::Graphite,
+            app_theme: AppTheme::Nordic,
             bold_font_weight: Weight::BOLD.0,
             color_schemes_dark: BTreeMap::new(),
             color_schemes_light: BTreeMap::new(),
@@ -405,6 +410,7 @@ impl Default for Config {
             focus_follow_mouse: false,
             tab_new_inherit_working_directory: false,
             paste_confirm: default_paste_confirm(),
+            software_rendering: None,
             font_name: "Noto Sans Mono".to_string(),
             font_size: 14,
             font_size_zoom_step_mul_100: 100,

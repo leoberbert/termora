@@ -75,6 +75,7 @@ mod history;
 mod host;
 mod identity;
 mod localize;
+mod renderer;
 mod session_log;
 mod sessions;
 mod settings;
@@ -236,6 +237,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Override TERM for better compatibility
     unsafe {
         env::set_var("TERM", "xterm-256color");
+        renderer::select(renderer::software(config.software_rendering));
     }
 
     // Set settings
@@ -655,6 +657,7 @@ pub enum Message {
     RestoreConfirm,
     RestoreCancel,
     UpdateDefaultProfile((bool, ProfileId)),
+    SoftwareRendering(bool),
     UseBrightBold(bool),
     WindowClose,
     WindowNew,
@@ -3656,6 +3659,9 @@ impl App {
                     config_set!(show_pane_borders, show_pane_borders);
                 }
             }
+            Message::SoftwareRendering(software) => {
+                config_set!(software_rendering, Some(software));
+            }
             Message::UseBrightBold(use_bright_bold) => {
                 if use_bright_bold != self.config.use_bright_bold {
                     config_set!(use_bright_bold, use_bright_bold);
@@ -4301,6 +4307,7 @@ impl App {
             Message::WindowNew => match env::current_exe() {
                 Ok(exe) => {
                     let mut command = process::Command::new(&exe);
+                    renderer::forget(&mut command);
                     if self.config.tab_new_inherit_working_directory
                         && let Some(dir) = self.active_terminal_working_directory()
                     {

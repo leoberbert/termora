@@ -816,6 +816,17 @@ impl App {
                 )
                 .into(),
             widget::settings::section()
+                .title(fl!("settings-graphics"))
+                .add(
+                    widget::settings::item::builder(fl!("settings-software-rendering"))
+                        .description(fl!("settings-software-rendering-description"))
+                        .control(access::toggler(
+                            crate::renderer::software(self.config.software_rendering),
+                            Message::SoftwareRendering,
+                        )),
+                )
+                .into(),
+            widget::settings::section()
                 .title(fl!("settings-restore"))
                 .add(
                     widget::settings::item::builder(fl!("settings-restore-preferences"))
