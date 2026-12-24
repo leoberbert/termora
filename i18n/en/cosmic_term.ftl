@@ -461,7 +461,8 @@ status-broadcast = { $count ->
 }
 status-broadcast-tooltip = Terminals selected for broadcast. Click to open the panel.
 editor-general = General
-editor-authentication = Authentication
+editor-server = SSH server
+editor-auth-method = Method
 editor-connection = Connection
 editor-tunnels = SSH tunnels
 editor-port = Port

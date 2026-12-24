@@ -61,9 +61,19 @@ pub struct TabStep {
     reveal: Option<Rectangle>,
     /// Whether the last container visited holds it.
     inside: bool,
+    /// Goes to this control instead of the next one.
+    only: Option<Id>,
 }
 
 impl TabStep {
+    /// Focuses one control and scrolls the lists around it to show it.
+    pub fn to(id: Id) -> Self {
+        Self {
+            only: Some(id),
+            ..Self::new(Vec::new(), false)
+        }
+    }
+
     pub fn new(skip: Vec<Id>, back: bool) -> Self {
         Self {
             skip,
@@ -73,6 +83,7 @@ impl TabStep {
             target: None,
             reveal: None,
             inside: false,
+            only: None,
         }
     }
 }
@@ -132,6 +143,15 @@ impl<T: 'static> Operation<T> for TabStep {
         if id.is_some_and(|id| self.skip.contains(id)) {
             return;
         }
+        if self.only.is_some() {
+            if id == self.only.as_ref() {
+                state.focus();
+                self.reveal = Some(bounds);
+            } else {
+                state.unfocus();
+            }
+            return;
+        }
         match self.target {
             Some(target) if target == self.seen => {
                 state.focus();
@@ -145,6 +165,7 @@ impl<T: 'static> Operation<T> for TabStep {
     }
 
     fn finish(&self) -> Outcome<T> {
+        // With `only`, nothing is counted and there is no second pass.
         match tab_target(self.focused, self.seen, self.back) {
             Some(target) if self.target.is_none() => Outcome::Chain(Box::new(Self {
                 target: Some(target),
@@ -170,6 +191,8 @@ enum Visit {
     First,
 }
 
+/// The last field is the control found or, for [`Visit::First`], the only
+/// one that will do.
 struct Visitor(Visit, bool, Option<Id>);
 
 impl Operation for Visitor {
@@ -184,7 +207,9 @@ impl Operation for Visitor {
                 self.2 = id.cloned();
             }
             Visit::Find => {}
-            Visit::First if self.1 => state.unfocus(),
+            Visit::First if self.1 || (self.2.is_some() && self.2.as_ref() != id) => {
+                state.unfocus();
+            }
             Visit::First => {
                 state.focus();
                 self.1 = true;
@@ -216,6 +241,8 @@ pub struct Access<'a, Message> {
     highlighted: bool,
     /// Asks for the context menu of the row, given its control if focused.
     menu: Option<Box<dyn Fn(Option<Id>) -> Message + 'a>>,
+    /// Where a dialog starts, when not at its first control.
+    first: Option<Id>,
 }
 
 /// Lets the keyboard drive `content` as `kind`.
@@ -231,6 +258,19 @@ pub fn access<'a, Message>(
         next: None,
         highlighted: false,
         menu: None,
+        first: None,
+    }
+}
+
+/// The content of a modal dialog, which starts at `first` if it is there.
+pub fn dialog<'a, Message>(
+    content: impl Into<Element<'a, Message>>,
+    name: &'static str,
+    first: Option<Id>,
+) -> Access<'a, Message> {
+    Access {
+        first,
+        ..access(content, Kind::Dialog(name))
     }
 }
 
@@ -311,16 +351,15 @@ impl<Message> Access<'_, Message> {
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &Renderer,
-        visit: Visit,
-    ) -> Option<Id> {
-        let mut visitor = Visitor(visit, false, None);
+        mut visitor: Visitor,
+    ) -> Visitor {
         self.content.as_widget_mut().operate(
             &mut tree.children[0],
             inner(layout),
             renderer,
             &mut visitor,
         );
-        visitor.2
+        visitor
     }
 
     /// Rows and dialogs only pass the focus on to what is inside.
@@ -410,7 +449,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Access<'_, Message> {
         if let Kind::Dialog(name) = self.kind {
             if tree.state.downcast_ref::<Shown>().0 != name {
                 tree.state.downcast_mut::<Shown>().0 = name;
-                self.visit(tree, layout, renderer, Visit::First);
+                let first = Visitor(Visit::First, false, self.first.clone());
+                if !self.visit(tree, layout, renderer, first).1 {
+                    self.visit(tree, layout, renderer, Visitor(Visit::First, false, None));
+                }
                 shell.request_redraw();
             }
             self.content.as_widget_mut().update(
@@ -429,6 +471,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Access<'_, Message> {
                 && activates(key)
             {
                 shell.capture_event();
+                // libcosmic leaves a button pressed after Enter, and it would
+                // swallow the next click. Away from it, a release does nothing
+                // else.
+                let mut none = Vec::new();
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    inner(layout),
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    clipboard,
+                    &mut Shell::new(&mut none),
+                    viewport,
+                );
             }
             return;
         }
@@ -437,7 +493,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Access<'_, Message> {
             && opens_menu(key, *modifiers)
             && !shell.is_event_captured()
         {
-            let focused = self.visit(tree, layout, renderer, Visit::Find);
+            let find = Visitor(Visit::Find, false, None);
+            let focused = self.visit(tree, layout, renderer, find).2;
             if let Some(menu) = &self.menu
                 && (focused.is_some() || self.highlighted)
             {

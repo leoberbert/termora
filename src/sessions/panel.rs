@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Message,
-    access::{self, Kind as Control, access},
+    access::{self, Kind as Control, TabStep, access},
     connections::{
         credentials,
         ssh::{AuthMethod, Client, SshTarget},
@@ -96,15 +96,14 @@ impl Field {
     fn page(self) -> Page {
         match self {
             Self::Name
-            | Self::Description
             | Self::Command
             | Self::Directory
             | Self::Host
             | Self::Port
-            | Self::User => Page::General,
-            Self::IdentityFile => Page::Authentication,
+            | Self::User
+            | Self::IdentityFile => Page::General,
             Self::ProxyJump | Self::Keepalive | Self::Timeout => Page::Connection,
-            Self::Tags => Page::Organization,
+            Self::Description | Self::Tags => Page::Organization,
         }
     }
 
@@ -650,7 +649,6 @@ pub enum SecretAction {
 pub enum Page {
     #[default]
     General,
-    Authentication,
     Connection,
     Tunnels,
     Organization,
@@ -661,7 +659,6 @@ impl Page {
         if ssh {
             &[
                 Self::General,
-                Self::Authentication,
                 Self::Connection,
                 Self::Tunnels,
                 Self::Organization,
@@ -671,10 +668,19 @@ impl Page {
         }
     }
 
+    /// The scrolling form of the page.
+    fn id(self) -> widget::Id {
+        widget::Id::new(match self {
+            Self::General => "editor-general",
+            Self::Connection => "editor-connection",
+            Self::Tunnels => "editor-tunnels",
+            Self::Organization => "editor-organization",
+        })
+    }
+
     fn title(self) -> String {
         match self {
             Self::General => fl!("editor-general"),
-            Self::Authentication => fl!("editor-authentication"),
             Self::Connection => fl!("editor-connection"),
             Self::Tunnels => fl!("editor-tunnels"),
             Self::Organization => fl!("editor-organization"),
@@ -684,7 +690,6 @@ impl Page {
     fn icon(self) -> &'static str {
         match self {
             Self::General => "document-properties-symbolic",
-            Self::Authentication => "dialog-password-symbolic",
             Self::Connection => "network-wired-symbolic",
             Self::Tunnels => "insert-link-symbolic",
             Self::Organization => "starred-symbolic",
@@ -2390,6 +2395,7 @@ impl SessionsPanel {
                 if let Mode::Editing(editor) = &mut self.mode {
                     editor.dirty = true;
                     editor.ssh = index == 1;
+                    editor.stored_secret = StoredSecret::Hidden;
                     editor.error = None;
                 }
                 Task::none()
@@ -2400,6 +2406,7 @@ impl SessionsPanel {
                 {
                     editor.dirty = true;
                     editor.auth = index;
+                    editor.stored_secret = StoredSecret::Hidden;
                 }
                 Task::none()
             }
@@ -2484,6 +2491,11 @@ impl SessionsPanel {
                         Ok(None) => StoredSecret::Failed(credentials::Error::NotFound.to_string()),
                         Err(error) => StoredSecret::Failed(error.to_string()),
                     };
+                    // The answer comes under the buttons, at the end of the page.
+                    return (
+                        cosmic::iced::runtime::widget::operation::snap_to_end(editor.page.id()),
+                        Vec::new(),
+                    );
                 }
                 Task::none()
             }
@@ -2704,7 +2716,9 @@ impl SessionsPanel {
                     // Show where the problem is, even from another category.
                     editor.error = Some(error);
                     editor.page = field.page();
-                    return widget::text_input::focus(field.id());
+                    return cosmic::iced::runtime::task::effect(
+                        cosmic::iced::runtime::Action::widget(TabStep::to(field.id())),
+                    );
                 }
             }
         } else {
@@ -4213,7 +4227,11 @@ impl SessionsPanel {
             widget::text::caption(text).class(cosmic::theme::Text::Color(muted_color()))
         };
         let from = &editor.inherited;
-        let field = |label: String, value: &'a str, field: Field| -> Element<'a, SessionsMessage> {
+        let field_with = |label: String,
+                          value: &'a str,
+                          field: Field,
+                          beside: Option<Element<'a, SessionsMessage>>|
+         -> Element<'a, SessionsMessage> {
             // An empty field shows what the connection will really use.
             let (placeholder, origin) = match field.inherited(from) {
                 Value::Unset => (field.placeholder(), None),
@@ -4236,55 +4254,66 @@ impl SessionsPanel {
             widget::column::with_capacity(3)
                 .push(widget::text::caption(label))
                 .push(
-                    widget::text_input(placeholder, value)
-                        .on_input(move |v| SessionsMessage::Field(field, v))
-                        .id(field.id())
-                        .on_focus(SessionsMessage::InputFocus),
+                    widget::row::with_capacity(2)
+                        .push(
+                            widget::text_input(placeholder, value)
+                                .on_input(move |v| SessionsMessage::Field(field, v))
+                                .id(field.id())
+                                .on_focus(SessionsMessage::InputFocus),
+                        )
+                        .push_maybe(beside)
+                        .spacing(spacing.space_xs)
+                        .align_y(Alignment::Center),
                 )
                 .push_maybe(origin.map(hint))
                 .spacing(4)
                 .width(Length::Fill)
                 .into()
         };
+        let field = |label: String, value: &'a str, field: Field| -> Element<'a, SessionsMessage> {
+            field_with(label, value, field, None)
+        };
         let choice = |label: String,
                       options: Vec<String>,
                       selected: usize,
                       on: fn(usize) -> SessionsMessage|
          -> Element<'a, SessionsMessage> {
-            let mut column = widget::column::with_capacity(options.len() + 1)
+            widget::column::with_capacity(2)
                 .push(widget::text::caption(label))
-                .spacing(6);
-            for (index, option) in options.into_iter().enumerate() {
-                column = column.push(access(
-                    widget::radio(widget::text::body(option), index, Some(selected), on),
-                    Control::Click,
-                ));
-            }
-            column.into()
+                .push(access::dropdown(options, Some(selected), Length::Fill, on))
+                .spacing(4)
+                .into()
         };
-        let folder = widget::column::with_capacity(2)
-            .push(widget::text::caption(fl!("sessions-folder")))
-            .push(access::dropdown(
+        let folder = || {
+            choice(
+                fl!("sessions-folder"),
                 editor.parent_labels.clone(),
-                Some(editor.parent),
-                Length::Fill,
+                editor.parent,
                 SessionsMessage::ParentChoice,
-            ))
-            .spacing(4);
+            )
+        };
 
         let mut rows: Vec<Element<'a, SessionsMessage>> = Vec::with_capacity(12);
         if editor.is_folder {
             rows.push(field(fl!("sessions-name"), &editor.name, Field::Name));
-            rows.push(folder.into());
+            rows.push(folder());
         } else {
             match editor.page {
                 Page::General => {
-                    rows.push(field(fl!("sessions-name"), &editor.name, Field::Name));
-                    rows.push(field(
-                        fl!("sessions-description"),
-                        &editor.description,
-                        Field::Description,
-                    ));
+                    rows.push(
+                        widget::row::with_capacity(2)
+                            .push(
+                                widget::container(field(
+                                    fl!("sessions-name"),
+                                    &editor.name,
+                                    Field::Name,
+                                ))
+                                .width(Length::FillPortion(3)),
+                            )
+                            .push(widget::container(folder()).width(Length::FillPortion(2)))
+                            .spacing(spacing.space_s)
+                            .into(),
+                    );
                     rows.push(choice(
                         fl!("sessions-protocol"),
                         vec![fl!("editor-protocol-local"), fl!("editor-protocol-ssh")],
@@ -4292,6 +4321,7 @@ impl SessionsPanel {
                         SessionsMessage::ProtocolChoice,
                     ));
                     if editor.ssh {
+                        rows.push(form_section(fl!("editor-server").to_uppercase()));
                         rows.push(
                             widget::row::with_capacity(2)
                                 .push(field(fl!("editor-host"), &editor.host, Field::Host))
@@ -4310,6 +4340,31 @@ impl SessionsPanel {
                             rows.push(widget::text::caption(fl!("editor-alias-missing")).into());
                         }
                         rows.push(field(fl!("editor-user"), &editor.user, Field::User));
+                        rows.push(form_section(fl!("sessions-auth").to_uppercase()));
+                        rows.push(choice(
+                            fl!("editor-auth-method"),
+                            vec![
+                                fl!("sessions-auth-auto"),
+                                fl!("sessions-auth-key"),
+                                fl!("sessions-auth-password"),
+                            ],
+                            editor.auth,
+                            SessionsMessage::AuthChoice,
+                        ));
+                        // A key plays no part when only the password is offered.
+                        if AuthMethod::ALL.get(editor.auth) != Some(&AuthMethod::Password) {
+                            rows.push(field_with(
+                                fl!("editor-identity-file"),
+                                &editor.identity_file,
+                                Field::IdentityFile,
+                                Some(
+                                    widget::button::standard(fl!("editor-browse"))
+                                        .on_press(SessionsMessage::PickFile(Purpose::IdentityFile))
+                                        .into(),
+                                ),
+                            ));
+                        }
+                        rows.push(credential_view(editor));
                     } else {
                         rows.push(field(
                             fl!("editor-command"),
@@ -4321,123 +4376,6 @@ impl SessionsPanel {
                             &editor.directory,
                             Field::Directory,
                         ));
-                    }
-                    rows.push(folder.into());
-                }
-                Page::Authentication => {
-                    rows.push(choice(
-                        fl!("sessions-auth"),
-                        vec![
-                            fl!("sessions-auth-auto"),
-                            fl!("sessions-auth-key"),
-                            fl!("sessions-auth-password"),
-                        ],
-                        editor.auth,
-                        SessionsMessage::AuthChoice,
-                    ));
-                    // A key plays no part when only the password is offered.
-                    if AuthMethod::ALL.get(editor.auth) != Some(&AuthMethod::Password) {
-                        rows.push(field(
-                            fl!("editor-identity-file"),
-                            &editor.identity_file,
-                            Field::IdentityFile,
-                        ));
-                        rows.push(
-                            widget::button::standard(fl!("editor-browse"))
-                                .on_press(SessionsMessage::PickFile(Purpose::IdentityFile))
-                                .into(),
-                        );
-                    }
-                    if credentials::AVAILABLE {
-                        // One stored secret: its label follows the method so it
-                        // never looks like two independent credentials.
-                        let label = match AuthMethod::ALL.get(editor.auth) {
-                            Some(AuthMethod::Password) => fl!("editor-secret-password"),
-                            Some(AuthMethod::PublicKey) => fl!("editor-secret-passphrase"),
-                            _ => fl!("editor-secret-any"),
-                        };
-                        let mut secret = widget::column::with_capacity(5)
-                            .push(widget::text::caption(label))
-                            .spacing(6);
-                        let (state, actions) = match (editor.secret_action, editor.has_secret) {
-                            (SecretAction::Replace, _) => {
-                                (None, vec![(SecretAction::Keep, fl!("cancel"))])
-                            }
-                            (SecretAction::Remove, _) => (
-                                Some(fl!("editor-secret-removing")),
-                                vec![(SecretAction::Keep, fl!("editor-secret-undo"))],
-                            ),
-                            (SecretAction::Keep, true) => (
-                                Some(fl!("editor-secret-saved")),
-                                vec![
-                                    (SecretAction::Replace, fl!("editor-secret-replace")),
-                                    (SecretAction::Remove, fl!("editor-secret-remove")),
-                                ],
-                            ),
-                            (SecretAction::Keep, false) => (
-                                Some(fl!("editor-secret-none")),
-                                vec![(SecretAction::Replace, fl!("editor-secret-add"))],
-                            ),
-                        };
-                        let mut row = widget::row::with_capacity(4)
-                            .spacing(spacing.space_xs)
-                            .align_y(Alignment::Center);
-                        row = match state {
-                            Some(text) => row.push(widget::text::body(text).width(Length::Fill)),
-                            None => row.push(
-                                widget::secure_input(
-                                    "",
-                                    editor.secret.unsecure(),
-                                    Some(SessionsMessage::ToggleSecretVisible),
-                                    !editor.secret_visible,
-                                )
-                                .id(widget::Id::new(SECRET_ID))
-                                .on_input(|v| SessionsMessage::Secret(SecUtf8::from(v))),
-                            ),
-                        };
-                        if editor.has_secret && editor.secret_action == SecretAction::Keep {
-                            let shown = !matches!(
-                                editor.stored_secret,
-                                StoredSecret::Hidden | StoredSecret::Failed(_)
-                            );
-                            row = row.push(
-                                widget::button::standard(if shown {
-                                    fl!("editor-secret-hide")
-                                } else {
-                                    fl!("editor-secret-show")
-                                })
-                                .on_press(SessionsMessage::ShowSecret(!shown)),
-                            );
-                        }
-                        for (action, text) in actions {
-                            row = row.push(
-                                widget::button::standard(text)
-                                    .on_press(SessionsMessage::SecretChoice(action)),
-                            );
-                        }
-                        secret = secret.push(row);
-                        secret = secret.push_maybe(match &editor.stored_secret {
-                            StoredSecret::Hidden => None,
-                            StoredSecret::Asking => {
-                                Some(widget::text::body(fl!("keyring-waiting")))
-                            }
-                            StoredSecret::Shown(secret) => Some(
-                                widget::text::monotext(secret.unsecure())
-                                    .wrapping(cosmic::iced::widget::text::Wrapping::Glyph),
-                            ),
-                            StoredSecret::Failed(error) => {
-                                Some(widget::text::body(error.as_str()).class(
-                                    cosmic::theme::Text::Color(crate::design::warning_text()),
-                                ))
-                            }
-                        });
-                        secret = secret.push(
-                            widget::text::caption(fl!("editor-secret-keyring"))
-                                .class(cosmic::theme::Text::Color(muted_color())),
-                        );
-                        rows.push(secret.into());
-                    } else {
-                        rows.push(widget::text::caption(fl!("sessions-secret-unavailable")).into());
                     }
                 }
                 Page::Connection => {
@@ -4476,6 +4414,11 @@ impl SessionsPanel {
                     None => tunnel_list_view(editor),
                 }),
                 Page::Organization => {
+                    rows.push(field(
+                        fl!("sessions-description"),
+                        &editor.description,
+                        Field::Description,
+                    ));
                     rows.push(field(fl!("editor-tags"), &editor.tags, Field::Tags));
                     rows.push(
                         access(
@@ -4523,6 +4466,8 @@ impl SessionsPanel {
         };
         content = content.push(
             widget::scrollable(form)
+                // Named by page, so each one starts at its top.
+                .id(editor.page.id())
                 .height(Length::Fixed(form_height))
                 .width(Length::Fill),
         );
@@ -5055,6 +5000,100 @@ fn warning_line<'a>(text: String) -> Element<'a, SessionsMessage> {
         .into()
 }
 
+/// Title of a group of fields.
+fn form_section(text: String) -> Element<'static, SessionsMessage> {
+    widget::text::caption_heading(text)
+        .class(cosmic::theme::Text::Color(muted_color()))
+        .into()
+}
+
+/// The stored password or passphrase of the session and what can be done to it.
+fn credential_view(editor: &Editor) -> Element<'_, SessionsMessage> {
+    if !credentials::AVAILABLE {
+        return widget::text::caption(fl!("sessions-secret-unavailable")).into();
+    }
+    // One stored secret: its label follows the method so it never looks like
+    // two independent credentials.
+    let label = match AuthMethod::ALL.get(editor.auth) {
+        Some(AuthMethod::Password) => fl!("editor-secret-password"),
+        Some(AuthMethod::PublicKey) => fl!("editor-secret-passphrase"),
+        _ => fl!("editor-secret-any"),
+    };
+    let (state, actions) = match (editor.secret_action, editor.has_secret) {
+        (SecretAction::Replace, _) => (None, vec![(SecretAction::Keep, fl!("cancel"))]),
+        (SecretAction::Remove, _) => (
+            Some(fl!("editor-secret-removing")),
+            vec![(SecretAction::Keep, fl!("editor-secret-undo"))],
+        ),
+        (SecretAction::Keep, true) => (
+            Some(fl!("editor-secret-saved")),
+            vec![
+                (SecretAction::Replace, fl!("editor-secret-replace")),
+                (SecretAction::Remove, fl!("editor-secret-remove")),
+            ],
+        ),
+        (SecretAction::Keep, false) => (
+            Some(fl!("editor-secret-none")),
+            vec![(SecretAction::Replace, fl!("editor-secret-add"))],
+        ),
+    };
+    let mut row = widget::row::with_capacity(4)
+        .spacing(cosmic::theme::active().cosmic().spacing.space_xs)
+        .align_y(Alignment::Center);
+    row = match state {
+        Some(text) => row.push(widget::text::body(text).width(Length::Fill)),
+        None => row.push(
+            widget::secure_input(
+                "",
+                editor.secret.unsecure(),
+                Some(SessionsMessage::ToggleSecretVisible),
+                !editor.secret_visible,
+            )
+            .id(widget::Id::new(SECRET_ID))
+            .on_input(|v| SessionsMessage::Secret(SecUtf8::from(v))),
+        ),
+    };
+    if editor.has_secret && editor.secret_action == SecretAction::Keep {
+        let shown = !matches!(
+            editor.stored_secret,
+            StoredSecret::Hidden | StoredSecret::Failed(_)
+        );
+        row = row.push(
+            widget::button::standard(if shown {
+                fl!("editor-secret-hide")
+            } else {
+                fl!("editor-secret-show")
+            })
+            .on_press(SessionsMessage::ShowSecret(!shown)),
+        );
+    }
+    for (action, text) in actions {
+        row = row
+            .push(widget::button::standard(text).on_press(SessionsMessage::SecretChoice(action)));
+    }
+    widget::column::with_capacity(4)
+        .push(widget::text::caption(label))
+        .push(row)
+        .push_maybe(match &editor.stored_secret {
+            StoredSecret::Hidden => None,
+            StoredSecret::Asking => Some(widget::text::body(fl!("keyring-waiting"))),
+            StoredSecret::Shown(secret) => Some(
+                widget::text::monotext(secret.unsecure())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Glyph),
+            ),
+            StoredSecret::Failed(error) => Some(
+                widget::text::body(error.as_str())
+                    .class(cosmic::theme::Text::Color(crate::design::warning_text())),
+            ),
+        })
+        .push(
+            widget::text::caption(fl!("editor-secret-keyring"))
+                .class(cosmic::theme::Text::Color(muted_color())),
+        )
+        .spacing(6)
+        .into()
+}
+
 /// The Tunnels category of the session editor: the configured forwardings.
 fn tunnel_list_view(editor: &Editor) -> Vec<Element<'_, SessionsMessage>> {
     let mut rows: Vec<Element<'_, SessionsMessage>> = vec![
@@ -5198,11 +5237,6 @@ fn tunnel_form_view<'a>(
             Control::Click,
         ));
     }
-    let section = |text: String| -> Element<'static, SessionsMessage> {
-        widget::text::caption_heading(text)
-            .class(cosmic::theme::Text::Color(muted_color()))
-            .into()
-    };
     let mut rows: Vec<Element<'_, SessionsMessage>> = vec![
         widget::text::heading(if form.index.is_some() {
             fl!("tunnels-form-edit")
@@ -5221,7 +5255,7 @@ fn tunnel_form_view<'a>(
             Kind::Dynamic => fl!("tunnel-explain-dynamic"),
         })
         .into(),
-        section(listen_label(form.kind)),
+        form_section(listen_label(form.kind)),
         pair(
             input(
                 fl!("tunnels-form-address"),
@@ -5268,7 +5302,7 @@ fn tunnel_form_view<'a>(
         rows.push(muted_note(fl!("tunnels-gateway-ports")));
     }
     if form.kind != Kind::Dynamic {
-        rows.push(section(target_label(form.kind)));
+        rows.push(form_section(target_label(form.kind)));
         rows.push(
             pair(
                 input(
@@ -5424,7 +5458,7 @@ mod tests {
         assert!(!format!("{shown:?}").contains("hunter2"));
         assert!(!shown.dirty, "looking changes nothing");
         // Leaving the page hides it.
-        let _ = panel.update(SessionsMessage::EditorPage(Page::General));
+        let _ = panel.update(SessionsMessage::EditorPage(Page::Connection));
         assert!(matches!(
             editor(&mut panel).stored_secret,
             StoredSecret::Hidden

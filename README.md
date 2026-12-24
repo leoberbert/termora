@@ -4,7 +4,7 @@
 
 # Termora
 
-### Seu terminal. Reimaginado.
+### Seu terminal, reimaginado.
 **O terminal Linux para quem vive conectado em muitos servidores.**
 
 [![Rust Checks](https://github.com/leoberbert/termora/actions/workflows/rust-checks.yml/badge.svg)](https://github.com/leoberbert/termora/actions/workflows/rust-checks.yml)

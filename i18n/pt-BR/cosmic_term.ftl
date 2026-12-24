@@ -496,7 +496,8 @@ status-broadcast = { $count ->
 }
 status-broadcast-tooltip = Terminais selecionados para broadcast. Clique para abrir o painel.
 editor-general = Geral
-editor-authentication = Autenticação
+editor-server = Servidor SSH
+editor-auth-method = Método
 editor-connection = Conexão
 editor-tunnels = Túneis SSH
 editor-port = Porta

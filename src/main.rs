@@ -7571,7 +7571,8 @@ impl Application for App {
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
         let (name, dialog) = self.current_dialog()?;
-        Some(access(dialog, Kind::Dialog(name)).into())
+        let first = (name == "session-editor").then(|| self.sessions.first_field());
+        Some(access::dialog(dialog, name, first).into())
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
