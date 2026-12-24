@@ -2,6 +2,12 @@
 
 ## Não lançado
 
+- Identidade do projeto: autor no `Cargo.toml`, README novo, metainfo e tela Sobre dizem que o Termora é baseado no COSMIC Terminal, sem link externo; o aviso de copyright exigido pela GPL foi mantido. Template de PR próprio.
+- Release: binário portátil para Linux (`termora-VERSÃO-linux-x86_64.tar.gz` e `-aarch64.tar.gz`, glibc 2.39+), junto dos pacotes `.deb`, `.rpm`, Arch e Flatpak.
+- CI dos pacotes (`packaging.yml`): pacote Arch com `namcap` e `.SRCINFO`, Flatpak com `flatpak-builder-lint`, em PRs que mexem no empacotamento.
+- CD (`publish.yml`): ao publicar a release, atualiza o PKGBUILD e envia ao AUR (com o segredo `AUR_SSH_PRIVATE_KEY`) e gera o manifesto do Flathub apontando para a release.
+- Corrigido: o Flatpak não compilava no GitHub Actions (o `tar` tentava manter o dono dos arquivos do `vendor.tar` no sandbox) e o manifesto tinha a versão fixa no caminho do tarball.
+- Actions dos workflows atualizadas para versões em Node.js 24.
 - Base de desenvolvimento derivada do COSMIC Terminal 1.12.0, com seu histórico Git e licença GPL-3.0-only preservados.
 - Documentação de arquitetura, inventário funcional, plano de sessões e validação do original.
 - Ícone próprio do Termora, com uma versão simplificada para tamanhos pequenos.
