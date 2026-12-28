@@ -236,3 +236,16 @@ Ver [medições](../PERFORMANCE.md).
 ## 05D
 
 NOT RUN. Prioridade: CachyOS/Arch com pacote nativo e Flatpak para as demais distribuições. Regressão em outras distribuições antes de cada versão, não a cada etapa.
+
+## Testes finais da 1.0.0-rc.1 (28/12/2026)
+
+Executados no CachyOS com niri (Wayland), com perfil, D-Bus, chaveiro e servidores SSH de teste.
+
+| Teste | Resultado |
+|---|---|
+| SFTP no Flatpak instalado: baixar, baixar para uma pasta escolhida, enviar | Conteúdo idêntico dos dois lados, com acentos e espaços no nome; enviar de novo cria `nome (2)` e não sobrescreve |
+| Log da sessão com o disco cheio (disco de 2 MB) | O terminal continua respondendo, o que coube fica no arquivo, o rodapé mostra a falha; depois de liberar espaço, um novo log funciona |
+| Escala de 150% | Janela principal, menu, Configurações, broadcast e editor de sessão legíveis em 1200×660 e 800×600 |
+| Importação do SecureCRT com senhas | Senhas `02:` com e sem frase-mestra chegam certas ao chaveiro e conectam; frase errada não importa nada; nenhuma senha no banco. Pasta gerada para o teste: falta conferir com uma exportada pelo SecureCRT |
+
+Corrigido nesta rodada: uma senha do SecureCRT em formato não suportado (`03:` ou o antigo `Password`) aparecia como se a sessão não tivesse senha; agora é apontada na revisão e no resultado.

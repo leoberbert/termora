@@ -20,16 +20,17 @@ pub enum Found {
     Plain(SecUtf8),
     /// Zashterminal keeps it in the keyring, if there is one.
     ZashKeyring,
+    /// SecureCRT's older and newer formats: there is one, but it stays there.
+    Unsupported,
 }
 
 impl Found {
-    /// Reads SecureCRT's `02:<hex>`; other versions are not supported.
+    /// Reads SecureCRT's `02:<hex>`, the only version supported.
     pub fn password_v2(value: &str) -> Option<Self> {
-        value
-            .trim()
-            .strip_prefix("02:")
-            .filter(|hex| !hex.is_empty())
-            .map(|hex| Self::Encrypted(hex.into()))
+        match value.trim().strip_prefix("02:") {
+            Some(hex) => (!hex.is_empty()).then(|| Self::Encrypted(hex.into())),
+            None => (!value.trim().is_empty()).then_some(Self::Unsupported),
+        }
     }
 
     /// Needs a passphrase the file does not have.
@@ -59,6 +60,10 @@ pub async fn open(sessions: &[ImportedSession], passphrase: &SecUtf8) -> Opened 
             Some(Found::Plain(secret)) => Some(secret.clone()),
             Some(Found::ZashKeyring) => {
                 in_keyring.push(index);
+                None
+            }
+            Some(Found::Unsupported) => {
+                opened.unread.push(session.draft.name.clone());
                 None
             }
             Some(Found::Encrypted(hex)) => {
@@ -198,7 +203,16 @@ mod tests {
             assert_eq!(opened.unread, ["bad"], "{value}");
             assert!(opened.secrets[0].is_none() && opened.secrets[1].is_some());
         }
-        assert!(Found::password_v2("03:00ff").is_none());
         assert!(Found::password_v2("02:").is_none());
+        assert!(Found::password_v2(" ").is_none());
+    }
+
+    #[test]
+    fn a_password_in_another_format_is_reported() {
+        let sessions = [session("new", Found::password_v2("03:00ff"))];
+        assert!(!sessions[0].secret.as_ref().unwrap().is_locked());
+        let opened = run(&sessions, "");
+        assert_eq!(opened.unread, ["new"]);
+        assert!(opened.secrets[0].is_none() && !opened.wrong_passphrase);
     }
 }

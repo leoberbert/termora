@@ -393,7 +393,11 @@ fn parse_securecrt_file(text: &str) -> Result<(SshTarget, Option<Found>), String
             "S:\"Hostname\"" => target.host = value.trim().to_string(),
             "S:\"Username\"" => target.user = value.trim().to_string(),
             "S:\"Protocol Name\"" => protocol = value.trim().to_string(),
-            "S:\"Password V2\"" => secret = Found::password_v2(value),
+            // The format before "Password V2", which takes its place.
+            "S:\"Password\"" if secret.is_none() && !value.trim().is_empty() => {
+                secret = Some(Found::Unsupported);
+            }
+            "S:\"Password V2\"" => secret = Found::password_v2(value).or(secret),
             "D:\"[SSH2] Port\"" => {
                 target.port = u16::from_str_radix(value.trim(), 16)
                     .ok()
@@ -602,5 +606,20 @@ mod tests {
         assert_eq!(plan.skipped.len(), 1);
         assert!(plan.skipped[0].starts_with("old: ") && plan.skipped[0].contains("Telnet"));
         std::fs::remove_dir_all(&dir).unwrap();
+
+        let secret = |lines: &str| {
+            let text = format!("S:\"Hostname\"=h\n{lines}");
+            parse_securecrt_file(&text).unwrap().1
+        };
+        let v2 = Some(Found::Encrypted("abcdef".into()));
+        let old = "S:\"Password\"=u0123\n";
+        let new = "S:\"Password V2\"=02:abcdef\n";
+        assert_eq!(secret(&format!("{old}{new}")), v2);
+        assert_eq!(secret(&format!("{new}{old}")), v2);
+        assert_eq!(
+            secret(&format!("{old}S:\"Password V2\"=\n")),
+            Some(Found::Unsupported)
+        );
+        assert_eq!(secret("S:\"Password\"=\nS:\"Password V2\"=\n"), None);
     }
 }

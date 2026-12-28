@@ -271,7 +271,10 @@ impl Review {
     }
 
     fn has_passwords(&self) -> bool {
-        self.items.iter().any(|item| item.session.secret.is_some())
+        self.items.iter().any(|item| {
+            let secret = item.session.secret.as_ref();
+            secret.is_some_and(|secret| *secret != Found::Unsupported)
+        })
     }
 
     pub fn outcome(&self, written: Written) -> Outcome {
@@ -458,6 +461,7 @@ impl Review {
         // Whether the keyring has one is only known after asking it.
         let password = match &item.session.secret {
             Some(Found::Encrypted(_) | Found::Plain(_)) => fl!("import-with-password"),
+            Some(Found::Unsupported) => fl!("import-password-unsupported"),
             _ => String::new(),
         };
         let details = [address, folder, password]

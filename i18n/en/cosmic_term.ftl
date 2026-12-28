@@ -938,6 +938,7 @@ import-safe = They go to a new folder. Existing sessions are not changed, and pa
 import-safe-passwords = They go to a new folder. Existing sessions are not changed, and passwords are only kept in the system keyring.
 import-passwords = Import the passwords too
 import-with-password = with password
+import-password-unsupported = password in a format that cannot be read
 import-passphrase = { $source } passphrase
 import-passphrase-wrong = This passphrase does not open the passwords. Correct it or uncheck the passwords. Nothing was imported.
 import-passwords-keeping = Saving the passwords in the keyring…

@@ -978,6 +978,7 @@ import-safe = Vão para uma pasta nova. As sessões existentes não mudam, e sen
 import-safe-passwords = Vão para uma pasta nova. As sessões existentes não mudam, e as senhas ficam só no chaveiro do sistema.
 import-passwords = Importar também as senhas
 import-with-password = com senha
+import-password-unsupported = senha em formato que não dá para ler
 import-passphrase = Frase-mestra do { $source }
 import-passphrase-wrong = Esta frase-mestra não abre as senhas. Corrija-a ou desmarque a importação das senhas. Nada foi importado.
 import-passwords-keeping = Guardando as senhas no chaveiro…
