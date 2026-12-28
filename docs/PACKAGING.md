@@ -46,11 +46,14 @@ O sandbox só tem um userland mínimo, então shells, `ssh` e `sftp` rodam no ho
 
 - Variáveis (incluindo o token do broker) passam por pipe (`--env-fd`), nunca por argv.
 - O processo auxiliar abre mão do terminal de controle do lado do sandbox, e o Flatpak torna o terminal o terminal de controle do processo no host (controle de jobs e `/dev/tty` funcionam). `--device=all` dá ao sandbox o devpts do host, para que `tty`, `tmux` e afins resolvam o nome do terminal.
-- Os hooks do OpenSSH (conexão estabelecida e `SSH_ASKPASS`) são um script em `$XDG_RUNTIME_DIR/app/io.github.leoberbert.Termora/termora-helper` que roda `flatpak run --command=termora`; o broker fica no mesmo diretório, visível para o host e para o sandbox.
+- Os hooks do OpenSSH (conexão estabelecida e `SSH_ASKPASS`) são um script em `$XDG_RUNTIME_DIR/app/io.github.leoberbert.Termora/termora-helper` que roda `flatpak run --command=termora`; o broker fica no mesmo diretório, visível para o host e para o sandbox. O sandbox só entrega a senha guardada. As outras perguntas (chave de host nova, senha recusada, código de uso único) são feitas pelo script, no host: um processo do sandbox é suspenso ao tentar desligar o eco do terminal.
+- `--filesystem=host`: envio por SFTP, chaves privadas, `~/.ssh/config`, importadores e logs usam arquivos do usuário, e a libcosmic guarda as preferências em `~/.config/cosmic` do host. Não amplia o que a permissão de rodar programas no host já dá.
+- "Programa em execução" e "herdar diretório" perguntam ao host com `ps` e `readlink`, no máximo uma vez por segundo. Sem resposta em 0,5 s, o Termora considera que há um programa em execução e pede confirmação.
+- Os ícones da libcosmic e do seletor de arquivos vêm do `cosmic-icons`, incluído no Flatpak. Os do Termora estão no próprio programa.
+
+Preferências são compartilhadas com o pacote nativo, se ele também estiver instalado; sessões e histórico ficam em `~/.var/app/io.github.leoberbert.Termora`.
 
 Limites no Flatpak:
 
-- "Herdar diretório de trabalho" não acompanha o shell (o processo no host está em outro namespace de pid).
 - O broker não consegue conferir que quem pede a senha guardada é filho do `ssh` (outro namespace de pid); vale só o token de uso único.
-- Com senha guardada, perguntas do OpenSSH que não sejam a senha (chave de host nova, por exemplo) não podem ser respondidas pelo helper sandboxed: conecte uma vez sem senha guardada ou aceite a chave fora do app.
 - Cada hook inicia uma instância do sandbox (`flatpak run`), o que atrasa a confirmação "conectado".

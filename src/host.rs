@@ -15,8 +15,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::{
     collections::HashMap,
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    process::{Command, Stdio},
+    sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 /// The Flatpak application id when running inside Flatpak.
@@ -35,6 +38,10 @@ const ALWAYS_FORWARDED: [&str; 2] = ["TERM", "COLORTERM"];
 
 /// Helper mode of this binary that starts `flatpak-spawn --host`.
 pub const SPAWN_FLAG: &str = "--termora-host-spawn";
+
+/// Where the host process starts. The directory may not exist in the sandbox,
+/// so the helper cannot be started there.
+pub const DIRECTORY_ENV: &str = "TERMORA_HOST_DIRECTORY";
 
 /// Rewrites a command so that it runs on the host; unchanged outside Flatpak.
 /// `env` names the variables to forward; they must be set on the spawned
@@ -142,15 +149,104 @@ pub fn dispatch() -> Option<i32> {
             libc::signal(libc::SIGHUP, libc::SIG_DFL);
         }
     }
-    let mut command = std::process::Command::new("flatpak-spawn");
+    let mut command = Command::new("flatpak-spawn");
     command.args(["--host", "--watch-bus"]);
     command.arg(format!("--env-fd={}", fds[0]));
-    if let Ok(dir) = std::env::current_dir() {
-        command.arg(format!("--directory={}", dir.display()));
+    let directory = std::env::var_os(DIRECTORY_ENV)
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(directory) = directory {
+        let mut argument = OsString::from("--directory=");
+        argument.push(directory);
+        command.arg(argument);
     }
     let error = command.args(args).exec();
     eprintln!("termora: flatpak-spawn: {error}");
     Some(127)
+}
+
+/// Output of a short host command; `None` if it fails or takes too long.
+fn output(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    const TIMEOUT: Duration = Duration::from_millis(500);
+    let mut child = Command::new("flatpak-spawn")
+        .arg("--host")
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = stdout.read_to_end(&mut output);
+        let _ = sender.send(read.ok().map(|_| output));
+    });
+    let output = receiver.recv_timeout(TIMEOUT).ok().flatten();
+    if output.is_none() {
+        let _ = child.kill();
+    }
+    let success = child.wait().is_ok_and(|status| status.success());
+    output.filter(|_| success)
+}
+
+/// The process that owns a terminal on the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Leader {
+    pid: u32,
+    /// Another process group than its own has the terminal.
+    busy: bool,
+}
+
+/// Session leaders by terminal (`pts/3`), from `ps`.
+fn leaders(ps: &str) -> HashMap<String, Leader> {
+    ps.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let mut number = || fields.next()?.parse::<i64>().ok();
+            let (pid, session, group, foreground) = (number()?, number()?, number()?, number()?);
+            let terminal = fields.next().filter(|terminal| *terminal != "?")?;
+            let leader = Leader {
+                pid: pid.try_into().ok()?,
+                busy: foreground > 0 && foreground != group,
+            };
+            (pid == session).then(|| (terminal.to_string(), leader))
+        })
+        .collect()
+}
+
+/// Who owns `terminal` on the host. `Err` when the host does not tell.
+fn leader(terminal: &str) -> Result<Option<Leader>, ()> {
+    type Answer = Option<HashMap<String, Leader>>;
+    /// One question serves every tab, and views that ask on each frame.
+    const FRESH: Duration = Duration::from_secs(1);
+    static LAST: Mutex<Option<(Instant, Answer)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.as_ref().is_none_or(|(at, _)| at.elapsed() > FRESH) {
+        let answer = output("ps", &["-e", "-o", "pid=,sid=,pgid=,tpgid=,tty="])
+            .map(|ps| leaders(&String::from_utf8_lossy(&ps)));
+        *last = Some((Instant::now(), answer));
+    }
+    match last.as_ref() {
+        Some((_, Some(leaders))) => Ok(leaders.get(terminal).copied()),
+        _ => Err(()),
+    }
+}
+
+/// Whether the shell on `terminal` is running a program. If the host does not
+/// tell, it may be: this is asked before interrupting or typing into it.
+pub fn program_running(terminal: &str) -> bool {
+    leader(terminal).map_or(true, |leader| leader.is_some_and(|leader| leader.busy))
+}
+
+/// The directory the shell on `terminal` is in.
+pub fn working_directory(terminal: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let pid = leader(terminal).ok()??.pid;
+    let path = output("readlink", &["-n", &format!("/proc/{pid}/cwd")])?;
+    (!path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path)))
 }
 
 /// Directory for sockets and helper files shared by the app and processes it
@@ -164,6 +260,57 @@ pub fn runtime_dir() -> Option<PathBuf> {
         Some(id) => runtime.join("app").join(id),
         None => runtime.join(crate::identity::APP_ID),
     })
+}
+
+/// Exit code of the askpass helper in the sandbox when it has no secret: the
+/// script around it asks. From the sandbox the terminal can be written to, but
+/// changing its mode stops the process and the answer would be seen.
+pub const ASK_ON_HOST: i32 = 75;
+
+/// What `ssh` runs on the host. Only the secret and the report of a connection
+/// need the application.
+fn helper_script(id: &str) -> String {
+    let flag = crate::connections::helper::ESTABLISHED_FLAG;
+    format!(
+        r#"#!/bin/sh
+run() {{ flatpak run --command=termora {id} "$@"; }}
+if [ "$1" = {flag} ]; then
+    run "$@"
+    exit
+fi
+hidden=
+case $SSH_ASKPASS_PROMPT in
+none) printf '%s\r\n' "$1" >/dev/tty; exit ;;
+confirm) ;;
+*)
+    case $1 in
+    *"(yes/no"*) ;;
+    *)
+        hidden=1
+        run "$@"
+        code=$?
+        [ "$code" = {ASK_ON_HOST} ] || exit "$code"
+        ;;
+    esac
+    ;;
+esac
+exec 3<>/dev/tty || exit 1
+if [ "$hidden" ]; then
+    saved=$(stty -g <&3) || exit 1
+    trap 'stty "$saved" <&3' EXIT
+    trap 'exit 1' HUP INT TERM
+    stty -echo <&3 || exit 1
+fi
+printf '%s' "$1" >&3
+IFS= read -r answer <&3 || exit 1
+[ -z "$hidden" ] || echo >&3
+if [ "$SSH_ASKPASS_PROMPT" = confirm ]; then
+    [ "$answer" = y ] || [ "$answer" = Y ]
+    exit
+fi
+printf '%s\n' "$answer"
+"#
+    )
 }
 
 /// Path of an executable that runs this binary, usable by host processes
@@ -184,10 +331,7 @@ pub fn helper_executable() -> Option<String> {
     let dir = runtime_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join("termora-helper");
-    let script = format!(
-        "#!/bin/sh\nexec flatpak run --command=termora {} \"$@\"\n",
-        shlex::try_quote(id).ok()?
-    );
+    let script = helper_script(&shlex::try_quote(id).ok()?);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
         let tmp = dir.join("termora-helper.tmp");
         let _ = std::fs::remove_file(&tmp);
@@ -239,6 +383,41 @@ mod tests {
             _ => None,
         });
         assert_eq!(records, b"SECRET_TOKEN=s3cr3t value\0TERM=xterm-256color\0");
+    }
+
+    #[test]
+    fn the_host_tells_who_has_a_terminal() {
+        let found = leaders(
+            "  1  1  1 -1 ?\n 50 50 50 50 pts/3\n 60 60 60 72 pts/4\n 72 60 72 72 pts/4\n\
+             80 80 80 -1 pts/5\nbroken line\n",
+        );
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found["pts/3"],
+            Leader {
+                pid: 50,
+                busy: false
+            }
+        );
+        assert_eq!(
+            found["pts/4"],
+            Leader {
+                pid: 60,
+                busy: true
+            }
+        );
+        assert!(!found["pts/5"].busy);
+    }
+
+    #[test]
+    fn the_host_script_is_valid_and_names_the_application() {
+        let script = helper_script("io.example.App");
+        assert!(script.contains("--command=termora io.example.App \"$@\""));
+        let status = Command::new("sh")
+            .args(["-n", "-c", &script])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     fn args_names() -> String {

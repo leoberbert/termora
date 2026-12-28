@@ -134,7 +134,7 @@ impl App {
                 widget::button::custom(
                     widget::row::with_capacity(2)
                         .push(
-                            widget::icon::from_name(page.icon())
+                            crate::icon_cache::from_name(page.icon())
                                 .size(16)
                                 .icon()
                                 .opacity(0.7),
@@ -641,7 +641,7 @@ impl App {
                         widget::row::with_capacity(2)
                             .push(widget::text::body(keys))
                             .push(
-                                widget::icon::from_name("changes-prevent-symbolic")
+                                crate::icon_cache::from_name("changes-prevent-symbolic")
                                     .size(14)
                                     .icon()
                                     .opacity(0.7),

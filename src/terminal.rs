@@ -27,7 +27,9 @@ use indexmap::IndexSet;
 use std::{
     borrow::Cow,
     collections::HashMap,
+    ffi::CStr,
     fs, io, mem,
+    os::fd::AsRawFd,
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
@@ -267,6 +269,8 @@ pub struct Terminal {
     search_regex_opt: Option<RegexSearch>,
     search_value: String,
     shell_pid: Option<u32>,
+    /// Name of the terminal on the host, like `pts/3`, inside Flatpak.
+    host_terminal: Option<String>,
     size: Size,
     use_bright_bold: bool,
     zoom_adj: i8,
@@ -344,7 +348,17 @@ impl Terminal {
         if options.shell.is_none() {
             options.shell = crate::host::default_shell(&options.env);
         }
+        let sandboxed = crate::host::flatpak_id().is_some();
+        if sandboxed
+            && let Some(directory) = options.working_directory.take()
+            && let Ok(directory) = directory.into_os_string().into_string()
+        {
+            options
+                .env
+                .insert(crate::host::DIRECTORY_ENV.to_string(), directory);
+        }
         let pty = tty::new(&options, size.into(), window_id)?;
+        let host_terminal = sandboxed.then(|| terminal_name(pty.file())).flatten();
         #[cfg(not(windows))]
         let shell_pid = Some(pty.child().id());
         #[cfg(windows)]
@@ -381,6 +395,7 @@ impl Terminal {
             search_regex_opt: None,
             search_value: String::new(),
             shell_pid,
+            host_terminal,
             size,
             tab_title_override,
             term,
@@ -505,10 +520,10 @@ impl Terminal {
     }
 
     /// The shell is running a program: the terminal belongs to another process
-    /// group than its own. Unknown in a sandbox, where the shell runs outside.
+    /// group than its own.
     pub fn program_running(&self) -> bool {
-        if crate::host::flatpak_id().is_some() {
-            return false;
+        if let Some(terminal) = &self.host_terminal {
+            return crate::host::program_running(terminal);
         }
         self.shell_pid
             .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/stat")).ok())
@@ -516,6 +531,10 @@ impl Terminal {
     }
 
     pub fn working_directory(&self) -> Option<PathBuf> {
+        if let Some(terminal) = &self.host_terminal {
+            return crate::host::working_directory(terminal);
+        }
+
         #[cfg(target_os = "linux")]
         {
             let shell_pid = self.shell_pid?;
@@ -1340,6 +1359,18 @@ impl<'a, T> Iterator for HintPostProcessor<'a, T> {
 
         Some(next_match)
     }
+}
+
+/// Name of the terminal behind a PTY's controlling side, without `/dev/`.
+fn terminal_name(pty: &fs::File) -> Option<String> {
+    let mut name = [0; 64];
+    // SAFETY: `pty` is open and the length is the buffer's.
+    if unsafe { libc::ptsname_r(pty.as_raw_fd(), name.as_mut_ptr(), name.len()) } != 0 {
+        return None;
+    }
+    // SAFETY: on success the buffer has a terminated string.
+    let name = unsafe { CStr::from_ptr(name.as_ptr()) }.to_str().ok()?;
+    Some(name.strip_prefix("/dev/")?.to_string())
 }
 
 /// Whether another process group than the shell's has the terminal, from the

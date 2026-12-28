@@ -1468,7 +1468,14 @@ impl SessionsPanel {
         let folders = match (purpose, &self.mode) {
             (Purpose::IdentityFile, Mode::Editing(editor)) => editor.key_folders(&home),
             (Purpose::ImportZash, _) => vec![
-                std::env::var_os("XDG_CONFIG_HOME")
+                // Flatpak gives the application a configuration of its own.
+                std::env::var_os("HOST_XDG_CONFIG_HOME")
+                    .or_else(|| {
+                        crate::host::flatpak_id()
+                            .is_none()
+                            .then(|| std::env::var_os("XDG_CONFIG_HOME"))
+                            .flatten()
+                    })
                     .map_or_else(|| home.join(".config"), PathBuf::from)
                     .join("zashterminal"),
             ],
@@ -3212,7 +3219,7 @@ impl SessionsPanel {
             .align_y(Alignment::Center);
         if status.and_then(TunnelStatus::error).is_none() {
             let mut action_button =
-                widget::button::icon(widget::icon::from_name(action_icon).size(16)).padding(6);
+                widget::button::icon(crate::icon_cache::from_name(action_icon).size(16)).padding(6);
             if let Some(action) = action {
                 action_button = action_button.on_press(action);
             }
@@ -3417,7 +3424,7 @@ impl SessionsPanel {
                     .push(widget::container(muted(count)).width(Length::Fill))
                     .push(widget::tooltip(
                         widget::button::custom(
-                            widget::icon::from_name("edit-delete-symbolic").size(16),
+                            crate::icon_cache::from_name("edit-delete-symbolic").size(16),
                         )
                         .on_press(SessionsMessage::AskClearHistory)
                         .padding(8)
@@ -3895,14 +3902,18 @@ impl SessionsPanel {
         let mut trailing: Vec<Element<'_, SessionsMessage>> = Vec::new();
         let mut trailing_width = 0.0;
         if favorite {
-            trailing.push(widget::icon::from_name("starred-symbolic").size(12).into());
+            trailing.push(
+                crate::icon_cache::from_name("starred-symbolic")
+                    .size(12)
+                    .into(),
+            );
             trailing_width += 18.0;
         }
         // Explained in the row's tooltip: a tooltip of its own would show
         // next to the row's one.
         if tunnels {
             trailing.push(
-                widget::icon::from_name(View::Tunnels.icon())
+                crate::icon_cache::from_name(View::Tunnels.icon())
                     .size(14)
                     .into(),
             );
@@ -4445,7 +4456,7 @@ impl SessionsPanel {
             content = content.push(
                 widget::container(
                     widget::row::with_capacity(2)
-                        .push(widget::icon::from_name("dialog-error-symbolic").size(16))
+                        .push(crate::icon_cache::from_name("dialog-error-symbolic").size(16))
                         .push(widget::text::body(error.clone()).width(Length::Fill))
                         .spacing(spacing.space_xs)
                         .align_y(Alignment::Center),
@@ -4512,7 +4523,7 @@ impl SessionsPanel {
                     widget::button::custom(
                         widget::row::with_capacity(2)
                             .push(
-                                widget::icon::from_name(page.icon())
+                                crate::icon_cache::from_name(page.icon())
                                     .size(16)
                                     .icon()
                                     .opacity(0.7),
@@ -4982,7 +4993,7 @@ fn tunnel_card<'a>(tunnel: &Tunnel, narrow: bool) -> Element<'a, SessionsMessage
 fn warning_line<'a>(text: String) -> Element<'a, SessionsMessage> {
     widget::row::with_capacity(2)
         .push(
-            widget::icon::from_name("dialog-warning-symbolic")
+            crate::icon_cache::from_name("dialog-warning-symbolic")
                 .size(14)
                 .icon()
                 .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|t| {
@@ -5171,7 +5182,7 @@ fn tunnel_list_view(editor: &Editor) -> Vec<Element<'_, SessionsMessage>> {
     }
     rows.push(
         widget::button::standard(fl!("tunnels-add"))
-            .leading_icon(widget::icon::from_name("list-add-symbolic").size(16))
+            .leading_icon(crate::icon_cache::from_name("list-add-symbolic").size(16))
             .on_press(SessionsMessage::TunnelAdd)
             .into(),
     );

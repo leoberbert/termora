@@ -57,7 +57,6 @@ use config::{
 mod config;
 mod mouse_reporter;
 
-use icon_cache::IconCache;
 mod icon_cache;
 
 use key_bind::key_binds;
@@ -107,7 +106,6 @@ use clap_lex::RawArgs;
 
 static TAB_NAME_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
 static PASTE_CANCEL_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
-static ICON_CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(|| Mutex::new(IconCache::new()));
 
 /// Width range of a terminal tab, so a few tabs do not stretch across wide
 /// windows and many tabs stay readable before overflowing.
@@ -119,8 +117,7 @@ const TAB_GAP: u16 = 6;
 const TAB_CHARS: usize = 24;
 
 pub fn icon_cache_get(name: &'static str, size: u16) -> widget::icon::Icon {
-    let mut icon_cache = ICON_CACHE.lock().unwrap();
-    icon_cache.get(name, size)
+    icon_cache::from_name(name).size(size).icon()
 }
 
 /// Runs application with these settings
@@ -244,6 +241,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Set settings
     let mut settings = Settings::default();
     settings = settings.theme(config.ui_theme());
+    if let Some(icons) = icon_cache::toolkit_theme() {
+        settings = settings.default_icon_theme(icons);
+    }
     // Closing from the window manager asks the same as the close button.
     settings = settings.exit_on_close(false);
     #[cfg(feature = "wayland")]
@@ -2076,7 +2076,7 @@ impl App {
                     }
                 }),
             );
-            let button = widget::button::custom(widget::icon::from_name(icon).size(20))
+            let button = widget::button::custom(crate::icon_cache::from_name(icon).size(20))
                 .on_press(message)
                 .padding(8)
                 .class(design::activity_button(selected))
@@ -2262,7 +2262,7 @@ impl App {
                 })
                 .collect();
             for (entity, name) in updates {
-                tabs.icon_set(entity, widget::icon::from_name(name).size(16).icon());
+                tabs.icon_set(entity, crate::icon_cache::from_name(name).size(16).icon());
                 tabs.data_set(entity, TabIcon(name));
             }
         }
@@ -6855,7 +6855,7 @@ impl App {
                 };
                 let state = widget::row::with_capacity(2)
                     .push(
-                        widget::icon::from_name(connection.state.icon_name())
+                        crate::icon_cache::from_name(connection.state.icon_name())
                             .size(14)
                             .icon()
                             .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |_| {
@@ -6922,7 +6922,7 @@ impl App {
             row = row.push(widget::tooltip(
                 widget::row::with_capacity(2)
                     .push(
-                        widget::icon::from_name("media-record-symbolic")
+                        crate::icon_cache::from_name("media-record-symbolic")
                             .size(12)
                             .icon()
                             .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |_| {
@@ -7073,7 +7073,7 @@ impl App {
                 widget::button::custom(
                     widget::row::with_capacity(2)
                         .push(
-                            widget::icon::from_name(sessions::panel::View::Broadcast.icon())
+                            crate::icon_cache::from_name(sessions::panel::View::Broadcast.icon())
                                 .size(14)
                                 .icon()
                                 .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |_| {
@@ -7132,7 +7132,7 @@ impl App {
                 ),
             };
         let row = widget::row::with_capacity(4)
-            .push(widget::icon::from_name(icon).size(16))
+            .push(crate::icon_cache::from_name(icon).size(16))
             // Clipped, never wrapped: narrow split panes keep one line.
             .push(
                 widget::container(
@@ -7146,7 +7146,7 @@ impl App {
                     .on_press(Message::SshReconnect(pane, entity)),
             )
             .push(widget::tooltip(
-                widget::button::icon(widget::icon::from_name("window-close-symbolic"))
+                widget::button::icon(crate::icon_cache::from_name("window-close-symbolic"))
                     .on_press(Message::TabCloseIn(pane, entity)),
                 widget::text::caption(fl!("ssh-close-terminal")),
                 widget::tooltip::Position::Top,
@@ -7262,7 +7262,7 @@ fn established(
 }
 
 fn muted_status_icon<'a>(name: &'static str) -> Element<'a, Message> {
-    widget::icon::from_name(name)
+    crate::icon_cache::from_name(name)
         .size(14)
         .icon()
         .opacity(0.7)

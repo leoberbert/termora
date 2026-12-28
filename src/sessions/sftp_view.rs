@@ -1315,7 +1315,7 @@ impl SftpView {
         // Who the operations go to, always visible.
         let mut identity = widget::row::with_capacity(5)
             .push(
-                widget::icon::from_name("network-server-symbolic")
+                crate::icon_cache::from_name("network-server-symbolic")
                     .size(16)
                     .icon()
                     .opacity(0.7),
@@ -1552,7 +1552,7 @@ impl SftpView {
         let mut identity = widget::row::with_capacity(6)
             .push(widget::Space::new().width(Length::Fill).height(1))
             .push(
-                widget::icon::from_name("network-server-symbolic")
+                crate::icon_cache::from_name("network-server-symbolic")
                     .size(16)
                     .icon()
                     .opacity(0.7),
@@ -1773,7 +1773,7 @@ impl SftpView {
                 widget::button::custom(
                     widget::row::with_capacity(2)
                         .push(
-                            widget::icon::from_name("go-up-symbolic")
+                            crate::icon_cache::from_name("go-up-symbolic")
                                 .size(16)
                                 .icon()
                                 .opacity(0.7),
@@ -1875,7 +1875,7 @@ impl SftpView {
         };
         let mut row = widget::row::with_capacity(8)
             .push(
-                widget::icon::from_name(if entry.is_dir {
+                crate::icon_cache::from_name(if entry.is_dir {
                     "folder-symbolic"
                 } else {
                     "text-x-generic-symbolic"
@@ -2070,7 +2070,7 @@ impl SftpView {
         let label = widget::text::body(shown).wrapping(cosmic::iced::widget::text::Wrapping::None);
         let row = widget::row::with_capacity(3)
             .push(
-                widget::icon::from_name(if entry.is_dir {
+                crate::icon_cache::from_name(if entry.is_dir {
                     "folder-symbolic"
                 } else {
                     "text-x-generic-symbolic"
@@ -2313,7 +2313,7 @@ impl SftpView {
             };
             let mut name = widget::row::with_capacity(3)
                 .push(
-                    widget::icon::from_name(if row.upload {
+                    crate::icon_cache::from_name(if row.upload {
                         "document-send-symbolic"
                     } else {
                         "folder-download-symbolic"
@@ -2520,7 +2520,7 @@ fn icon_button<'a>(
     message: SftpMessage,
 ) -> Element<'a, SftpMessage> {
     widget::tooltip(
-        widget::button::icon(widget::icon::from_name(icon).size(16)).on_press(message),
+        widget::button::icon(crate::icon_cache::from_name(icon).size(16)).on_press(message),
         widget::text::caption(tooltip),
         widget::tooltip::Position::Bottom,
     )

@@ -122,6 +122,9 @@ fn askpass(prompt: OsString) -> i32 {
             }
         }
     }
+    if crate::host::flatpak_id().is_some() {
+        return crate::host::ASK_ON_HOST;
+    }
     match tty_read(&prompt, kind == Prompt::Question) {
         Ok(Some(mut answer)) => {
             answer.push('\n');

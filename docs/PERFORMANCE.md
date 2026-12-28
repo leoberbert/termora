@@ -414,3 +414,17 @@ Niri em Wayland, RTX 3060, `cargo run` (dependências otimizadas, Termora sem ot
 Nas sessões, na digitação e no diálogo, os quadros são limitados pelas mudanças na tela, não pelo desenho. Repouso: 0,00% sem a placa. A imagem é a mesma: diferença máxima de 2 níveis em 255 numa tela cheia de texto. Não medido em placas Intel ou AMD, nem com escala fracionária.
 
 A recuperação depois de perder a placa levou de 275 a 316 ms, com a perda simulada no wgpu; a troca para o desenho sem a placa, cerca de 1 ms.
+
+## Flatpak e ícones embutidos (2026-12-28)
+
+Niri em Wayland, RTX 3060, Flatpak instalado (runtime 26.08), perfil isolado, uma execução.
+
+| Medida | Valor |
+|---|---:|
+| Compilação do Flatpak (sem cache) | 311 s |
+| Arquivo `.flatpak` | 13 MB |
+| RSS com a janela aberta | 230 MiB |
+| CPU em repouso, 10 s | 0,1 % |
+| Pergunta ao host (`flatpak-spawn --host ps`) | 21 ms |
+
+A pergunta ao host ocorre ao fechar abas ou a janela, e no máximo uma vez por segundo com o broadcast aberto. Janela pronta, lote PTY e encerramento não foram medidos de novo.

@@ -20,6 +20,10 @@ Cópia de `iced_graphics`, `iced_renderer`, `iced_tiny_skia`, `iced_wgpu` e `ice
 
 Ao atualizar a libcosmic: comparar os cinco crates com a revisão antiga para isolar os ajustes, copiar os da nova revisão, reaplicá-los e atualizar o hash acima. Se o upstream já tiver os dois ajustes, remover a pasta e o `[patch]`.
 
+## Ícones
+
+`res/icons/*-symbolic.svg` vêm do COSMIC Terminal e do [cosmic-icons](https://github.com/pop-os/cosmic-icons) (CC-BY-SA-4.0 e GPL-3.0-only), da System76; `checkbox`, `starred`, `non-starred` e `view-grid` vêm do [adwaita-icon-theme](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) (LGPL-3.0-or-later ou CC-BY-SA-3.0-US), do GNOME. Sem alterações, exceto os do estado do sistema e do painel lateral, que são do Termora.
+
 ## Divergências deliberadas da Fase 1
 
 Renomeados: pacote/binário (`termora`), ID da aplicação `io.github.leoberbert.Termora` (`src/identity.rs`, única fonte para código, janela, namespace de configuração e Secret Service), recursos desktop/AppStream/ícones, tipo MIME do drag de abas (`x-termora/tab`) e pacotes Debian. Mantidos para facilitar a integração futura: o crate de tradução (`cosmic_term`, via `i18n.toml`), as chaves Fluent `cosmic-terminal`/`comment` não usadas, os nomes de esquemas embutidos `COSMIC Dark/Light` (persistidos em configuração) e os diretórios `CosmicTk`/`CosmicTheme.*` do toolkit, que aparecem no config home ao lado dos do aplicativo e são compartilhados com o COSMIC Terminal (não verificado se algum arquivo é escrito neles).

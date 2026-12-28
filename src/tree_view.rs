@@ -135,7 +135,7 @@ pub fn section<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let row = widget::row::with_capacity(3)
         .push(
-            widget::icon::from_name(chevron(!collapsed))
+            crate::icon_cache::from_name(chevron(!collapsed))
                 .size(12)
                 .icon()
                 .opacity(0.7),
@@ -265,7 +265,7 @@ pub fn with_menu<'a, M: Clone + 'static>(
         .filter_map(|(i, entry)| match entry {
             Some((icon, label, message)) => Some(widget::menu::Tree::new(Element::from(
                 widget::menu::menu_button(vec![
-                    widget::icon::from_name(icon)
+                    crate::icon_cache::from_name(icon)
                         .size(16)
                         .icon()
                         .opacity(0.7)
@@ -294,7 +294,7 @@ pub fn with_menu<'a, M: Clone + 'static>(
 }
 
 pub fn muted_icon<'a, M: 'static>(name: &'static str) -> Element<'a, M> {
-    widget::icon::from_name(name)
+    crate::icon_cache::from_name(name)
         .size(16)
         .icon()
         .opacity(0.7)
@@ -336,7 +336,7 @@ pub fn icon_action<'a, M: Clone + 'static>(
     message: M,
 ) -> Element<'a, M> {
     widget::tooltip(
-        widget::button::icon(widget::icon::from_name(icon).size(16))
+        widget::button::icon(crate::icon_cache::from_name(icon).size(16))
             .on_press(message)
             .padding(6),
         widget::text::caption(tooltip),
@@ -347,7 +347,7 @@ pub fn icon_action<'a, M: Clone + 'static>(
 
 pub fn empty_state<'a, M: 'static>(icon: &'static str, text: String) -> Element<'a, M> {
     widget::column::with_capacity(2)
-        .push(widget::icon::from_name(icon).size(32))
+        .push(crate::icon_cache::from_name(icon).size(32))
         .push(
             widget::text::caption(text)
                 .align_x(cosmic::iced::alignment::Horizontal::Center)

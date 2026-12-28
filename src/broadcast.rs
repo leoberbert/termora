@@ -623,7 +623,7 @@ impl Broadcast {
         // The whole row toggles; the box only shows the state.
         let mut row = widget::row::with_capacity(3)
             .push(
-                widget::icon::from_name(if selected {
+                crate::icon_cache::from_name(if selected {
                     "checkbox-checked-symbolic"
                 } else {
                     "checkbox-symbolic"
@@ -1187,7 +1187,7 @@ fn badge<'a>() -> Element<'a, Message> {
 
 fn empty<'a>(title: String, body: String) -> Element<'a, Message> {
     widget::column::with_capacity(3)
-        .push(widget::icon::from_name(View::Broadcast.icon()).size(32))
+        .push(crate::icon_cache::from_name(View::Broadcast.icon()).size(32))
         .push(widget::text::body(title).align_x(Alignment::Center))
         .push(
             widget::text::caption(body)
@@ -1203,7 +1203,7 @@ fn empty<'a>(title: String, body: String) -> Element<'a, Message> {
 
 fn icon_button<'a>(icon: &'static str, tooltip: String, message: Message) -> Element<'a, Message> {
     widget::tooltip(
-        widget::button::icon(widget::icon::from_name(icon).size(16)).on_press(message),
+        widget::button::icon(crate::icon_cache::from_name(icon).size(16)).on_press(message),
         widget::text::caption(tooltip),
         widget::tooltip::Position::Bottom,
     )

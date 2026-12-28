@@ -14,7 +14,7 @@ Homepage: https://github.com/leoberbert/termora
 
 Package: termora
 Architecture: amd64 arm64
-Depends: ${misc:Depends}, ${shlibs:Depends}, openssh-client, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-xcb1, libxi6, libegl1, libvulkan1
+Depends: ${misc:Depends}, ${shlibs:Depends}, adwaita-icon-theme, openssh-client, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-xcb1, libxi6, libegl1, libvulkan1
 Recommends: gnome-keyring | kwalletmanager, fonts-noto-mono
 Provides: x-terminal-emulator
 Description: Terminal emulator with SSH session management

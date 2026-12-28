@@ -20,6 +20,7 @@ BuildRequires:  libxkbcommon-devel
 BuildRequires:  desktop-file-utils
 BuildRequires:  libappstream-glib
 
+Requires:       adwaita-icon-theme
 Requires:       openssh-clients
 Requires:       libxkbcommon
 Requires:       libxkbcommon-x11

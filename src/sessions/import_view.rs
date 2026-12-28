@@ -600,7 +600,7 @@ fn skipped_view(skipped: &[String], open: bool) -> Option<Element<'_, ImportMess
     let title = widget::button::custom(
         widget::row::with_capacity(2)
             .push(
-                widget::icon::from_name(if open {
+                crate::icon_cache::from_name(if open {
                     "pan-down-symbolic"
                 } else {
                     "pan-end-symbolic"

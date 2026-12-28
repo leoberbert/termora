@@ -18,11 +18,24 @@ finish-args:
   - --talk-name=org.freedesktop.Flatpak
   # Passwords and passphrases in the Secret Service.
   - --talk-name=org.freedesktop.secrets
-  # SFTP downloads (progress and removal of cancelled partial files).
-  - --filesystem=xdg-download
+  # Files to send and receive by SFTP, private keys, ~/.ssh/config, imports and
+  # session logs. Gives nothing that running programs on the host does not.
+  - --filesystem=host
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 modules:
+  # Icons of libcosmic's widgets and file picker; the host may not have them.
+  - name: cosmic-icons
+    buildsystem: simple
+    build-commands:
+      - install -d /app/share/icons/Cosmic
+      - cp -r freedesktop/scalable extra/scalable index.theme /app/share/icons/Cosmic/
+      - install -Dm0644 -t /app/share/licenses/cosmic-icons COPYING LICENSE
+    sources:
+      - type: git
+        url: https://github.com/pop-os/cosmic-icons.git
+        tag: epoch-1.12.0
+        commit: f1a282a0822aed1f0083dd2ab2e6c65bd5b401eb
   - name: termora
     buildsystem: simple
     build-options:

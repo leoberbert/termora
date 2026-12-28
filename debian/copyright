@@ -6,3 +6,14 @@ Files: *
 Copyright: System76 <info@system76.com>
  2026 Termora contributors
 License: GPL-3.0
+
+Files: res/icons/*-symbolic.svg
+Copyright: System76 <info@system76.com>
+License: CC-BY-SA-4.0
+
+Files: res/icons/checkbox-symbolic.svg
+ res/icons/non-starred-symbolic.svg
+ res/icons/starred-symbolic.svg
+ res/icons/view-grid-symbolic.svg
+Copyright: GNOME Project
+License: LGPL-3.0-or-later or CC-BY-SA-3.0-US

@@ -2,6 +2,8 @@
 
 ## Não lançado
 
+- Ícones da interface agora vêm no próprio programa: sem o tema de ícones do COSMIC instalado, vários não apareciam. Os pacotes `.deb`, `.rpm` e Arch passam a depender do `adwaita-icon-theme`, usado nos botões da janela quando falta o tema do COSMIC.
+- Flatpak: acesso aos arquivos do usuário, para enviar por SFTP, escolher chaves, ler o `~/.ssh/config`, importar e salvar as preferências; aviso ao fechar uma aba ou enviar broadcast com um programa em execução; "Novas abas herdam o diretório"; e, com senha guardada, resposta à pergunta de chave de um servidor novo e à senha recusada.
 - Identidade do projeto: autor no `Cargo.toml`, README novo, metainfo e tela Sobre dizem que o Termora é baseado no COSMIC Terminal, sem link externo; o aviso de copyright exigido pela GPL foi mantido. Template de PR próprio.
 - Release: binário portátil para Linux (`termora-VERSÃO-linux-x86_64.tar.gz` e `-aarch64.tar.gz`, glibc 2.39+), junto dos pacotes `.deb`, `.rpm`, Arch e Flatpak.
 - CI dos pacotes (`packaging.yml`): pacote Arch com `namcap` e `.SRCINFO`, Flatpak com `flatpak-builder-lint`, em PRs que mexem no empacotamento.

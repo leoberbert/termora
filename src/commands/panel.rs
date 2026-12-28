@@ -1030,7 +1030,7 @@ impl CommandsPanel {
             .spacing(6)
             .align_y(Alignment::Center);
         if favorite {
-            content = content.push(widget::icon::from_name("starred-symbolic").size(12));
+            content = content.push(crate::icon_cache::from_name("starred-symbolic").size(12));
         }
         let id = id.to_string();
         let is_favorite = command.is_some_and(|c| c.favorite);
@@ -1138,7 +1138,7 @@ impl CommandsPanel {
             .spacing(8)
             .align_y(Alignment::Center);
         if command.favorite {
-            title = title.push(widget::icon::from_name("starred-symbolic").size(12));
+            title = title.push(crate::icon_cache::from_name("starred-symbolic").size(12));
         }
         let path = folder_path(&self.library.folders, command.folder_id.as_deref());
         if !path.is_empty() {
@@ -1428,7 +1428,7 @@ fn muted<'a>(text: String) -> Element<'a, Message> {
 
 fn empty<'a>() -> Element<'a, Message> {
     widget::column::with_capacity(5)
-        .push(widget::icon::from_name(View::Commands.icon()).size(32))
+        .push(crate::icon_cache::from_name(View::Commands.icon()).size(32))
         .push(widget::text::body(fl!("commands-empty-title")).align_x(Alignment::Center))
         .push(
             widget::text::caption(fl!("commands-empty-body"))

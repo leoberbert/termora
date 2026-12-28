@@ -21,5 +21,6 @@ O Termora precisa de pacotes para Arch/AUR, Debian/Ubuntu, Fedora e Flatpak. O `
 
 ## Consequências
 
+- `--filesystem=host` acompanha essa permissão: sem ele, chaves, `~/.ssh/config`, envios por SFTP e preferências ficavam fora do alcance, sem ganho de segurança.
 - `--talk-name=org.freedesktop.Flatpak` é uma saída completa do sandbox (igual a outros terminais em Flatpak) e `--device=all` dá o devpts do host.
-- No Flatpak o broker de credenciais só confere o token de uso único (o pid do `ssh` está em outro namespace) e "herdar diretório" não funciona; ver [empacotamento](../PACKAGING.md).
+- No Flatpak o broker de credenciais só confere o token de uso único (o pid do `ssh` está em outro namespace); ver [empacotamento](../PACKAGING.md).
