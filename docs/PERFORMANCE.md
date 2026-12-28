@@ -397,3 +397,20 @@ Niri em Wayland, RTX 3060, `--release`, 1280×860, duas rodadas; repouso em 12 s
 | 0,04% / 0,04% | 0,52 s / 0,59 s | 230 / 230 MiB |
 
 Antes: 0,00%, 0,77 s (em tela cheia) e 228 MiB. O `~/.ssh/config` só é lido ao abrir o editor, fora da interface. Encerramento e tempo até a janela não foram medidos nesta etapa.
+
+## Desenho sem a placa e recuperação da placa (2026-12-28)
+
+Niri em Wayland, RTX 3060, `cargo run` (dependências otimizadas, Termora sem otimização), tela cheia em 1920×1080, uma rodada de 3 s por linha.
+
+| Ação | Sem a placa, antes | Sem a placa, agora | Placa (Vulkan) |
+|---|---:|---:|---:|
+| Ponteiro nos ícones | 9,0 quadros/s, 88% de CPU | 48,4, 38% | 57,2, 33% |
+| Ponteiro nas sessões | 10,3, 94% | 24,8, 42% | 25,2, 20% |
+| Rolagem do terminal | 9,9, 84% | 52,3, 104% | 53,0, 94% |
+| Digitação | 12,6, 101% | 18,6, 34% | 18,8, 55% |
+| Ponteiro num diálogo | 8,6, 88% | 16,6, 18% | 16,2, 16% |
+| `seq 200000` (CPU) | 1,40 s | 1,26 s | 1,18 s |
+
+Nas sessões, na digitação e no diálogo, os quadros são limitados pelas mudanças na tela, não pelo desenho. Repouso: 0,00% sem a placa. A imagem é a mesma: diferença máxima de 2 níveis em 255 numa tela cheia de texto. Não medido em placas Intel ou AMD, nem com escala fracionária.
+
+A recuperação depois de perder a placa levou de 275 a 316 ms, com a perda simulada no wgpu; a troca para o desenho sem a placa, cerca de 1 ms.

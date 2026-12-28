@@ -89,6 +89,15 @@ opt-level = 3
 inherits = "release"
 debug = true
 
+# Iced as in the locked libcosmic, plus recovery from the loss of the graphics
+# device and a faster software renderer. See docs/adr/0007-iced-com-recuperacao-da-placa.md.
+[patch.'https://github.com/pop-os/libcosmic.git']
+iced_graphics = { path = "crates/iced/graphics" }
+iced_renderer = { path = "crates/iced/renderer" }
+iced_tiny_skia = { path = "crates/iced/tiny_skia" }
+iced_wgpu = { path = "crates/iced/wgpu" }
+iced_winit = { path = "crates/iced/winit" }
+
 # [patch.'https://github.com/pop-os/libcosmic']
 # libcosmic = { path = "../libcosmic" }
 # cosmic-config = { path = "../libcosmic/cosmic-config" }

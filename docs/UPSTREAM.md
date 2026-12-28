@@ -14,6 +14,12 @@
 3. Repetir build/testes com `--locked`, smoke em Wayland/X11 e o recorte da [baseline](PERFORMANCE.md) que for afetado. Registrar novo hash e conflitos relevantes.
 4. Enviar correções genéricas ao upstream quando couber. Não resolver divergência com um segundo renderer ou um fork de libcosmic por padrão.
 
+## Iced em `crates/iced`
+
+Cópia de `iced_graphics`, `iced_renderer`, `iced_tiny_skia`, `iced_wgpu` e `iced_winit` (MIT, licença em `crates/iced/LICENSE`) da libcosmic `772881a0d21aa7b445e503d3dbe67ab8ceacc2d2`, com a recuperação da placa de vídeo e o desenho sem ela mais rápido; motivo e desenho no [ADR 0007](adr/0007-iced-com-recuperacao-da-placa.md). Os `Cargo.toml` têm as dependências do workspace original escritas por extenso.
+
+Ao atualizar a libcosmic: comparar os cinco crates com a revisão antiga para isolar os ajustes, copiar os da nova revisão, reaplicá-los e atualizar o hash acima. Se o upstream já tiver os dois ajustes, remover a pasta e o `[patch]`.
+
 ## Divergências deliberadas da Fase 1
 
 Renomeados: pacote/binário (`termora`), ID da aplicação `io.github.leoberbert.Termora` (`src/identity.rs`, única fonte para código, janela, namespace de configuração e Secret Service), recursos desktop/AppStream/ícones, tipo MIME do drag de abas (`x-termora/tab`) e pacotes Debian. Mantidos para facilitar a integração futura: o crate de tradução (`cosmic_term`, via `i18n.toml`), as chaves Fluent `cosmic-terminal`/`comment` não usadas, os nomes de esquemas embutidos `COSMIC Dark/Light` (persistidos em configuração) e os diretórios `CosmicTk`/`CosmicTheme.*` do toolkit, que aparecem no config home ao lado dos do aplicativo e são compartilhados com o COSMIC Terminal (não verificado se algum arquivo é escrito neles).

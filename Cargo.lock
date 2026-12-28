@@ -2980,7 +2980,6 @@ dependencies = [
 [[package]]
 name = "iced_graphics"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic.git#772881a0d21aa7b445e503d3dbe67ab8ceacc2d2"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -3010,7 +3009,6 @@ dependencies = [
 [[package]]
 name = "iced_renderer"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic.git#772881a0d21aa7b445e503d3dbe67ab8ceacc2d2"
 dependencies = [
  "iced_graphics",
  "iced_tiny_skia",
@@ -3038,7 +3036,6 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic.git#772881a0d21aa7b445e503d3dbe67ab8ceacc2d2"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -3055,7 +3052,6 @@ dependencies = [
 [[package]]
 name = "iced_wgpu"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic.git#772881a0d21aa7b445e503d3dbe67ab8ceacc2d2"
 dependencies = [
  "as-raw-xcb-connection",
  "bitflags 2.13.2",
@@ -3106,7 +3102,6 @@ dependencies = [
 [[package]]
 name = "iced_winit"
 version = "0.14.0"
-source = "git+https://github.com/pop-os/libcosmic.git#772881a0d21aa7b445e503d3dbe67ab8ceacc2d2"
 dependencies = [
  "build_helpers",
  "cosmic-client-toolkit",

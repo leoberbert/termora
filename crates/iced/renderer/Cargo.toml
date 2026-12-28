@@ -1,0 +1,39 @@
+[package]
+name = "iced_renderer"
+description = "The official renderer for iced"
+version = "0.14.0"
+edition = "2024"
+authors = ["H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"]
+license = "MIT"
+repository = "https://github.com/iced-rs/iced"
+homepage = "https://iced.rs"
+categories = ["gui"]
+keywords = ["gui", "ui", "graphics", "interface", "widgets"]
+
+# Upstream code: its warnings are not ours to fix here.
+[lints.rust]
+warnings = "allow"
+
+[lints.clippy]
+all = "allow"
+
+[features]
+wgpu = ["iced_wgpu/default"]
+wgpu-bare = ["iced_wgpu"]
+tiny-skia = ["iced_tiny_skia"]
+image = ["iced_tiny_skia?/image", "iced_wgpu?/image"]
+svg = ["iced_tiny_skia?/svg", "iced_wgpu?/svg"]
+geometry = ["iced_graphics/geometry", "iced_tiny_skia?/geometry", "iced_wgpu?/geometry"]
+web-colors = ["iced_wgpu?/web-colors"]
+webgl = ["iced_wgpu?/webgl"]
+fira-sans = ["iced_graphics/fira-sans"]
+strict-assertions = ["iced_wgpu?/strict-assertions"]
+x11 = ["iced_tiny_skia?/x11"]
+wayland = ["iced_tiny_skia?/wayland"]
+
+[dependencies]
+iced_graphics = { path = "../graphics" }
+iced_tiny_skia = { path = "../tiny_skia", default-features = false, optional = true }
+iced_wgpu = { path = "../wgpu", default-features = false, optional = true }
+log = "0.4"
+thiserror = "2"
