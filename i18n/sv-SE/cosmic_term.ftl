@@ -46,7 +46,6 @@ light = Ljust
 syntax-dark = Färgschema mörkt
 syntax-light = Färgschema ljust
 default-zoom-step = Zoom-steg
-opacity = Bakgrundens ogenomskinlighet
 
 ### Teckensnitt
 

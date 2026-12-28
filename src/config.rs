@@ -28,6 +28,33 @@ pub enum AppTheme {
     Nordic,
     Carbon,
     Paper,
+    AyuMirage,
+    CatppuccinLatte,
+    CatppuccinMocha,
+    Dracula,
+    EverforestDark,
+    EverforestGreen,
+    EverforestLight,
+    GitHubDark,
+    GitHubLight,
+    GruvboxDarkHard,
+    GruvboxLight,
+    HorizonDark,
+    KanagawaWave,
+    MaterialOcean,
+    Monokai,
+    Moonfly,
+    NightOwl,
+    Nord,
+    OneDarkPro,
+    OxocarbonDark,
+    Palenight,
+    PinkLight,
+    RosePine,
+    SolarizedDark,
+    SolarizedLight,
+    TokyoNight,
+    VsCodeDarkPlus,
 }
 
 impl AppTheme {
@@ -49,26 +76,22 @@ impl AppTheme {
                 t
             }
             Self::System => theme::system_preference(),
-            Self::Graphite | Self::Obsidian | Self::Nordic | Self::Carbon | Self::Paper => {
-                self.palette().unwrap_or(&design::NORDIC).theme()
-            }
+            _ => self.palette().unwrap_or(&design::NORDIC).theme(),
         }
     }
 
     /// Tokens of Termora's own themes; `None` for the desktop's.
     pub fn palette(&self) -> Option<&'static design::Palette> {
-        Some(match self {
-            Self::Graphite => &design::GRAPHITE,
-            Self::Obsidian => &design::OBSIDIAN,
-            Self::Nordic => &design::NORDIC,
-            Self::Carbon => &design::CARBON,
-            Self::Paper => &design::PAPER,
-            Self::Dark | Self::Light | Self::System => return None,
-        })
+        let index = Self::ALL.iter().position(|theme| theme == self)?;
+        design::palettes().nth(index.checked_sub(Self::DESKTOP)?)
     }
 
-    /// Order of the settings list (after "match desktop", dark and light).
-    pub const ALL: [Self; 8] = [
+    /// How many of [`Self::ALL`] come from the desktop instead of a palette.
+    const DESKTOP: usize = 3;
+
+    /// Order of the settings list: the desktop's themes, then the ones of
+    /// [`design::palettes`], in the same order.
+    pub const ALL: [Self; 35] = [
         Self::System,
         Self::Dark,
         Self::Light,
@@ -77,6 +100,33 @@ impl AppTheme {
         Self::Nordic,
         Self::Carbon,
         Self::Paper,
+        Self::AyuMirage,
+        Self::CatppuccinLatte,
+        Self::CatppuccinMocha,
+        Self::Dracula,
+        Self::EverforestDark,
+        Self::EverforestGreen,
+        Self::EverforestLight,
+        Self::GitHubDark,
+        Self::GitHubLight,
+        Self::GruvboxDarkHard,
+        Self::GruvboxLight,
+        Self::HorizonDark,
+        Self::KanagawaWave,
+        Self::MaterialOcean,
+        Self::Monokai,
+        Self::Moonfly,
+        Self::NightOwl,
+        Self::Nord,
+        Self::OneDarkPro,
+        Self::OxocarbonDark,
+        Self::Palenight,
+        Self::PinkLight,
+        Self::RosePine,
+        Self::SolarizedDark,
+        Self::SolarizedLight,
+        Self::TokyoNight,
+        Self::VsCodeDarkPlus,
     ];
 }
 
@@ -267,6 +317,8 @@ pub struct Config {
     pub font_stretch: u16,
     pub font_size_zoom_step_mul_100: u16,
     pub opacity: u8,
+    /// Asks the compositor to blur what shows through the terminal.
+    pub blur: bool,
     pub profiles: BTreeMap<ProfileId, Profile>,
     pub show_headerbar: bool,
     pub show_pane_borders: bool,
@@ -429,6 +481,7 @@ impl Default for Config {
             font_stretch: Stretch::Normal.to_number(),
             font_weight: Weight::NORMAL.0,
             opacity: 100,
+            blur: false,
             profiles: BTreeMap::new(),
             show_headerbar: true,
             show_pane_borders: false,
@@ -484,6 +537,7 @@ impl Config {
             font_size_zoom_step_mul_100,
             use_bright_bold,
             opacity,
+            blur,
             show_pane_borders,
             focus_follow_mouse,
             tab_new_inherit_working_directory,
@@ -511,6 +565,7 @@ impl Config {
             font_size_zoom_step_mul_100,
             use_bright_bold,
             opacity,
+            blur,
             show_pane_borders,
             focus_follow_mouse,
             tab_new_inherit_working_directory,
@@ -556,12 +611,8 @@ impl Config {
 
     pub fn color_scheme_kind(&self, system_theme: &theme::Theme) -> ColorSchemeKind {
         match self.app_theme {
-            AppTheme::Dark
-            | AppTheme::Graphite
-            | AppTheme::Obsidian
-            | AppTheme::Nordic
-            | AppTheme::Carbon => ColorSchemeKind::Dark,
-            AppTheme::Light | AppTheme::Paper => ColorSchemeKind::Light,
+            AppTheme::Dark => ColorSchemeKind::Dark,
+            AppTheme::Light => ColorSchemeKind::Light,
             AppTheme::System => {
                 if system_theme.theme_type.is_dark() {
                     ColorSchemeKind::Dark
@@ -569,6 +620,10 @@ impl Config {
                     ColorSchemeKind::Light
                 }
             }
+            _ => match self.app_theme.palette() {
+                Some(palette) if !palette.dark => ColorSchemeKind::Light,
+                _ => ColorSchemeKind::Dark,
+            },
         }
     }
 
@@ -609,8 +664,12 @@ impl Config {
         Metrics::new(font_size, line_height)
     }
 
+    /// Opacity of the terminal background. What is behind a window stands out
+    /// long before it is half visible, so the chosen transparency follows a
+    /// curve, the one of Zashterminal: gentle at first, complete at 100%.
     pub fn opacity_ratio(&self) -> f32 {
-        f32::from(self.opacity) / 100.0
+        let transparency = f32::from(100 - self.opacity.min(100)) / 100.0;
+        1.0 - transparency.powf(1.6)
     }
 
     // Get a sorted and adjusted for duplicates list of profile names and ids
@@ -694,6 +753,40 @@ mod tests {
     #[test]
     fn the_light_style_is_light_on_every_desktop() {
         assert!(!AppTheme::Light.theme().cosmic().is_dark);
+    }
+
+    #[test]
+    fn transparency_is_gentle_at_first_and_reaches_both_ends() {
+        let ratio = |transparency: u8| {
+            Config {
+                opacity: 100 - transparency,
+                ..Config::default()
+            }
+            .opacity_ratio()
+        };
+        assert_eq!(ratio(0), 1.0);
+        assert_eq!(ratio(100), 0.0);
+        assert!((0.90..0.95).contains(&ratio(20)));
+        assert!((1..=100).all(|step| ratio(step) < ratio(step - 1)));
+    }
+
+    /// Themes and palettes are matched by position.
+    #[test]
+    fn every_theme_has_the_palette_of_its_name() {
+        let plain = |name: &str| {
+            name.replace('+', "Plus")
+                .replace('é', "e")
+                .replace(' ', "")
+                .to_lowercase()
+        };
+        let (desktop, own) = AppTheme::ALL.split_at(AppTheme::DESKTOP);
+        assert!(desktop.iter().all(|theme| theme.palette().is_none()));
+        assert_eq!(own.len(), design::palettes().count());
+        for theme in own {
+            let palette = theme.palette().unwrap();
+            assert_eq!(plain(palette.name), format!("{theme:?}").to_lowercase());
+            assert_eq!(theme.theme().cosmic().is_dark, palette.dark);
+        }
     }
 
     #[test]

@@ -28,6 +28,12 @@
 - Importar do Zashterminal: o seletor abre na pasta onde ele guarda as sessões, e as sessões com senha chegam como "Somente senha".
 - Corrigido: nos diálogos, depois de acionar um botão com Enter, o primeiro clique do mouse se perdia.
 - Corrigido: fechar o seletor de arquivos pelo compositor (por exemplo, com Super+Q no niri) impedia abrir qualquer outro seletor até reiniciar o Termora.
+- 27 temas do Zashterminal: Ayu Mirage, Catppuccin (Latte e Mocha), Dracula, Everforest (Dark, Green e Light), GitHub (Dark e Light), Gruvbox (Dark Hard e Light), Horizon Dark, Kanagawa Wave, Material Ocean, Monokai, Moonfly, Night Owl, Nord, One Dark Pro, Oxocarbon Dark, Palenight, Pink Light, Rosé Pine, Solarized (Dark e Light), Tokyo Night e VS Code Dark+. O terminal usa as cores originais, e a interface acompanha. Também aparecem na lista de esquemas de cores, para combinar com outro tema.
+- "Esquemas de cores" no menu Exibir abre a página Aparência, onde ficam o tema e as cores do terminal.
+- "Opacidade do fundo" virou "Transparência do fundo", na página Aparência em vez de Terminal: 0% é sólido e, quanto maior, mais transparente. O efeito cresce aos poucos, como no Zashterminal: 20% é discreto. Por isso, a mesma escolha de antes fica menos transparente.
+- No niri, o fundo transparente mostra o que está atrás da janela também quando ela está em foco. Antes, a cor do anel de foco cobria tudo. A borda e os cantos passam a ser os do próprio niri, como no Alacritty. Requer `prefer-no-csd` na configuração do niri.
+- O fundo transparente continua transparente com a janela maximizada.
+- "Desfocar o fundo", em Aparência: borra o que aparece atrás do terminal transparente. Quem desfoca é o ambiente gráfico; onde ele não oferece isso, a opção aparece desativada. Desligada por padrão.
 - Tema Nordic por padrão, no lugar do Graphite. Um tema já escolhido é mantido.
 - A barra lateral e o painel de sessões deslizam ao abrir e fechar, com a mesma animação da tela Sobre.
 - Acabamento da 1.0.0-rc.1: sem frestas entre o terminal e a barra de status; cabeçalho em cor neutra por inteiro (menus, nova aba, minimizar, maximizar e fechar), que esmaece por igual sem foco, e título fixo “Termora”; menu Exibir com submenus Zoom, Abas e Divisões e itens alinhados que dizem Mostrar ou Ocultar conforme o painel, sem atalhos cortados; Sobre com o ícone, o autor e os links do Termora, mantendo o crédito ao COSMIC Terminal; contagens em português mostram zero em vez de "1".

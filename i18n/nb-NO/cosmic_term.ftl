@@ -25,7 +25,6 @@ new-profile = Ny profil
 make-default = Gjør til standard
 working-directory = Arbeidsmappe
 repository = Kodelager
-opacity = Bakgrunnsgjennomsiktighet
 font = Skrifttype
 advanced-font-settings = Avanserte skriftinnstillinger
 default-font = Skrifttype

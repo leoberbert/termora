@@ -49,7 +49,6 @@ hold = Paturēt
 remain-open = Palikt atvērtam pēc bērnprocesa beigām.
 syntax-dark = Tumšā krāsu shēma
 syntax-light = Gaišā krāsu shēma
-opacity = Fona necaurredzamība
 font = Fonts
 advanced-font-settings = Papildu fonta iestatījumi
 default-font = Fonts

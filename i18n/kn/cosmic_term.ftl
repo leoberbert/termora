@@ -41,7 +41,6 @@ light = ಲೈಟ್
 syntax-dark = ಬಣ್ಣ ಸ್ಕೀಮ್ ಡಾರ್ಕ್
 syntax-light = ಬಣ್ಣ ಸ್ಕೀಮ್ ಲೈಟ್
 default-zoom-step = ಜೂಮ್ ಹಂತಗಳು
-opacity = ಹಿನ್ನಲೆ ಪಾರದರ್ಶಕತೆ
 
 ### Font
 

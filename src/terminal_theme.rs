@@ -10,6 +10,7 @@ use crate::{
         COSMIC_THEME_DARK, COSMIC_THEME_LIGHT, ColorScheme, ColorSchemeAnsi, ColorSchemeKind,
     },
     design::{self, Palette},
+    ported_themes::{PORTED, Ported},
 };
 
 fn auto_colors() -> Colors {
@@ -255,13 +256,25 @@ pub fn terminal_themes() -> HashMap<(String, ColorSchemeKind), Colors> {
         (COSMIC_THEME_LIGHT.to_string(), ColorSchemeKind::Light),
         cosmic_light(),
     );
-    for (palette, ansi) in &THEMED {
+    let own = THEMED
+        .iter()
+        .map(|(palette, ansi)| (palette, themed(palette, palette.text, palette.text, ansi)));
+    let ported = PORTED.iter().map(|ported| {
+        let Ported {
+            palette,
+            foreground,
+            cursor,
+            ansi,
+        } = ported;
+        (palette, themed(palette, *foreground, *cursor, ansi))
+    });
+    for (palette, colors) in own.chain(ported) {
         let kind = if palette.dark {
             ColorSchemeKind::Dark
         } else {
             ColorSchemeKind::Light
         };
-        themes.insert((palette.name.to_string(), kind), themed(palette, ansi));
+        themes.insert((palette.name.to_string(), kind), colors);
     }
     themes
 }
@@ -328,7 +341,7 @@ const THEMED: [(Palette, Ansi); 5] = [
     ),
 ];
 
-fn themed(palette: &Palette, ansi: &Ansi) -> Colors {
+fn themed(palette: &Palette, foreground: u32, cursor: u32, ansi: &Ansi) -> Colors {
     /// How far dim text fades into the background.
     const DIM: f32 = 0.3;
     let color = |hex: u32| Rgb {
@@ -353,10 +366,10 @@ fn themed(palette: &Palette, ansi: &Ansi) -> Colors {
         colors[NamedColor::DimBlack as usize + i] = Some(dim(*normal));
     }
     // The background is left out: it is the interface theme's own.
-    colors[NamedColor::Foreground] = Some(color(palette.text));
-    colors[NamedColor::Cursor] = Some(color(palette.text));
-    colors[NamedColor::BrightForeground] = Some(color(palette.text));
-    colors[NamedColor::DimForeground] = Some(dim(palette.text));
+    colors[NamedColor::Foreground] = Some(color(foreground));
+    colors[NamedColor::Cursor] = Some(color(cursor));
+    colors[NamedColor::BrightForeground] = Some(color(foreground));
+    colors[NamedColor::DimForeground] = Some(dim(foreground));
     colors
 }
 
@@ -401,7 +414,7 @@ mod tests {
     #[test]
     fn theme_colors_are_readable_on_their_background() {
         for (palette, ansi) in &THEMED {
-            let colors = themed(palette, ansi);
+            let colors = themed(palette, palette.text, palette.text, ansi);
             let ratio = |index: usize| {
                 let c = colors[index].unwrap();
                 let hex = u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b);

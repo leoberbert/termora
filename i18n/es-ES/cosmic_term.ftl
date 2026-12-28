@@ -46,7 +46,6 @@ light = Claro
 syntax-dark = Esquema de color oscuro
 syntax-light = Esquema de color claro
 default-zoom-step = Escalas de zoom
-opacity = Opacidad de fondo
 
 ### Font
 

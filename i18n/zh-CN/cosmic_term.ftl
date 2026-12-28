@@ -44,7 +44,6 @@ light = 亮色模式
 syntax-dark = 暗色模式
 syntax-light = 亮色模式
 default-zoom-step = 缩放步长
-opacity = 背景不透明度
 
 ### Font
 

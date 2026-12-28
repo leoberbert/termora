@@ -284,6 +284,40 @@ impl App {
                 )),
             );
         }
+        // With the desktop's frosted glass, the desktop sets the opacity.
+        if !self.core.system_theme().transparent {
+            let transparency = 100 - self.config.opacity.min(100);
+            colors = colors.add(
+                widget::settings::item::builder(fl!("transparency"))
+                    .description(fl!("transparency-description"))
+                    .control(
+                        widget::row::with_capacity(2)
+                            .push(
+                                // Fixed: the row must not move while dragging.
+                                widget::text::body(format!("{transparency}%"))
+                                    .width(Length::Fixed(40.0))
+                                    .align_x(Alignment::End),
+                            )
+                            .push(access(
+                                widget::slider(0..=100, transparency, |value| {
+                                    Message::Opacity(100 - value)
+                                })
+                                .width(Length::Fixed(140.0)),
+                                Kind::Slider,
+                            ))
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                    ),
+            );
+            let blur = widget::settings::item::builder(fl!("blur"));
+            colors = colors.add(if self.can_blur {
+                blur.description(fl!("blur-description"))
+                    .control(access::toggler(self.config.blur, Message::Blur))
+            } else {
+                blur.description(fl!("blur-unsupported"))
+                    .control(widget::toggler(false))
+            });
+        }
         let mut page = vec![
             widget::settings::section()
                 .title(fl!("settings-interface"))
@@ -386,16 +420,7 @@ impl App {
                     .control(
                         widget::toggler(self.config.paste_confirm).on_toggle(Message::PasteConfirm),
                     ),
-            )
-            .add_maybe((!self.core.system_theme().transparent).then(|| {
-                widget::settings::item::builder(fl!("opacity"))
-                    .description(format!("{}%", self.config.opacity))
-                    .control(access(
-                        widget::slider(0..=100, self.config.opacity, Message::Opacity)
-                            .width(Length::Fixed(160.0)),
-                        Kind::Slider,
-                    ))
-            }));
+            );
         vec![
             widget::settings::section()
                 .title(fl!("font"))

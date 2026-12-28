@@ -44,7 +44,6 @@ tab-title-description = Ghi đè tiêu đề tab mặc định
 menu-about = Giới thiệu về Terminal COSMIC...
 menu-color-schemes = Bảng màu...
 working-directory = Thư mục làm việc
-opacity = Độ mờ nền
 zoom-reset = Kích thước văn bản mặc định
 passwords-title = Mật khẩu
 password-input = Mật khẩu

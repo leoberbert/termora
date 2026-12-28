@@ -48,7 +48,6 @@ light = Jasny
 syntax-dark = Ciemny schemat kolorów
 syntax-light = Jasny schemat kolorów
 default-zoom-step = Stopniowanie powiększania
-opacity = Przejrzystość Tła
 
 ### Font
 

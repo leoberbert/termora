@@ -11,6 +11,8 @@ use cosmic::cosmic_theme::{
 };
 use std::sync::Arc;
 
+use crate::ported_themes::PORTED;
+
 /// Design tokens of one interface theme.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -95,7 +97,14 @@ pub const PAPER: Palette = Palette {
     error: 0x983443,
 };
 
-pub const PALETTES: [Palette; 5] = [GRAPHITE, OBSIDIAN, NORDIC, CARBON, PAPER];
+const PALETTES: [Palette; 5] = [GRAPHITE, OBSIDIAN, NORDIC, CARBON, PAPER];
+
+/// Every theme: Termora's own, then the ported ones.
+pub fn palettes() -> impl Iterator<Item = &'static Palette> {
+    PALETTES
+        .iter()
+        .chain(PORTED.iter().map(|ported| &ported.palette))
+}
 
 fn rgb(hex: u32) -> Srgb {
     Srgb::new(
@@ -764,7 +773,7 @@ mod tests {
     /// text, 3:1 for the accent and state colors used as indicators.
     #[test]
     fn every_theme_meets_wcag_aa() {
-        for palette in PALETTES {
+        for palette in palettes() {
             let t = palette.cosmic();
             for (surface, label) in [
                 (t.background(false).base, "background"),
@@ -814,7 +823,7 @@ mod tests {
     #[test]
     fn menu_and_button_states_are_readable_and_distinct() {
         let mut low = Vec::new();
-        for palette in PALETTES {
+        for palette in palettes() {
             let t = palette.cosmic();
             let (background, panel) = (t.background(false), t.primary(false));
             for (name, c) in [
@@ -896,7 +905,7 @@ mod tests {
     #[test]
     fn state_text_is_readable_on_highlighted_rows() {
         let mut low = Vec::new();
-        for palette in PALETTES {
+        for palette in palettes() {
             let t = palette.cosmic();
             let panel = t.primary(false).base;
             let hover = t.primary(false).component.hover;

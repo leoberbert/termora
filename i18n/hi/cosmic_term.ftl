@@ -41,7 +41,6 @@ light = लाइट
 syntax-dark = रंग योजना डार्क
 syntax-light = रंग योजना लाइट
 default-zoom-step = ज़ूम चरण
-opacity = पृष्ठभूमि अपारदर्शिता
 
 ### Font
 

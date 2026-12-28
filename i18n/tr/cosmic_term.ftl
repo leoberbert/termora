@@ -41,7 +41,6 @@ light = Aydınlık
 syntax-dark = Karanlık renk şeması
 syntax-light = Aydınlık renk şeması
 default-zoom-step = Yakınlaştırma adımları
-opacity = Arkaplan saydamlığı
 
 ### Font
 

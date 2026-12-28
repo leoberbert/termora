@@ -227,8 +227,6 @@ pub fn menu_bar<'a>(
 
     //TODO: what to do if there are no profiles?
 
-    let color_scheme_kind = config.color_scheme_kind(core.system_theme());
-
     responsive_menu_bar()
         .item_height(ItemHeight::Dynamic(36))
         .item_width(ItemWidth::Uniform(350))
@@ -338,11 +336,7 @@ pub fn menu_bar<'a>(
                             ],
                         ),
                         MenuItem::Divider,
-                        MenuItem::Button(
-                            fl!("menu-color-schemes"),
-                            None,
-                            Action::ColorSchemes(color_scheme_kind),
-                        ),
+                        MenuItem::Button(fl!("menu-color-schemes"), None, Action::ColorSchemes),
                         MenuItem::Button(
                             fl!("menu-keyboard-shortcuts"),
                             None,

@@ -72,7 +72,6 @@ split-vertical = Stûnî dabeş bike
 syntax-dark = Şêwaza rengê tarî
 menu-about = Derbarê termînala COSMIC...
 menu-color-schemes = Şêwazên rengê...
-opacity = Zelaliya paşrûyê
 zoom-reset = Mezinahiya nivîsê ya berdest
 passwords-title = Borînpeyv
 pane-toggle-maximize = Mezinkirinê biguhêrîne

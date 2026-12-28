@@ -47,7 +47,11 @@ light = Light
 syntax-dark = Color scheme dark
 syntax-light = Color scheme light
 default-zoom-step = Zoom steps
-opacity = Background opacity
+transparency = Background transparency
+transparency-description = Shows what is behind the window through the terminal background. At 0%, the background is solid. Text is unchanged.
+blur = Blur the background
+blur-description = Blurs what shows behind the window. Easier to notice from 40% transparency. The strength is set by the desktop.
+blur-unsupported = Your desktop does not offer blur for windows.
 
 ### Font
 font = Font

@@ -48,7 +48,6 @@ light = فاتح
 syntax-dark = مخطط الألوان الداكن
 syntax-light = مخطط الألوان الفاتح
 default-zoom-step = خطوات التكبير
-opacity = شفافية الخلفية
 
 ### Font
 

@@ -98,6 +98,7 @@ mod terminal_box;
 
 #[cfg(feature = "password_manager")]
 mod password_manager;
+mod ported_themes;
 mod terminal_theme;
 
 mod dnd;
@@ -245,6 +246,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     settings = settings.theme(config.ui_theme());
     // Closing from the window manager asks the same as the close button.
     settings = settings.exit_on_close(false);
+    #[cfg(feature = "wayland")]
+    let interfaces = wayland_interfaces();
+    #[cfg(feature = "wayland")]
+    let can_blur = interfaces.iter().any(|name| {
+        name == "ext_background_effect_manager_v1" || name == "org_kde_kwin_blur_manager"
+    });
+    #[cfg(not(feature = "wayland"))]
+    let can_blur = false;
+
+    // niri fills the area behind windows that draw their own decorations with
+    // the color of its focus ring, which hides the desktop behind a transparent
+    // terminal. Elsewhere, or in a niri without `prefer-no-csd`, asking for
+    // decorations adds a second title bar.
+    #[cfg(feature = "wayland")]
+    {
+        let niri = is_niri(
+            env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            env::var_os("NIRI_SOCKET").is_some(),
+        );
+        settings = settings.client_decorations(
+            !(niri
+                && interfaces
+                    .iter()
+                    .any(|name| name == "zxdg_decoration_manager_v1")),
+        );
+    }
     settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
 
     // Flags
@@ -254,6 +281,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         shortcuts_config,
         startup_options,
         term_config,
+        can_blur,
     };
 
     // Run the cosmic app
@@ -261,6 +289,54 @@ fn main() -> Result<(), Box<dyn Error>> {
     session_log::wait_for_writers();
 
     Ok(())
+}
+
+/// Names of the interfaces the compositor offers; empty outside Wayland.
+#[cfg(feature = "wayland")]
+fn wayland_interfaces() -> Vec<String> {
+    use cosmic::cctk::wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::wl_registry::{Event, WlRegistry},
+    };
+
+    struct Globals;
+    impl Dispatch<WlRegistry, GlobalListContents> for Globals {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    // An inherited connection can be used once: it belongs to the window.
+    if env::var_os("WAYLAND_SOCKET").is_some() {
+        return Vec::new();
+    }
+    let Ok(connection) = Connection::connect_to_env() else {
+        return Vec::new();
+    };
+    let Ok((globals, _)) = registry_queue_init::<Globals>(&connection) else {
+        return Vec::new();
+    };
+    globals
+        .contents()
+        .with_list(|list| list.iter().map(|global| global.interface.clone()).collect())
+}
+
+/// Whether the compositor is niri. Its socket only counts without a desktop
+/// name: the variable may outlive a niri session.
+#[cfg(feature = "wayland")]
+fn is_niri(desktop: Option<&str>, socket: bool) -> bool {
+    desktop.map_or(socket, |names| {
+        names
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("niri"))
+    })
 }
 
 fn print_help() {
@@ -286,13 +362,14 @@ pub struct Flags {
     shortcuts_config: shortcuts::ShortcutsConfig,
     startup_options: Option<tty::Options>,
     term_config: term::Config,
+    can_blur: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     About,
     ClearScrollback,
-    ColorSchemes(ColorSchemeKind),
+    ColorSchemes,
     Copy,
     CopyUrlByMenu,
     CopyOrSigint,
@@ -356,8 +433,8 @@ impl Action {
         match self {
             Self::About => Message::ToggleContextPage(ContextPage::About),
             Self::ClearScrollback => Message::ClearScrollback(entity_opt),
-            Self::ColorSchemes(color_scheme_kind) => {
-                Message::ToggleContextPage(ContextPage::ColorSchemes(*color_scheme_kind))
+            Self::ColorSchemes => {
+                Message::ToggleContextPage(ContextPage::Settings(settings::Page::Appearance))
             }
             Self::Copy => Message::Copy(entity_opt),
             Self::CopyUrlByMenu => Message::CopyUrlByMenu,
@@ -483,6 +560,8 @@ pub enum Message {
     ShortcutSearch(String),
     MouseEnter(pane_grid::Pane),
     Opacity(u8),
+    Blur(bool),
+    WindowOpened,
     PaneClicked(pane_grid::Pane),
     PaneDragged(pane_grid::DragEvent),
     PaneFocusAdjacent(pane_grid::Direction),
@@ -776,6 +855,8 @@ pub struct App {
     settings_open: bool,
     /// Category used last.
     settings_page: settings::Page,
+    /// The compositor can blur what is behind windows.
+    can_blur: bool,
     settings_scroll_id: widget::Id,
     /// Kept so that a confirmation, which replaces the dialog, returns to
     /// the same place.
@@ -1223,7 +1304,24 @@ impl App {
         self.core.window.show_headerbar = self.config.show_headerbar;
 
         // Update application theme
-        cosmic::command::set_theme(theme)
+        cosmic::command::set_theme(theme).chain(self.apply_blur())
+    }
+
+    /// Asks for the blur behind the window, or for its end. With the desktop's
+    /// frosted glass, libcosmic does it.
+    fn apply_blur(&self) -> Task<Message> {
+        if !self.can_blur || self.core.system_theme().transparent {
+            return Task::none();
+        }
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        // Costs the compositor a pass even when nothing shows through.
+        if self.config.blur && self.config.opacity < 100 {
+            iced::window::enable_blur(window)
+        } else {
+            iced::window::disable_blur(window)
+        }
     }
 
     fn update_render_active_pane_zoom(&mut self, zoom_message: Message) -> Task<Message> {
@@ -2909,7 +3007,13 @@ impl App {
             }
             Message::Opacity(opacity) => {
                 config_set!(opacity, cmp::min(100, opacity));
+                return self.apply_blur();
             }
+            Message::Blur(blur) => {
+                config_set!(blur, blur);
+                return self.apply_blur();
+            }
+            Message::WindowOpened => return self.apply_blur(),
             Message::PaneClicked(pane) => {
                 self.pane_model.set_focus(pane);
                 self.keyboard_to_terminal();
@@ -7222,7 +7326,7 @@ impl Application for App {
         }
 
         let mut app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
-        app_themes.extend(design::PALETTES.iter().map(|p| p.name.to_string()));
+        app_themes.extend(design::palettes().map(|p| p.name.to_string()));
 
         let font_name_faces_map = {
             let mut font_name_faces_map = BTreeMap::<_, Vec<_>>::new();
@@ -7419,6 +7523,7 @@ impl Application for App {
             reconnect_prompt: None,
             settings_open: false,
             settings_page: settings::Page::default(),
+            can_blur: flags.can_blur,
             settings_scroll_id: widget::Id::unique(),
             settings_scroll: 0.0,
             restore_prompt: None,
@@ -8100,6 +8205,20 @@ impl Application for App {
         }
     }
 
+    /// libcosmic fills maximized windows with an opaque color, behind the
+    /// transparent terminal. Every area here draws its own background.
+    fn style(&self) -> Option<iced::theme::Style> {
+        if self.config.opacity >= 100 || self.core.system_theme().transparent {
+            return None;
+        }
+        let on = Color::from(cosmic::theme::active().cosmic().on_bg_color());
+        Some(iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            icon_color: on,
+            text_color: on,
+        })
+    }
+
     fn system_theme_update(
         &mut self,
         _keys: &[&'static str],
@@ -8170,6 +8289,9 @@ impl Application for App {
                     }
                     Event::Window(iced::window::Event::Resized(size)) => {
                         Some(Message::WindowSize(size.width, size.height))
+                    }
+                    Event::Window(iced::window::Event::Opened { .. }) => {
+                        Some(Message::WindowOpened)
                     }
                     Event::Window(iced::window::Event::CloseRequested) => {
                         Some(Message::CloseRequested)
@@ -8375,6 +8497,18 @@ fn expand_label(expanded: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{pane_border, pane_divider_color};
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn only_a_niri_session_draws_the_window_border() {
+        use super::is_niri;
+        assert!(is_niri(Some("niri"), true));
+        assert!(is_niri(Some("Niri:GNOME"), false));
+        assert!(is_niri(None, true));
+        // Left over from an earlier niri session.
+        assert!(!is_niri(Some("KDE"), true));
+        assert!(!is_niri(None, false));
+    }
 
     #[test]
     fn pasted_text_is_shown_as_it_is() {

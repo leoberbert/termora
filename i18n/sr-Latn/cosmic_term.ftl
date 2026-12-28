@@ -41,7 +41,6 @@ light = Svetla
 syntax-dark = Tamna tema sintakse
 syntax-light = Svetla tema sintakse
 default-zoom-step = Stepeni uvećanja
-opacity = Neprozirnost pozadine
 
 ### Font
 

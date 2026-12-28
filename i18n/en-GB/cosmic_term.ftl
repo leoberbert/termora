@@ -44,7 +44,6 @@ light = Light
 syntax-dark = Colour scheme dark
 syntax-light = Colour scheme light
 default-zoom-step = Zoom steps
-opacity = Background opacity
 
 ### Font
 

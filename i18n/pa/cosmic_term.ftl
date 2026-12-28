@@ -48,7 +48,6 @@ working-directory = ਵਰਕਿੰਗ ਡਾਇਰੈਕਟਰੀ
 hold = ਹੋਲਡ
 syntax-dark = ਰੰਗ ਸਕੀਮ ਗੂੜ੍ਹੀ
 syntax-light = ਰੰਗ ਸਕੀਮ ਫ਼ਿੱਕੀ
-opacity = ਬੈਕਗਰਾਊਂਡ ਧੁੰਦਲਾਪਨ
 font = ਫ਼ੋਂਟ
 advanced-font-settings = ਤਕਨੀਕੀ ਫ਼ੋਂਟ ਸੈਟਿੰਗਾਂ
 default-font = ਫ਼ੋਂਟ

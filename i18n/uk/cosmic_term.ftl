@@ -44,7 +44,6 @@ light = Світла
 syntax-dark = Темна колірна схема
 syntax-light = Світла колірна схема
 default-zoom-step = Зміна масштабу
-opacity = Непрозорість тла
 
 ### Font
 

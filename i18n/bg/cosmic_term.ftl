@@ -44,7 +44,6 @@ light = Светла тема
 syntax-dark = Тъмна цветова схема
 syntax-light = Светла цветова схема
 default-zoom-step = Стандартен мащаб
-opacity = Прозрачност на фона
 
 ### Font
 

@@ -44,7 +44,6 @@ light = Licht
 syntax-dark = Donker kleurenpalet
 syntax-light = Licht kleurenpalet
 default-zoom-step = Zoomstappen
-opacity = Achtergronddoorzichtigheid
 
 ### Font
 

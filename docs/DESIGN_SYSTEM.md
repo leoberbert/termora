@@ -2,6 +2,8 @@
 
 Implementado na Fase 5 (`src/design.rs`): Graphite, Obsidian, Nordic e Carbon (escuros) e Paper (claro). Os temas originais (seguir o sistema, escuro, claro) continuam disponíveis. Direção: superfícies foscas, separadores discretos e um único acento de baixa saturação por tema. A distinção entre sessão ativa, seleção, foco e erro não pode depender só de cor.
 
+Outros 27 temas vêm dos esquemas de cores do Zashterminal (`src/ported_themes.rs`). O terminal usa as cores originais, mesmo as de baixo contraste, porque são a identidade de cada paleta. A interface parte do mesmo fundo e dos mesmos matizes, com painel, texto, acento e estados ajustados até passar nos mesmos testes de contraste dos temas próprios.
+
 ## Três camadas
 
 | Camada | O que controla | O que não controla |

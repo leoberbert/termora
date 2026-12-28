@@ -24,7 +24,6 @@ appearance = Išvaizda
 theme = Stilius
 match-desktop = Pagal darbalaukio temą
 default-zoom-step = Artinimo žingsniai
-opacity = Fono skaidrumas
 font = Šriftas
 advanced-font-settings = Išplėstiniai šrifto nustatymai
 default-font = Šriftas

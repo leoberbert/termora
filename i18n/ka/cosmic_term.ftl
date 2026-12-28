@@ -49,7 +49,6 @@ add-profile = პროფილის დამატება
 new-profile = ახალი პროფილი
 make-default = ნაგულისხმევად დანიშვნა
 working-directory = სამუშაო საქაღალდე
-opacity = ფონის ბუნდოვნება
 default-font-size = ფონტის ზომა
 default-font-stretch = ფონტის გაწელვა
 show-headerbar = სათაურის ჩვენება

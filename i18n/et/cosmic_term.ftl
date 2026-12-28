@@ -24,7 +24,6 @@ add-profile = Lisa profiil
 new-profile = Uus profiil
 make-default = Määra vaikimisi väärtuseks
 working-directory = Töökaust
-opacity = Tausta läbipaistmatus
 font = Kirjatüüp
 advanced-font-settings = Kirjatüübi täiendavad seadistused
 default-font = Kirjatüüp

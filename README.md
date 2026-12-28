@@ -39,7 +39,7 @@ Dezenas de servidores, um terminal por janela, senhas num arquivo de texto e um 
 | 📥 **Importação** | `~/.ssh/config`, Zash Terminal e SecureCRT, sempre numa pasta nova e sem senhas. |
 | 📊 **Status do host** | CPU, memória, disco e distribuição do computador da aba ativa: este, ou o servidor, pela própria conexão. |
 | 📝 **Comandos e registro** | Comandos salvos, histórico opcional de envios, workspaces, terminal SFTP e log da sessão em arquivo. |
-| 🎨 **Temas** | Graphite, Obsidian, Nordic, Carbon e Paper, com densidade ajustável e esquemas de cores próprios do terminal. |
+| 🎨 **Temas** | 32 temas: Graphite, Obsidian, Nordic, Carbon, Paper e outros 27, como Dracula, Nord, Catppuccin, Gruvbox, Solarized e Tokyo Night, com densidade ajustável e esquemas de cores próprios do terminal. |
 
 ## Uso
 

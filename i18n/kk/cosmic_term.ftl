@@ -43,7 +43,6 @@ hold = Ұстап тұру
 remain-open = Туынды процесс аяқталғаннан кейін ашық күйде қалу.
 syntax-dark = Қараңғы түстер схемасы
 syntax-light = Ашық түстер схемасы
-opacity = Фон мөлдірлігі
 font = Қаріп
 advanced-font-settings = Қаріптің қосымша баптаулары
 default-font = Қаріп

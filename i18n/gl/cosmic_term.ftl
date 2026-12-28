@@ -52,7 +52,6 @@ hold = Manter
 remain-open = Permanecer aberto despois de que remate o proceso fillo.
 syntax-dark = Esquema de cores escuro
 syntax-light = Esquema de cores claras
-opacity = Opacidade do fondo
 font = Tipografía
 advanced-font-settings = Configuración avanzada da tipografía
 default-font = Tipografía

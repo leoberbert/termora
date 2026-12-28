@@ -44,7 +44,6 @@ light = ライト
 syntax-dark = 構文強調 ダーク
 syntax-light = 構文強調 ライト
 default-zoom-step = ズームステップ
-opacity = 透明度
 
 ### Font
 

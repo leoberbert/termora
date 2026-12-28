@@ -32,7 +32,6 @@ remain-open = Nezavírat po ukončení podřízeného procesu.
 syntax-dark = Barevné schéma tmavé
 syntax-light = Barevné schéma světlé
 default-zoom-step = Kroky přiblížení
-opacity = Průhlednost pozadí
 font = Písmo
 advanced-font-settings = Pokročilá nastavení písma
 default-font = Písmo

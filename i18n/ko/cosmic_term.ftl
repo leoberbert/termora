@@ -37,7 +37,6 @@ menu-about = COSMIC 터미널 정보...
 remain-open = 자식 프로세스 종료 후 열린 상태를 유지합니다.
 menu-color-schemes = 색 구성표...
 working-directory = 작업 디렉터리
-opacity = 배경 투명도
 tab-title = 탭 제목
 zoom-reset = 기본 텍스트 크기
 passwords-title = 암호

@@ -32,7 +32,6 @@ remain-open = Остани отворен након што се дечији п
 menu-color-schemes = Шеме боја...
 working-directory = Радни директоријум
 profiles = Профили
-opacity = Непровидност позадине
 tab-title = Наслов језичка
 zoom-reset = Подразумевана величина текста
 rename = Преименуј

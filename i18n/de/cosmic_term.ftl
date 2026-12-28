@@ -44,7 +44,6 @@ light = Hell
 syntax-dark = Dunkles Farbschema
 syntax-light = Helles Farbschema
 default-zoom-step = Zoomstufen
-opacity = Hintergrunddeckkraft
 
 ### Schriftart
 

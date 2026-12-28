@@ -44,7 +44,6 @@ light = สว่าง
 syntax-dark = โทนสีมืด
 syntax-light = โทนสีสว่าง
 default-zoom-step = ระยะซูม
-opacity = ความทึบของพื้นหลัง
 
 ### Font
 

@@ -44,7 +44,6 @@ light = Vaalea
 syntax-dark = Tumma väriteema
 syntax-light = Vaalea väriteema
 default-zoom-step = Zoomauksen askeleet
-opacity = Taustan peittävyys
 
 ### Font
 

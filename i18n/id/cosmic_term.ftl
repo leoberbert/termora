@@ -28,7 +28,6 @@ dark = Gelap
 light = Terang
 syntax-dark = Skema warna gelap
 default-zoom-step = Langkah pembesar
-opacity = Opasitas latar belakang
 font = Huruf
 advanced-font-settings = Pengaturan huruf lanjutan
 default-font = Huruf

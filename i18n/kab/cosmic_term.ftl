@@ -65,7 +65,6 @@ working-directory = Akaram n umahil
 hold = Ṭṭef
 syntax-dark = Azenziɣ n yini aɣmayan
 syntax-light = Azenziɣ n yini aceɛlal
-opacity = Tiḍullest n ugilal
 advanced-font-settings = Iɣewwaṛen inaẓiyen n tsefsit
 default-font-size = Tiddi n tsefsit
 default-font-stretch = Ajbad n tsefsit

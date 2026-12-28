@@ -44,7 +44,6 @@ color-schemes = Kleurskemas
 make-default = Stel as verstek
 hold = Behou
 remain-open = Hou die venster oop nadat die onderliggende proses voltooi is.
-opacity = Agtergronddekking
 advanced-font-settings = Gevorderde lettertipe-instellings
 default-font-size = Lettergrootte
 advanced = Gevorder

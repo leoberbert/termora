@@ -26,7 +26,6 @@ light = Ljóst
 syntax-dark = Dökkt litastef
 syntax-light = Ljóst litastef
 default-zoom-step = Aðdráttarskref
-opacity = Gagnsæi bakgrunns
 font = Leturgerð
 advanced-font-settings = Ítarlegar leturstillingar
 default-font = Leturgerð

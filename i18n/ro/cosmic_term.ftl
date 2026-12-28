@@ -44,7 +44,6 @@ light = Luminos
 syntax-dark = Schematizare culoare întunecată
 syntax-light = Schematizare culoare luminoasă
 default-zoom-step = Pași zoom
-opacity = Opacitate fundal
 
 ### Font
 

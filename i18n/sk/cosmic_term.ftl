@@ -46,7 +46,6 @@ light = Svetlá
 syntax-dark = Farebná schéma tmavá
 syntax-light = Farebná schéma svetlá
 default-zoom-step = Kroky priblíženia
-opacity = Priehľadnosť pozadia
 
 ### Písmo
 

@@ -44,7 +44,6 @@ light = Светлая
 syntax-dark = Цёмны сінтаксіс
 syntax-light = Светлы сінтаксіс
 default-zoom-step = Крок маштабавання
-opacity = Непразрыстасць фону
 
 ### Font
 

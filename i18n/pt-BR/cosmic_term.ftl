@@ -53,7 +53,11 @@ light = Estilo claro
 syntax-dark = Esquema de cores escuro
 syntax-light = Esquema de cores claro
 default-zoom-step = Incremento de zoom
-opacity = Opacidade do fundo
+transparency = Transparência do fundo
+transparency-description = Mostra o que está atrás da janela no fundo do terminal. Em 0%, o fundo é sólido. O texto não muda.
+blur = Desfocar o fundo
+blur-description = Borra o que aparece atrás da janela. Dá para notar melhor a partir de 40% de transparência. A intensidade é definida pelo ambiente gráfico.
+blur-unsupported = O seu ambiente gráfico não oferece desfoque para as janelas.
 
 ### Font
 
