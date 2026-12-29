@@ -25,10 +25,20 @@ Organize suas conexões, gerencie arquivos remotos, abra túneis e envie comando
 
 Sem conta. Sem telemetria. Senhas só no chaveiro do sistema.
 
-> [!NOTE]
-> **Versão 1.0.0-rc.1, em preparação para a primeira versão estável.** Por enquanto, a instalação é só a partir do código-fonte. O que falta está no [roadmap](ROADMAP.md).
-
 ## Instalação
+
+Baixe o pacote da sua distribuição na [página de versões](https://github.com/leoberbert/termora/releases/latest) e instale na pasta em que o salvou:
+
+| Distribuição | Comando |
+| --- | --- |
+| Arch / CachyOS | `sudo pacman -U ./termora-1*.pkg.tar.zst` |
+| Debian 13+ / Ubuntu 24.04+ | `sudo apt install ./termora_*.deb` |
+| Fedora | `sudo dnf install ./termora-*.rpm` |
+| Outras, com [Flatpak e Flathub](https://flathub.org/setup) | `flatpak install --user ./termora.flatpak` |
+
+Há também um binário portátil para x86_64 e aarch64. O `SHA256SUMS` traz a soma de cada arquivo.
+
+### A partir do código-fonte
 
 ```bash
 git clone https://github.com/leoberbert/termora

@@ -36,7 +36,7 @@ O binário portátil segue a estrutura de `/usr` (`bin/`, `share/applications`, 
 
 O pacote Arch da 1.0.0-rc.1 foi homologado em contêiner `archlinux:latest` limpo com o mesmo artefato: instalação, atualização sobre uma versão anterior simulada com dados preservados, convivência com o COSMIC Terminal, abertura só com as dependências declaradas, encerramento e remoção sem sobras. O binário do pacote foi exercitado em Wayland (niri aninhado) com SSH por chave, senha no chaveiro, SFTP e saída sem processos órfãos.
 
-Uma candidata tem a tag `v1.0.0-rc.1`; no Arch a versão vira `1.0.0rc1` (`_release` guarda a grafia da tag) e em Debian/Fedora `1.0.0~rc.1`, para que a 1.0.0 seja vista como mais nova.
+Uma candidata tem uma tag como `v1.1.0-rc.1`; no Arch a versão vira `1.1.0rc1` (`_release` guarda a grafia da tag) e em Debian/Fedora `1.1.0~rc.1`, para que a 1.1.0 seja vista como mais nova.
 
 Para o AUR, publicar `packaging/arch/PKGBUILD` com `sha256sums` do tarball da tag e gerar `.SRCINFO` com `makepkg --printsrcinfo`.
 

@@ -1,7 +1,7 @@
 Name:           termora
 # The release as its tag spells it.
-%global release_tag 1.0.0-rc.1
-Version:        1.0.0~rc.1
+%global release_tag 1.0.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Terminal emulator with SSH session management
 
@@ -62,5 +62,5 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/io.github.leob
 %{_datadir}/icons/hicolor/*/apps/io.github.leoberbert.Termora.svg
 
 %changelog
-* Tue Dec 22 2026 Leonardo Berbert <leo4berbert@gmail.com> - 1.0.0~rc.1-1
-- First package of Termora.
+* Tue Dec 29 2026 Leonardo Berbert <leo4berbert@gmail.com> - 1.0.0-1
+- First stable release.

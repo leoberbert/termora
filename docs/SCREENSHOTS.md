@@ -1,6 +1,6 @@
 # Telas do Termora
 
-Capturas da versão 1.0.0-rc.1 no tema Nordic, o padrão, com servidores e dados fictícios.
+Capturas da versão 1.0.0 no tema Nordic, o padrão, com servidores e dados fictícios.
 
 ## Trabalho do dia a dia
 

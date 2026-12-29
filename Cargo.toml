@@ -1,6 +1,6 @@
 [package]
 name = "termora"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 authors = ["Leonardo Berbert <leo4berbert@gmail.com>"]
 edition = "2024"
 license = "GPL-3.0-only"

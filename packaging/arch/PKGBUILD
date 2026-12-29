@@ -1,9 +1,9 @@
 # Maintainer: Leonardo Berbert <leo4berbert@gmail.com>
 pkgname=termora
-pkgver=1.0.0rc1
+pkgver=1.0.0
 # The release as its tag spells it.
-_release=1.0.0-rc.1
-pkgrel=2
+_release=1.0.0
+pkgrel=1
 pkgdesc='Terminal emulator with SSH sessions, SFTP, tunnels and broadcast'
 arch=(x86_64 aarch64)
 url='https://github.com/leoberbert/termora'
