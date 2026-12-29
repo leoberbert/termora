@@ -4,6 +4,7 @@
 
 Primeira versão estável.
 
+- Corrigido: no X11, com "Usar a placa de vídeo" desligada, o Termora fechava ao abrir.
 - O backup do Termora pode levar as senhas das sessões e as do menu Senhas, cifradas com uma senha do backup que você escolhe ("Incluir as senhas", marcada ao exportar). Ao restaurar, basta digitá-la uma vez para todas as senhas voltarem ao chaveiro. Sem ela, ainda dá para restaurar só as sessões. Se alguém trocar o servidor de uma sessão no arquivo, a senha dela não é importada. Uma senha do menu Senhas que já existe com outro valor não é trocada, e o Termora diz qual é.
 - O editor de sessão aproveita a altura da janela: o formulário só rola quando ela é pequena demais para ele. O de pasta fica do tamanho dos seus dois campos.
 - Uma sessão nova começa com o método de autenticação "Somente senha". As já salvas não mudam. O campo Usuário vazio mostra um exemplo ("ex.: root") no lugar de "padrão do OpenSSH".

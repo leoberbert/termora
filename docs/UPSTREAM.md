@@ -20,6 +20,10 @@ Cópia de `iced_graphics`, `iced_renderer`, `iced_tiny_skia`, `iced_wgpu` e `ice
 
 Ao atualizar a libcosmic: comparar os cinco crates com a revisão antiga para isolar os ajustes, copiar os da nova revisão, reaplicá-los e atualizar o hash acima. Se o upstream já tiver os dois ajustes, remover a pasta e o `[patch]`.
 
+## softbuffer em `crates/softbuffer`
+
+Cópia do [softbuffer da System76](https://github.com/pop-os/softbuffer) (tag `cosmic-4.0`, `c2b2c19ddb38ff17495643699f97cb1f2064a1be`; MIT ou Apache-2.0), sem exemplos, testes e bancadas, com uma correção trazida do softbuffer 0.4.5: aceitar janelas com transparência no X11. Sem ela, o desenho sem a placa de vídeo não abre no X11. Sai, com o `[patch]`, quando a libcosmic usar uma versão que a inclua.
+
 ## Ícones
 
 `res/icons/*-symbolic.svg` vêm do COSMIC Terminal e do [cosmic-icons](https://github.com/pop-os/cosmic-icons) (CC-BY-SA-4.0 e GPL-3.0-only), da System76; `checkbox`, `starred`, `non-starred` e `view-grid` vêm do [adwaita-icon-theme](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) (LGPL-3.0-or-later ou CC-BY-SA-3.0-US), do GNOME. Sem alterações, exceto os do estado do sistema e do painel lateral, que são do Termora.
