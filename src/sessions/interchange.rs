@@ -2,19 +2,21 @@
 
 //! Import and export of the session catalog.
 //!
-//! Exports and backups never contain secrets: only the session settings.
-//! Passwords found in foreign formats are kept apart from the settings, closed
+//! Backups hold the session settings and, only when asked to, the saved
+//! passwords, closed with a passphrase (see [`backup`]).
+//! Passwords found in an import are kept apart from the settings, closed
 //! as they were (see [`foreign_secrets`](super::foreign_secrets)). Nothing imported is executed. Every import lands in a new folder,
 //! so it cannot overwrite or rename existing sessions.
 
-use super::{Catalog, Protocol, SessionDraft, foreign_secrets::Found};
+use super::{Catalog, Protocol, SessionDraft, backup, foreign_secrets::Found};
 use crate::connections::{
     ssh::{AuthMethod, SshTarget},
     ssh_config,
 };
 use crate::fl;
+use secstr::{SecUtf8, SecVec};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 pub const FORMAT: &str = "termora-sessions";
 pub const VERSION: u32 = 1;
@@ -37,6 +39,8 @@ pub struct ImportPlan {
     pub sessions: Vec<ImportedSession>,
     /// Human-readable reasons for entries that were not imported.
     pub skipped: Vec<String>,
+    /// The passwords of a Termora backup, closed.
+    pub backup: Option<Arc<str>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,9 +50,88 @@ struct File {
     #[serde(default)]
     folders: Vec<Vec<String>>,
     sessions: Vec<FileSession>,
+    /// The [`Entry`] list, closed. It does not tell which sessions are in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passwords: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// A password and the session it is for, or its name in the Passwords menu.
+/// The settings outside can be changed by whoever has the file: a password
+/// only goes back to the same session, not to a server put in its place.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Session {
+        index: usize,
+        session: Box<FileSession>,
+        password: String,
+    },
+    Named {
+        name: String,
+        password: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EntryRef<'a> {
+    Session {
+        index: usize,
+        session: &'a FileSession,
+        password: &'a str,
+    },
+    Named {
+        name: &'a str,
+        password: &'a str,
+    },
+}
+
+/// Which session of a backup this is, to find its password if it has one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InBackup {
+    index: usize,
+    session: Box<FileSession>,
+}
+
+/// The opened passwords of a backup.
+#[derive(Default)]
+pub struct Opened {
+    sessions: Vec<(usize, Box<FileSession>, SecUtf8)>,
+    /// Entries of the Passwords menu.
+    pub named: Vec<(String, SecUtf8)>,
+}
+
+/// Slow on purpose: not for the interface's thread. `None` if the passphrase
+/// is wrong or the passwords were changed.
+pub fn open_passwords(closed: &str, passphrase: &SecUtf8) -> Option<Opened> {
+    let plain = backup::unseal(closed, passphrase)?;
+    let entries: Vec<Entry> = serde_json::from_slice(plain.unsecure()).ok()?;
+    let mut opened = Opened::default();
+    for entry in entries {
+        match entry {
+            Entry::Session {
+                index,
+                session,
+                password,
+            } => opened.sessions.push((index, session, password.into())),
+            Entry::Named { name, password } => opened.named.push((name, password.into())),
+        }
+    }
+    Some(opened)
+}
+
+impl InBackup {
+    /// `Err` when there is one, but for other settings than these.
+    pub fn password(&self, opened: &Opened) -> Result<Option<SecUtf8>, ()> {
+        match opened.sessions.iter().find(|entry| entry.0 == self.index) {
+            None => Ok(None),
+            Some((_, session, password)) if *session == self.session => Ok(Some(password.clone())),
+            Some(_) => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct FileSession {
     folder: Vec<String>,
@@ -70,8 +153,16 @@ struct FileSession {
     tunnels: String,
 }
 
-/// Every session and folder as JSON. Keyring secrets are not included.
-pub fn export(catalog: &Catalog) -> String {
+/// Passwords for a backup, by session id, and what closes them.
+pub struct Passwords {
+    pub by_session: HashMap<String, SecUtf8>,
+    /// Entries of the Passwords menu.
+    pub named: Vec<(String, SecUtf8)>,
+    pub passphrase: SecUtf8,
+}
+
+/// Every session and folder as JSON. Slow with passwords, on purpose.
+pub fn export(catalog: &Catalog, passwords: Option<&Passwords>) -> Result<String, String> {
     let path = |id: Option<&str>| -> Vec<String> {
         let path = catalog.folder_path(id);
         if path.is_empty() {
@@ -80,7 +171,7 @@ pub fn export(catalog: &Catalog) -> String {
             path.split('/').map(str::to_string).collect()
         }
     };
-    let mut sessions: Vec<FileSession> = catalog
+    let mut sessions: Vec<(FileSession, &str)> = catalog
         .sessions
         .iter()
         .map(|s| {
@@ -107,19 +198,48 @@ pub fn export(catalog: &Catalog) -> String {
                 f.connect_timeout = t.connect_timeout;
                 f.tunnels = s.tunnels.clone();
             }
-            f
+            (f, s.id.as_str())
         })
         .collect();
-    sessions.sort_by(|a, b| (&a.folder, &a.name).cmp(&(&b.folder, &b.name)));
+    sessions.sort_by(|(a, _), (b, _)| (&a.folder, &a.name).cmp(&(&b.folder, &b.name)));
+    let closed = match passwords {
+        None => None,
+        Some(passwords) => {
+            let entries: Vec<EntryRef> = sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (session, id))| {
+                    Some(EntryRef::Session {
+                        index,
+                        session,
+                        password: passwords.by_session.get(*id)?.unsecure(),
+                    })
+                })
+                .chain(
+                    passwords
+                        .named
+                        .iter()
+                        .map(|(name, password)| EntryRef::Named {
+                            name,
+                            password: password.unsecure(),
+                        }),
+                )
+                .collect();
+            let plain = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
+            let closed = backup::seal(&SecVec::from(plain), &passwords.passphrase);
+            Some(closed.ok_or_else(|| fl!("data-export-not-closed"))?)
+        }
+    };
     let mut folders: Vec<Vec<String>> = catalog.folders.iter().map(|f| path(Some(&f.id))).collect();
     folders.sort();
     serde_json::to_string_pretty(&File {
         format: FORMAT.into(),
         version: VERSION,
         folders,
-        sessions,
+        sessions: sessions.into_iter().map(|(session, _)| session).collect(),
+        passwords: closed,
     })
-    .unwrap_or_default()
+    .map_err(|e| e.to_string())
 }
 
 /// Reads a Termora export or backup.
@@ -133,9 +253,16 @@ pub fn parse_termora(text: &str) -> Result<ImportPlan, String> {
     }
     let mut plan = ImportPlan {
         folders: file.folders,
+        backup: file.passwords.map(Into::into),
         ..ImportPlan::default()
     };
-    for s in file.sessions {
+    for (index, s) in file.sessions.into_iter().enumerate() {
+        let secret = (plan.backup.is_some() && s.protocol == "ssh").then(|| {
+            Found::Backup(InBackup {
+                index,
+                session: Box::new(s.clone()),
+            })
+        });
         let protocol = match s.protocol.as_str() {
             "ssh" => Protocol::Ssh(SshTarget {
                 host: s.host,
@@ -170,7 +297,7 @@ pub fn parse_termora(text: &str) -> Result<ImportPlan, String> {
                 protocol,
                 tunnels: s.tunnels,
             },
-            secret: None,
+            secret,
         });
     }
     Ok(plan)
@@ -497,9 +624,11 @@ mod tests {
             }],
             ..Catalog::default()
         };
-        let json = export(&catalog);
+        let json = export(&catalog, None).unwrap();
         assert!(!json.contains("credential") && !json.contains("\"id\""));
+        assert!(!json.contains("password"));
         let plan = parse_termora(&json).unwrap();
+        assert!(plan.sessions[0].secret.is_none());
         assert_eq!(plan.folders, [vec!["Prod".to_string()]]);
         let s = &plan.sessions[0];
         assert_eq!(s.folder, ["Prod"]);
@@ -508,6 +637,118 @@ mod tests {
         assert!(s.draft.favorite);
         let newer = json.replace("\"version\": 1", "\"version\": 9");
         assert!(parse_termora(&newer).is_err());
+    }
+
+    #[cfg(feature = "password_manager")]
+    fn two_servers(protect: bool) -> String {
+        let session = |id: &str, host: &str| Session {
+            id: id.into(),
+            folder_id: None,
+            name: format!("server {id}"),
+            description: String::new(),
+            favorite: false,
+            command: String::new(),
+            working_directory: String::new(),
+            tags: Vec::new(),
+            last_opened_at: None,
+            protocol: Protocol::Ssh(SshTarget {
+                host: host.into(),
+                ..SshTarget::default()
+            }),
+            credential: id != "c",
+            tunnels: String::new(),
+        };
+        let catalog = Catalog {
+            sessions: vec![
+                session("b", "10.0.0.2"),
+                session("a", "10.0.0.1"),
+                session("c", "10.0.0.3"),
+            ],
+            ..Catalog::default()
+        };
+        let passwords = Passwords {
+            by_session: HashMap::from([
+                ("a".into(), "sênha \"A\"".into()),
+                ("b".into(), "hunter2".into()),
+            ]),
+            named: vec![("roteador".into(), "menu-pass".into())],
+            passphrase: "frase do backup".into(),
+        };
+        export(&catalog, protect.then_some(&passwords)).unwrap()
+    }
+
+    /// Passwords by session name, the unread ones and whether it opened.
+    #[cfg(feature = "password_manager")]
+    fn restored(json: &str, passphrase: &str) -> (Vec<(String, String)>, Vec<String>, bool) {
+        // Those of the Passwords menu come last.
+        use crate::sessions::foreign_secrets;
+        let plan = parse_termora(json).unwrap();
+        let opened = cosmic::iced::futures::executor::block_on(foreign_secrets::open(
+            &plan.sessions,
+            plan.backup.as_ref(),
+            &passphrase.into(),
+        ));
+        let read = plan.sessions.iter().zip(&opened.secrets);
+        let read = read.filter_map(|(session, secret)| {
+            Some((
+                session.draft.name.clone(),
+                secret.as_ref()?.unsecure().to_string(),
+            ))
+        });
+        let named = opened.named.iter();
+        let read = read.chain(named.map(|(n, p)| (n.clone(), p.unsecure().to_string())));
+        (read.collect(), opened.unread, !opened.wrong_passphrase)
+    }
+
+    #[test]
+    #[cfg(feature = "password_manager")]
+    fn a_backup_brings_the_passwords_back_only_with_its_passphrase() {
+        let json = two_servers(true);
+        assert!(!json.contains("hunter2") && !json.contains("frase do backup"));
+        assert!(!json.contains("menu-pass") && !json.contains("roteador"));
+        let (read, unread, opened) = restored(&json, "frase do backup");
+        let pair = |name: &str, password: &str| (name.to_string(), password.to_string());
+        assert_eq!(
+            read,
+            [
+                pair("server a", "sênha \"A\""),
+                pair("server b", "hunter2"),
+                pair("roteador", "menu-pass")
+            ]
+        );
+        assert!(opened && unread.is_empty());
+        for wrong in ["", "frase do backup ", "outra"] {
+            let (read, _, opened) = restored(&json, wrong);
+            assert!(!opened && read.is_empty(), "{wrong:?}");
+        }
+        // Without passwords there is nothing to ask a passphrase for.
+        let plain = parse_termora(&two_servers(false)).unwrap();
+        assert!(plain.sessions.iter().all(|s| s.secret.is_none()) && plain.backup.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "password_manager")]
+    fn a_password_never_goes_to_a_server_put_in_the_place_of_its_own() {
+        let json = two_servers(true);
+        let moved = json.replace("10.0.0.2", "evil.example");
+        let (read, unread, opened) = restored(&moved, "frase do backup");
+        assert!(opened);
+        let names: Vec<_> = read.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["server a", "roteador"]);
+        assert_eq!(unread, ["server b"]);
+        // The closed part itself cannot be changed.
+        let mut file: File = serde_json::from_str(&json).unwrap();
+        let mut closed = file.passwords.take().unwrap();
+        let at = closed.len() / 2;
+        let other = if closed.as_bytes()[at] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
+        closed.replace_range(at..=at, other);
+        file.passwords = Some(closed);
+        let damaged = serde_json::to_string(&file).unwrap();
+        assert!(!restored(&damaged, "frase do backup").2);
     }
 
     #[test]

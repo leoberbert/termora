@@ -487,7 +487,7 @@ editor-timeout = Connection timeout (s)
 editor-tags = Tags
 editor-favorite = Add to favorites
 editor-host-placeholder = name, IP or ssh_config alias
-editor-openssh-default = OpenSSH default
+editor-user-placeholder = e.g. root
 editor-identity-placeholder = OpenSSH default (~/.ssh)
 editor-openssh-decides = set by OpenSSH when connecting
 editor-inherited = Inherited from OpenSSH
@@ -894,7 +894,12 @@ data-termora-source = Termora backup
 data-termora-about = A JSON file
 data-export = Export backup
 data-export-about = Saves the sessions to a JSON file
-data-no-passwords = Passwords from Zashterminal and SecureCRT go to the system keyring. They are never exported.
+data-passwords = Imported passwords are kept in the system keyring. In a backup, they are always encrypted with a password you choose.
+data-exported-passwords = { $count ->
+    [one] With { $count } encrypted password.
+   *[other] With { $count } encrypted passwords.
+}
+data-exported-missing = Passwords that were no longer in the keyring: { $names }
 data-open-folder = Open folder
 data-export-failed = The backup could not be saved.
 data-export-empty = There are no sessions to export.
@@ -906,7 +911,23 @@ data-export-folders = { $count ->
     [one] The folder it is organized in.
    *[other] The { $count } folders they are organized in.
 }
-data-export-without = Not included: passwords, saved commands, workspaces, history and preferences.
+data-export-passwords = { $count ->
+    [one] Include the saved password of { $count } session
+   *[other] Include the saved passwords of { $count } sessions
+}
+data-export-passwords-menu = { $count ->
+    [one] Include the password of the Passwords menu
+   *[other] Include the { $count } passwords of the Passwords menu
+}
+data-export-passwords-both = Include the saved passwords: { $sessions } from sessions and { $menu } from the Passwords menu
+data-export-passphrase = Backup password
+data-export-repeat = Repeat the backup password
+data-export-passphrase-about = The passwords are encrypted, and only this password opens them when restoring. It is not stored: if it is forgotten, only the sessions can be restored.
+data-export-short = Use at least { $count } characters.
+data-export-mismatch = The two backup passwords are different.
+data-export-writing = Saving the backup…
+data-export-not-closed = The passwords could not be encrypted.
+data-export-without = Not included: saved commands, workspaces, history and preferences.
 data-export-warning = The file describes your servers. Keep it in a safe place.
 data-export-go = Save backup…
 import-title = Import sessions
@@ -936,11 +957,20 @@ import-skipped-title = { $count ->
 }
 import-safe = They go to a new folder. Existing sessions are not changed, and passwords are not imported.
 import-safe-passwords = They go to a new folder. Existing sessions are not changed, and passwords are only kept in the system keyring.
+import-go-passwords = Import only the passwords
+import-only-passwords = This backup has no sessions, only passwords.
+import-named-kept = { $count ->
+    [one] { $count } password of the Passwords menu in the system keyring.
+   *[other] { $count } passwords of the Passwords menu in the system keyring.
+}
+import-named-different = Already in the Passwords menu with another password, and not replaced: { $names }
+import-named-none = This backup has no passwords of the Passwords menu. Nothing was imported.
 import-passwords = Import the passwords too
 import-with-password = with password
 import-password-unsupported = password in a format that cannot be read
 import-passphrase = { $source } passphrase
 import-passphrase-wrong = This passphrase does not open the passwords. Correct it or uncheck the passwords. Nothing was imported.
+import-backup-passphrase-wrong = This is not the password of this backup. Correct it or uncheck the passwords. Nothing was imported.
 import-passwords-keeping = Saving the passwords in the keyring…
 import-passwords-kept = { $count ->
     [one] { $count } password saved in the system keyring.
@@ -968,8 +998,8 @@ import-done-count = { $count ->
 }
 import-done-folder = Folder: { $folder }
 import-done-duplicates = { $count ->
-    [one] { $count } that already existed was left out.
-   *[other] { $count } that already existed were left out.
+    [one] { $count } session that already existed was left out.
+   *[other] { $count } sessions that already existed were left out.
 }
 import-done-safe = No existing session was changed.
 import-reveal = Show imported sessions

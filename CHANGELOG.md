@@ -2,6 +2,9 @@
 
 ## Não lançado
 
+- O backup do Termora pode levar as senhas das sessões e as do menu Senhas, cifradas com uma senha do backup que você escolhe ("Incluir as senhas", marcada ao exportar). Ao restaurar, basta digitá-la uma vez para todas as senhas voltarem ao chaveiro. Sem ela, ainda dá para restaurar só as sessões. Se alguém trocar o servidor de uma sessão no arquivo, a senha dela não é importada. Uma senha do menu Senhas que já existe com outro valor não é trocada, e o Termora diz qual é.
+- O editor de sessão aproveita a altura da janela: o formulário só rola quando ela é pequena demais para ele. O de pasta fica do tamanho dos seus dois campos.
+- Uma sessão nova começa com o método de autenticação "Somente senha". As já salvas não mudam. O campo Usuário vazio mostra um exemplo ("ex.: root") no lugar de "padrão do OpenSSH".
 - Ícones da interface agora vêm no próprio programa: sem o tema de ícones do COSMIC instalado, vários não apareciam. Os pacotes `.deb`, `.rpm` e Arch passam a depender do `adwaita-icon-theme`, usado nos botões da janela quando falta o tema do COSMIC.
 - Flatpak: acesso aos arquivos do usuário, para enviar por SFTP, escolher chaves, ler o `~/.ssh/config`, importar e salvar as preferências; aviso ao fechar uma aba ou enviar broadcast com um programa em execução; "Novas abas herdam o diretório"; e, com senha guardada, resposta à pergunta de chave de um servidor novo e à senha recusada.
 - Identidade do projeto: autor no `Cargo.toml`, README novo, metainfo e tela Sobre dizem que o Termora é baseado no COSMIC Terminal, sem link externo; o aviso de copyright exigido pela GPL foi mantido. Template de PR próprio.

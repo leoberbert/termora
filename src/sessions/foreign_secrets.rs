@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Passwords other programs saved with their sessions.
+//! Passwords that come with imported sessions: those other programs saved, and
+//! those of a Termora backup.
 //!
 //! They are only opened once the user confirmed the import, live in memory
 //! until the keyring has them, and are never written anywhere else.
 
-use super::interchange::ImportedSession;
+use super::interchange::{self, ImportedSession, InBackup};
 use crate::connections::credentials;
 use secstr::SecUtf8;
+use std::sync::Arc;
 
 /// A password found with an imported session, still closed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,6 +24,8 @@ pub enum Found {
     ZashKeyring,
     /// SecureCRT's older and newer formats: there is one, but it stays there.
     Unsupported,
+    /// A Termora backup with passwords; this session may have none in it.
+    Backup(InBackup),
 }
 
 impl Found {
@@ -35,7 +39,11 @@ impl Found {
 
     /// Needs a passphrase the file does not have.
     pub fn is_locked(&self) -> bool {
-        matches!(self, Self::Encrypted(hex) if decrypt(hex, "").is_none())
+        match self {
+            Self::Encrypted(hex) => decrypt(hex, "").is_none(),
+            Self::Backup(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -46,18 +54,43 @@ pub struct Opened {
     pub secrets: Vec<Option<SecUtf8>>,
     /// Names of the sessions whose password could not be read.
     pub unread: Vec<String>,
+    /// Entries of the Passwords menu, from a backup.
+    pub named: Vec<(String, SecUtf8)>,
     /// There were locked ones and the passphrase opened none.
     pub wrong_passphrase: bool,
 }
 
-pub async fn open(sessions: &[ImportedSession], passphrase: &SecUtf8) -> Opened {
+/// `backup` holds the closed passwords of a Termora backup.
+pub async fn open(
+    sessions: &[ImportedSession],
+    backup: Option<&Arc<str>>,
+    passphrase: &SecUtf8,
+) -> Opened {
     let mut opened = Opened::default();
     let (mut locked, mut unlocked) = (0, 0);
     let mut in_keyring = Vec::new();
+    let mut in_backup = interchange::Opened::default();
+    if let Some(closed) = backup.cloned() {
+        let (done, result) = tokio::sync::oneshot::channel();
+        let passphrase = passphrase.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(interchange::open_passwords(&closed, &passphrase));
+        });
+        let Some(found) = result.await.ok().flatten() else {
+            opened.wrong_passphrase = true;
+            return opened;
+        };
+        in_backup = found;
+        opened.named = std::mem::take(&mut in_backup.named);
+    }
     for (index, session) in sessions.iter().enumerate() {
         let secret = match &session.secret {
             None => None,
             Some(Found::Plain(secret)) => Some(secret.clone()),
+            Some(Found::Backup(entry)) => entry.password(&in_backup).unwrap_or_else(|()| {
+                opened.unread.push(session.draft.name.clone());
+                None
+            }),
             Some(Found::ZashKeyring) => {
                 in_keyring.push(index);
                 None
@@ -164,7 +197,7 @@ mod tests {
     }
 
     fn run(sessions: &[ImportedSession], passphrase: &str) -> Opened {
-        cosmic::iced::futures::executor::block_on(open(sessions, &passphrase.into()))
+        cosmic::iced::futures::executor::block_on(open(sessions, None, &passphrase.into()))
     }
 
     #[test]

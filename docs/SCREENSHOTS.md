@@ -58,6 +58,10 @@ Capturas da versão 1.0.0-rc.1 no tema Nordic, o padrão, com servidores e dados
 
 <img src="screenshots/import.webp" alt="Revisão da importação do OpenSSH, com cinco sessões novas marcadas." width="100%">
 
+### Backup
+
+<img src="screenshots/backup.webp" alt="Exportação do backup, com a opção de incluir as senhas salvas e a senha que as cifra." width="100%">
+
 ## Configurações
 
 ### Aparência

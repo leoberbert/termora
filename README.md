@@ -57,6 +57,8 @@ Para experimentar sem instalar: `cargo run --locked --release -- --no-daemon`.
 
 **Importação.** Traz sessões do `~/.ssh/config`, do Zashterminal e do SecureCRT, sempre para uma pasta nova. As senhas do Zashterminal e do SecureCRT são uma opção à parte e vão direto para o chaveiro; as do SecureCRT 9.3 em diante podem precisar ser digitadas de novo.
 
+**Backup.** Um arquivo com todas as sessões e, se você quiser, as senhas delas e as do menu Senhas, cifradas com uma senha que você escolhe. Restaurar em outro computador traz tudo de volta sem digitar senha por senha.
+
 ### Arquivos remotos
 
 <p align="center">
@@ -148,7 +150,7 @@ As demais telas, com todas as páginas de Configurações e os 32 temas, estão 
 
 - **OpenSSH do sistema.** O Termora não tem SSH próprio. Ao conectar, uma chave de host desconhecida pede confirmação; uma chave alterada é recusada, sem tocar no `known_hosts`. SFTP e túneis não perguntam: sem a chave conhecida, falham.
 - **Senhas no chaveiro.** Ficam só no Secret Service e são entregues ao `ssh` no momento da conexão. O Termora não as grava em argumentos de programa, no banco de dados nem nos próprios logs. O registro de sessão, se você ligar, guarda o que o terminal mostra.
-- **Dados locais.** Sessões, histórico e comandos salvos ficam em `~/.local/share/io.github.leoberbert.Termora/sessions.db`, legível só por você. Exportações e backups não levam segredos.
+- **Dados locais.** Sessões, histórico e comandos salvos ficam em `~/.local/share/io.github.leoberbert.Termora/sessions.db`, legível só por você. Num backup, as senhas só saem cifradas com a senha que você escolher; os endereços dos servidores ficam legíveis.
 
 O modelo completo e os limites estão em [docs/SECURITY.md](docs/SECURITY.md).
 

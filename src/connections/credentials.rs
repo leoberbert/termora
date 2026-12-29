@@ -136,6 +136,87 @@ mod imp {
         first(&collection, attributes(&session)).await
     }
 
+    /// Reads many at once, asking to unlock only once.
+    pub async fn load_all(sessions: &[String]) -> Result<Vec<Option<SecUtf8>>, Error> {
+        let ss = connect().await?;
+        let collection = unlocked(&ss).await?;
+        let mut found = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            found.push(first(&collection, attributes(session)).await?);
+        }
+        Ok(found)
+    }
+
+    /// An entry of the Passwords menu, as `password_manager` keeps it.
+    fn named(name: &str) -> HashMap<&str, &str> {
+        HashMap::from([("application", APP_ID), ("identifier", name)])
+    }
+
+    /// How many entries the Passwords menu has, without asking to unlock.
+    pub async fn count_named() -> Result<usize, Error> {
+        let ss = connect().await?;
+        let collection = match ss.get_default_collection().await {
+            Err(secret_service::Error::NoResult) => return Ok(0),
+            other => other?,
+        };
+        let items = collection
+            .search_items(HashMap::from([("application", APP_ID)]))
+            .await?;
+        let mut count = 0;
+        for item in items {
+            count += usize::from(item.get_attributes().await?.contains_key("identifier"));
+        }
+        Ok(count)
+    }
+
+    /// Every entry of the Passwords menu.
+    pub async fn load_named() -> Result<Vec<(String, SecUtf8)>, Error> {
+        let ss = connect().await?;
+        let collection = match unlocked(&ss).await {
+            Err(Error::NoCollection) => return Ok(Vec::new()),
+            other => other?,
+        };
+        let items = collection
+            .search_items(HashMap::from([("application", APP_ID)]))
+            .await?;
+        let mut found = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(name) = item.get_attributes().await?.remove("identifier")
+                && let Some(secret) = first(&collection, named(&name)).await?
+            {
+                found.push((name, secret));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(found)
+    }
+
+    /// Adds entries to the Passwords menu. One that exists is never replaced;
+    /// those with another password are returned. Can be repeated.
+    pub async fn store_named(items: &[(String, SecUtf8)]) -> Result<Vec<String>, Error> {
+        let ss = connect().await?;
+        let collection = unlocked(&ss).await?;
+        let mut different = Vec::new();
+        for (name, secret) in items {
+            match first(&collection, named(name)).await? {
+                Some(there) if there == *secret => {}
+                Some(_) => different.push(name.clone()),
+                None => {
+                    collection
+                        .create_item(
+                            &format!("{APP_NAME} - {name}"),
+                            named(name),
+                            secret.unsecure().as_bytes(),
+                            true,
+                            "text/plain",
+                        )
+                        .await?;
+                }
+            }
+        }
+        Ok(different)
+    }
+
     /// Passwords Zashterminal keeps under these session names.
     pub async fn load_zash(names: Vec<String>) -> Result<Vec<Option<SecUtf8>>, Error> {
         let ss = connect().await?;
@@ -197,6 +278,22 @@ mod imp {
         Err(Error::Unavailable)
     }
 
+    pub async fn load_all(_sessions: &[String]) -> Result<Vec<Option<SecUtf8>>, Error> {
+        Err(Error::Unavailable)
+    }
+
+    pub async fn count_named() -> Result<usize, Error> {
+        Ok(0)
+    }
+
+    pub async fn load_named() -> Result<Vec<(String, SecUtf8)>, Error> {
+        Err(Error::Unavailable)
+    }
+
+    pub async fn store_named(_items: &[(String, SecUtf8)]) -> Result<Vec<String>, Error> {
+        Err(Error::Unavailable)
+    }
+
     pub async fn load_zash(_names: Vec<String>) -> Result<Vec<Option<SecUtf8>>, Error> {
         Err(Error::Unavailable)
     }
@@ -211,7 +308,9 @@ pub const AVAILABLE: bool = cfg!(feature = "password_manager");
 
 #[cfg(feature = "password_manager")]
 pub use imp::{connect, unlocked};
-pub use imp::{delete, load, load_zash, store, store_all};
+pub use imp::{
+    count_named, delete, load, load_all, load_named, load_zash, store, store_all, store_named,
+};
 
 #[cfg(all(test, feature = "password_manager"))]
 mod tests {

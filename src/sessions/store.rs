@@ -611,7 +611,7 @@ pub fn delete_workspace(connection: &mut Connection, id: &str) -> Result<(), Sto
 /// Result of an import.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImportSummary {
-    /// Id of the folder that was created.
+    /// Id of the folder that was created; empty when no session came.
     pub folder_id: String,
     pub folder: String,
     pub imported: usize,

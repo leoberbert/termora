@@ -7676,7 +7676,8 @@ impl Application for App {
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
         let (name, dialog) = self.current_dialog()?;
-        let first = (name == "session-editor").then(|| self.sessions.first_field());
+        let first = matches!(name, "session-editor" | "session-export")
+            .then(|| self.sessions.first_field());
         Some(access::dialog(dialog, name, first).into())
     }
 

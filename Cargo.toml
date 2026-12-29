@@ -40,6 +40,10 @@ aes = { version = "0.9", optional = true }
 cbc = { version = "0.2", features = ["block-padding"], optional = true }
 sha2 = { version = "0.11", optional = true }
 thiserror = { version = "2.0", optional = true }
+# Passwords in a backup, in a public format. See docs/adr/0008-senhas-no-backup.md.
+age = { version = "0.13", default-features = false, features = [
+    "armor",
+], optional = true }
 secstr = "0.5"
 libc = "0.2"
 # Types in the PTY interface of alacritty_terminal; same version.
@@ -78,7 +82,7 @@ default = ["dbus-config", "wgpu", "wayland", "password_manager"]
 dbus-config = ["libcosmic/dbus-config"]
 wgpu = ["libcosmic/wgpu", "cosmic-files/wgpu"]
 wayland = ["libcosmic/wayland", "cosmic-files/wayland"]
-password_manager = ["secret-service", "thiserror", "aes", "cbc", "sha2"]
+password_manager = ["secret-service", "thiserror", "aes", "cbc", "sha2", "age"]
 
 # Drawing goes through the dependencies: unoptimized, `cargo run` is too slow
 # to use.

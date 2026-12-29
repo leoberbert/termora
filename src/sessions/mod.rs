@@ -12,6 +12,8 @@ use std::{
     path::PathBuf,
 };
 
+mod backup;
+mod export_view;
 mod foreign_secrets;
 mod import_view;
 pub mod interchange;

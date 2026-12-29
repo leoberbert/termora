@@ -20,7 +20,7 @@ use cosmic::{
     widget,
 };
 use secstr::SecUtf8;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Rows drawn at once; the search reaches the others.
 const ROWS: usize = 200;
@@ -41,6 +41,8 @@ pub enum ImportMessage {
     Written(Result<Box<Written>, String>),
     /// The keyring took the first ones; the others and why they are left.
     Kept(usize, Vec<Secret>, Option<String>),
+    /// Entries for the Passwords menu: names that exist with another password.
+    NamedKept(Result<Vec<String>, String>),
     RetryPasswords,
     /// Not written: the sessions changed meanwhile, as this shows.
     Changed(Box<Review>),
@@ -58,6 +60,8 @@ pub type Secret = (String, String, SecUtf8);
 pub struct Written {
     pub summary: ImportSummary,
     pub secrets: Vec<Secret>,
+    /// Entries for the Passwords menu.
+    pub named: Vec<(String, SecUtf8)>,
     /// Sessions whose password could not be read where it came from.
     pub unread: Vec<String>,
 }
@@ -79,6 +83,8 @@ pub struct Review {
     items: Vec<Item>,
     folders: Vec<Vec<String>>,
     skipped: Vec<String>,
+    /// The closed passwords of a Termora backup.
+    backup: Option<Arc<str>>,
     filter: String,
     show_skipped: bool,
     passwords: bool,
@@ -98,6 +104,12 @@ pub struct Outcome {
     /// Passwords it does not have yet; asked for while there is no error.
     secrets: Vec<Secret>,
     error: Option<String>,
+    /// Entries for the Passwords menu, and how many of them it has now.
+    named: Vec<(String, SecUtf8)>,
+    named_kept: Option<usize>,
+    named_error: Option<String>,
+    /// Those that exist there with another password.
+    named_different: Vec<String>,
     unread: Vec<String>,
     duplicates: usize,
     show_skipped: bool,
@@ -155,10 +167,13 @@ impl Review {
                 Err(error) => skipped.push(format!("{}: {error}", session.draft.name)),
             }
         }
-        let locked = items
-            .iter()
-            .any(|item| item.session.secret.as_ref().is_some_and(Found::is_locked));
+        let backup = plan.backup.filter(|_| credentials::AVAILABLE);
+        let locked = backup.is_some()
+            || items
+                .iter()
+                .any(|item| item.session.secret.as_ref().is_some_and(Found::is_locked));
         Self {
+            backup,
             source,
             origin,
             passwords: true,
@@ -255,7 +270,9 @@ impl Review {
             })
             .collect();
         let all = sessions.len() == self.items.len();
-        (!sessions.is_empty()).then(|| ImportPlan {
+        let backup = self.backup.clone().filter(|_| self.passwords);
+        (!sessions.is_empty() || backup.is_some()).then(|| ImportPlan {
+            backup,
             folders: if all {
                 self.folders.clone()
             } else {
@@ -270,11 +287,20 @@ impl Review {
         self.passphrase.clone()
     }
 
+    pub fn wrong_passphrase(&mut self) {
+        self.error = Some(if self.backup.is_some() {
+            fl!("import-backup-passphrase-wrong")
+        } else {
+            fl!("import-passphrase-wrong")
+        });
+    }
+
     fn has_passwords(&self) -> bool {
-        self.items.iter().any(|item| {
-            let secret = item.session.secret.as_ref();
-            secret.is_some_and(|secret| *secret != Found::Unsupported)
-        })
+        self.backup.is_some()
+            || self.items.iter().any(|item| {
+                let secret = item.session.secret.as_ref();
+                secret.is_some_and(|secret| *secret != Found::Unsupported)
+            })
     }
 
     pub fn outcome(&self, written: Written) -> Outcome {
@@ -283,6 +309,10 @@ impl Review {
             kept: 0,
             secrets: written.secrets,
             error: None,
+            named: written.named,
+            named_kept: None,
+            named_error: None,
+            named_different: Vec::new(),
             unread: written.unread,
             duplicates: self
                 .items
@@ -307,7 +337,9 @@ impl Review {
                 .push(caption(self.origin.clone())),
         );
         if self.items.is_empty() {
-            control = control.push(widget::text::body(if self.skipped.is_empty() {
+            control = control.push(widget::text::body(if self.backup.is_some() {
+                fl!("import-only-passwords")
+            } else if self.skipped.is_empty() {
                 fl!("import-nothing")
             } else {
                 fl!("import-nothing-valid")
@@ -394,10 +426,11 @@ impl Review {
             if self.locked && self.passwords {
                 control = control.push(
                     widget::column::with_capacity(2)
-                        .push(widget::text::caption(fl!(
-                            "import-passphrase",
-                            source = self.source.as_str()
-                        )))
+                        .push(widget::text::caption(if self.backup.is_some() {
+                            fl!("data-export-passphrase")
+                        } else {
+                            fl!("import-passphrase", source = self.source.as_str())
+                        }))
                         .push(
                             widget::secure_input(
                                 "",
@@ -431,13 +464,16 @@ impl Review {
     /// The button that writes what was chosen.
     pub fn confirm(&self) -> Element<'_, ImportMessage> {
         let selected = self.selected();
+        let ready = self.chosen().is_some();
         let label = if self.writing {
             fl!("import-writing")
+        } else if selected == 0 && ready {
+            fl!("import-go-passwords")
         } else {
             fl!("import-go", count = selected)
         };
         widget::button::suggested(label)
-            .on_press_maybe((selected > 0 && !self.writing).then_some(ImportMessage::Confirm))
+            .on_press_maybe((ready && !self.writing).then_some(ImportMessage::Confirm))
             .into()
     }
 
@@ -505,6 +541,11 @@ impl Review {
 }
 
 impl Outcome {
+    /// Not only passwords came.
+    pub fn has_sessions(&self) -> bool {
+        !self.summary.folder_id.is_empty()
+    }
+
     pub fn show_skipped(&mut self, on: bool) {
         self.show_skipped = on;
     }
@@ -513,6 +554,23 @@ impl Outcome {
     pub fn take_secrets(&mut self) -> Vec<Secret> {
         self.error = None;
         self.secrets.clone()
+    }
+
+    /// Entries to hand to the Passwords menu, unless it has them.
+    pub fn take_named(&mut self) -> Vec<(String, SecUtf8)> {
+        self.named_error = None;
+        self.named.clone()
+    }
+
+    pub fn named_kept(&mut self, result: Result<Vec<String>, String>) {
+        match result {
+            Ok(different) => {
+                self.named_kept = Some(self.named.len() - different.len());
+                self.named_different = different;
+                self.named.clear();
+            }
+            Err(error) => self.named_error = Some(error),
+        }
     }
 
     pub fn kept(&mut self, count: usize, left: Vec<Secret>, error: Option<String>) {
@@ -524,11 +582,13 @@ impl Outcome {
     fn passwords_view(&self) -> Option<Element<'_, ImportMessage>> {
         /// Names shown before the rest is only counted.
         const NAMES: usize = 5;
-        let mut column = widget::column::with_capacity(4).spacing(10);
-        let lines = usize::from(self.kept > 0)
-            + usize::from(!self.secrets.is_empty())
-            + usize::from(!self.unread.is_empty());
-        if lines == 0 {
+        let mut column = widget::column::with_capacity(8).spacing(10);
+        if self.kept == 0
+            && self.secrets.is_empty()
+            && self.unread.is_empty()
+            && self.named.is_empty()
+            && self.named_kept.is_none()
+        {
             return None;
         }
         if self.kept > 0 {
@@ -540,19 +600,35 @@ impl Outcome {
         let warning = |text| {
             widget::text::body(text).class(cosmic::theme::Text::Color(design::warning_text()))
         };
-        match &self.error {
+        if let Some(count) = self.named_kept.filter(|count| *count > 0) {
+            column = column.push(widget::text::body(fl!("import-named-kept", count = count)));
+        }
+        if !self.named_different.is_empty() {
+            column = column.push(warning(fl!(
+                "import-named-different",
+                names = self.named_different.join(", ")
+            )));
+        }
+        match self.error.as_ref().or(self.named_error.as_ref()) {
             Some(error) => {
+                let mut left = 0;
+                if self.error.is_some() {
+                    left += self.secrets.len();
+                }
+                if self.named_error.is_some() {
+                    left += self.named.len();
+                }
                 column = column
                     .push(warning(format!(
                         "{} {error}",
-                        fl!("import-passwords-left", count = self.secrets.len())
+                        fl!("import-passwords-left", count = left)
                     )))
                     .push(
                         widget::button::standard(fl!("keyring-retry"))
                             .on_press(ImportMessage::RetryPasswords),
                     );
             }
-            None if !self.secrets.is_empty() => {
+            None if !self.secrets.is_empty() || !self.named.is_empty() => {
                 column = column.push(widget::text::body(fl!("import-passwords-keeping")));
             }
             None => {}
@@ -569,16 +645,20 @@ impl Outcome {
 
     pub fn view(&self) -> Element<'_, ImportMessage> {
         let muted = design::secondary_text();
-        let mut column = widget::column::with_capacity(6)
-            .push(widget::text::body(fl!(
-                "import-done-count",
-                count = self.summary.imported
-            )))
-            .push(widget::text::body(fl!(
-                "import-done-folder",
-                folder = self.summary.folder.as_str()
-            )))
-            .spacing(10);
+        let mut column = widget::column::with_capacity(6).spacing(10);
+        if self.has_sessions() {
+            column = column
+                .push(widget::text::body(fl!(
+                    "import-done-count",
+                    count = self.summary.imported
+                )))
+                .push(widget::text::body(fl!(
+                    "import-done-folder",
+                    folder = self.summary.folder.as_str()
+                )));
+        } else if self.named.is_empty() && self.named_kept.is_none() {
+            column = column.push(widget::text::body(fl!("import-named-none")));
+        }
         column = column.push_maybe(self.passwords_view());
         if self.duplicates > 0 {
             column = column.push(widget::text::body(fl!(
@@ -696,6 +776,7 @@ mod tests {
             folders: vec![vec!["Empty".into()]],
             sessions,
             skipped: vec!["old: unsupported".into()],
+            backup: None,
         };
         Review::new("X".into(), "file".into(), plan)
     }
@@ -737,6 +818,34 @@ mod tests {
         assert_eq!(secrets(&r), [false, false]);
         // The password is no part of what makes a session known.
         assert!(r.compare(&having("web", "10.0.0.1")));
+    }
+
+    #[test]
+    #[cfg(feature = "password_manager")]
+    fn a_backup_of_known_sessions_still_brings_the_menu_passwords() {
+        let plan = ImportPlan {
+            sessions: vec![found("web", "10.0.0.1")],
+            backup: Some("closed".into()),
+            ..ImportPlan::default()
+        };
+        let mut r = Review::new("X".into(), "file".into(), plan);
+        r.compare(&having("web", "10.0.0.1"));
+        let chosen = r.chosen().unwrap();
+        assert!(chosen.sessions.is_empty() && chosen.backup.is_some());
+        r.update(&ImportMessage::Passwords(false));
+        assert!(r.chosen().is_none());
+
+        let mut outcome = r.outcome(Written {
+            summary: ImportSummary::default(),
+            secrets: Vec::new(),
+            named: vec![("a".into(), "1".into()), ("b".into(), "2".into())],
+            unread: Vec::new(),
+        });
+        outcome.named_kept(Err("locked".into()));
+        assert_eq!(outcome.take_named().len(), 2, "to try again");
+        outcome.named_kept(Ok(vec!["b".into()]));
+        assert_eq!(outcome.named_kept, Some(1));
+        assert!(outcome.take_named().is_empty());
     }
 
     #[test]

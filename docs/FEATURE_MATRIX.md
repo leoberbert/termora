@@ -45,7 +45,7 @@ SSH interativo, autenticação por chave/agente/senha digitada, passphrase ou se
 | Histórico de comandos | Implementado, desligado por padrão: só envios do compositor, destinos e resultados, busca, filtros, retenção, exclusão. Sem período personalizado, detecção de segredos ou exportação | Testes unitários de gravação, retenção, exclusão (texto ausente dos arquivos), filtros e envio não registrado; interface em display virtual, com área de transferência própria. Resultados mistos vistos com dados simulados |
 | Histórico | Implementado para conexões SSH | Testes de store e de `Connection`; interface: falha e fechamento registrados |
 | Workspaces | Implementado sem divisões (abas no painel atual) | Testes de store; interface: salvar, reabrir, excluir |
-| Importação/exportação | `~/.ssh/config`, Zash, SecureCRT (metadados), Termora; exportação/backup sem segredos | Testes de parser e de importação transacional |
+| Importação/exportação | `~/.ssh/config`, Zash e SecureCRT (com senhas, à parte), Termora; backup com as senhas das sessões e do menu Senhas cifradas por uma senha escolhida, ou sem elas | Testes de parser, de importação transacional, de senha errada e de arquivo alterado; interface: exportar, restaurar num perfil vazio e conectar |
 | Drag-and-drop no SFTP, sincronizar diretório com o terminal, reconexão automática de túneis, restaurar divisões | Não implementado | — |
 
 ## Evidência de código

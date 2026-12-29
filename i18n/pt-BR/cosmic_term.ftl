@@ -522,7 +522,7 @@ editor-timeout = Timeout de conexão (s)
 editor-tags = Tags
 editor-favorite = Adicionar aos favoritos
 editor-host-placeholder = nome, IP ou alias do ssh_config
-editor-openssh-default = padrão do OpenSSH
+editor-user-placeholder = ex.: root
 editor-identity-placeholder = padrão do OpenSSH (~/.ssh)
 editor-openssh-decides = definido pelo OpenSSH ao conectar
 editor-inherited = Herdado do OpenSSH
@@ -934,7 +934,12 @@ data-termora-source = Backup do Termora
 data-termora-about = Arquivo JSON
 data-export = Exportar backup
 data-export-about = Salva as sessões em um arquivo JSON
-data-no-passwords = Senhas do Zashterminal e do SecureCRT vão para o chaveiro do sistema. Nunca são exportadas.
+data-passwords = Senhas importadas ficam no chaveiro do sistema. Num backup, elas só saem cifradas com uma senha que você escolhe.
+data-exported-passwords = { $count ->
+    [one] Com { $count } senha cifrada.
+   *[other] Com { $count } senhas cifradas.
+}
+data-exported-missing = Senhas que não estavam mais no chaveiro: { $names }
 data-open-folder = Abrir pasta
 data-export-failed = Não foi possível salvar o backup.
 data-export-empty = Não há sessões para exportar.
@@ -946,7 +951,23 @@ data-export-folders = { $count ->
     [one] A pasta em que está organizada.
    *[other] As { $count } pastas em que estão organizadas.
 }
-data-export-without = Não inclui: senhas, comandos salvos, workspaces, histórico e preferências.
+data-export-passwords = { $count ->
+    [one] Incluir a senha salva de { $count } sessão
+   *[other] Incluir as senhas salvas de { $count } sessões
+}
+data-export-passwords-menu = { $count ->
+    [one] Incluir a senha do menu Senhas
+   *[other] Incluir as { $count } senhas do menu Senhas
+}
+data-export-passwords-both = Incluir as senhas salvas: { $sessions } de sessões e { $menu } do menu Senhas
+data-export-passphrase = Senha do backup
+data-export-repeat = Repita a senha do backup
+data-export-passphrase-about = As senhas vão cifradas, e só esta senha as abre ao restaurar. Ela não fica guardada: se for esquecida, só as sessões podem ser restauradas.
+data-export-short = Use pelo menos { $count } caracteres.
+data-export-mismatch = As duas senhas do backup são diferentes.
+data-export-writing = Salvando o backup…
+data-export-not-closed = Não foi possível cifrar as senhas.
+data-export-without = Não inclui: comandos salvos, workspaces, histórico e preferências.
 data-export-warning = O arquivo descreve seus servidores. Guarde-o em um local seguro.
 data-export-go = Salvar backup…
 import-title = Importar sessões
@@ -981,6 +1002,7 @@ import-with-password = com senha
 import-password-unsupported = senha em formato que não dá para ler
 import-passphrase = Frase-mestra do { $source }
 import-passphrase-wrong = Esta frase-mestra não abre as senhas. Corrija-a ou desmarque a importação das senhas. Nada foi importado.
+import-backup-passphrase-wrong = Esta não é a senha deste backup. Corrija-a ou desmarque a importação das senhas. Nada foi importado.
 import-passwords-keeping = Guardando as senhas no chaveiro…
 import-passwords-kept = { $count ->
     [one] { $count } senha guardada no chaveiro do sistema.
@@ -996,6 +1018,14 @@ import-go = { $count ->
    *[other] Importar { $count } sessões
 }
 import-writing = Importando…
+import-go-passwords = Importar só as senhas
+import-only-passwords = Este backup não tem sessões, só senhas.
+import-named-kept = { $count ->
+    [one] { $count } senha do menu Senhas no chaveiro do sistema.
+   *[other] { $count } senhas do menu Senhas no chaveiro do sistema.
+}
+import-named-different = Já existem no menu Senhas com outra senha e não foram trocadas: { $names }
+import-named-none = Este backup não tem senhas do menu Senhas. Nada foi importado.
 import-nothing = Nenhuma sessão foi encontrada.
 import-nothing-valid = Nenhuma sessão válida foi encontrada.
 import-all-known = Todas estas sessões já existem no Termora.
@@ -1008,8 +1038,8 @@ import-done-count = { $count ->
 }
 import-done-folder = Pasta: { $folder }
 import-done-duplicates = { $count ->
-    [one] { $count } que já existia ficou de fora.
-   *[other] { $count } que já existiam ficaram de fora.
+    [one] { $count } sessão que já existia ficou de fora.
+   *[other] { $count } sessões que já existiam ficaram de fora.
 }
 import-done-safe = Nenhuma sessão existente foi alterada.
 import-reveal = Ver sessões importadas

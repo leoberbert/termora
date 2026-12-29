@@ -2,6 +2,7 @@
 
 //! Sidebar with the session tree: state, update logic and view.
 
+use super::export_view::{self, Export, ExportMessage, Exported};
 use super::foreign_secrets;
 use super::import_view::{ImportMessage, Outcome, Review, Secret, Written};
 use super::{
@@ -67,7 +68,7 @@ impl Field {
         match self {
             Self::Host => fl!("editor-host-placeholder"),
             Self::Port => "22".into(),
-            Self::User => fl!("editor-openssh-default"),
+            Self::User => fl!("editor-user-placeholder"),
             Self::IdentityFile => fl!("editor-identity-placeholder"),
             Self::Command => fl!("editor-command-placeholder"),
             Self::Directory => fl!("editor-directory-placeholder"),
@@ -344,8 +345,9 @@ pub enum SessionsMessage {
     ImportRead(u64, Result<Box<Review>, String>),
     Import(ImportMessage),
     AskExport,
+    Export(ExportMessage),
     OpenExported,
-    Exported(Result<PathBuf, String>),
+    Exported(Result<Exported, String>),
     /// Periodic while SFTP transfers run.
     Tick,
 }
@@ -712,7 +714,7 @@ enum Mode {
     /// Choosing what to import.
     Importing(Box<Review>),
     Imported(Box<Outcome>),
-    Exporting,
+    Exporting(Box<Export>),
     /// Starting a group with listeners that may be exposed.
     ConfirmTunnels(String),
 }
@@ -763,8 +765,11 @@ pub struct SessionsPanel {
     importing: bool,
     import_attempt: u64,
     data_error: Option<String>,
+    /// Backup waiting for the place to save it, and whether it is being written.
+    export: Option<Box<Export>>,
+    exporting: bool,
     /// Backup saved last.
-    exported: Option<PathBuf>,
+    exported: Option<Exported>,
     /// Session highlighted in the tree; independent of the active terminal.
     selected: Option<String>,
     last_click: Option<(String, std::time::Instant)>,
@@ -815,6 +820,8 @@ impl SessionsPanel {
             importing: false,
             import_attempt: 0,
             data_error: None,
+            export: None,
+            exporting: false,
             exported: None,
             selected: None,
             last_click: None,
@@ -1428,6 +1435,7 @@ impl SessionsPanel {
 
     /// The file picker could not be opened for what was just asked.
     pub fn forget_pick(&mut self) {
+        self.export = None;
         for files in self.files.values_mut() {
             files.view.forget_pick();
         }
@@ -1519,6 +1527,64 @@ impl SessionsPanel {
         })
     }
 
+    /// Writes a backup, with the passwords if they were asked for. If the
+    /// keyring does not give them, nothing is written: a backup without what
+    /// was chosen would only be noticed when restoring it.
+    fn write_backup(&mut self, export: &Export, path: PathBuf) -> Task<cosmic::Action<Message>> {
+        self.exporting = true;
+        self.data_error = None;
+        self.exported = None;
+        let catalog = self.catalog.clone();
+        let passphrase = export.passphrase().cloned();
+        cosmic::task::future(async move {
+            let result = async {
+                let mut missing = Vec::new();
+                let mut passwords = None;
+                if let Some(passphrase) = passphrase {
+                    let (ids, names): (Vec<String>, Vec<String>) = catalog
+                        .sessions
+                        .iter()
+                        .filter(|s| s.credential)
+                        .map(|s| (s.id.clone(), s.name.clone()))
+                        .unzip();
+                    let found = credentials::load_all(&ids)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let named = credentials::load_named().await.map_err(|e| e.to_string())?;
+                    let mut by_session = HashMap::with_capacity(ids.len());
+                    for ((id, name), secret) in ids.into_iter().zip(names).zip(found) {
+                        match secret {
+                            Some(secret) => {
+                                by_session.insert(id, secret);
+                            }
+                            None => missing.push(name),
+                        }
+                    }
+                    passwords = Some(interchange::Passwords {
+                        by_session,
+                        named,
+                        passphrase,
+                    });
+                }
+                let (done, written) = cosmic::iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let written = interchange::export(&catalog, passwords.as_ref())
+                        .and_then(|json| write_private(&path, &json))
+                        .map(|()| Exported {
+                            path,
+                            passwords: passwords.map_or(0, |p| p.by_session.len() + p.named.len()),
+                            missing,
+                        });
+                    let _ = done.send(written);
+                });
+                written
+                    .await
+                    .unwrap_or_else(|_| Err(fl!("data-export-not-closed")))
+            };
+            to_app(SessionsMessage::Exported(result.await))
+        })
+    }
+
     /// Hands imported passwords to the keyring and marks their sessions.
     fn keep_secrets(&mut self, mut secrets: Vec<Secret>) -> Task<cosmic::Action<Message>> {
         if secrets.is_empty() {
@@ -1546,6 +1612,19 @@ impl SessionsPanel {
         })
     }
 
+    /// Hands the entries of a backup to the Passwords menu.
+    fn keep_named(&mut self, named: Vec<(String, SecUtf8)>) -> Task<cosmic::Action<Message>> {
+        if named.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let result = credentials::store_named(&named).await;
+            to_app(SessionsMessage::Import(ImportMessage::NamedKept(
+                result.map_err(|e| e.to_string()),
+            )))
+        })
+    }
+
     fn update_import(&mut self, message: ImportMessage) -> Task<cosmic::Action<Message>> {
         match (&mut self.mode, message) {
             (Mode::Importing(review), ImportMessage::Confirm) => {
@@ -1559,10 +1638,15 @@ impl SessionsPanel {
                 cosmic::task::future(async move {
                     // Before anything is written: a wrong passphrase only
                     // needs to be typed again.
-                    let opened = foreign_secrets::open(&plan.sessions, &check.passphrase()).await;
+                    let opened = foreign_secrets::open(
+                        &plan.sessions,
+                        plan.backup.as_ref(),
+                        &check.passphrase(),
+                    )
+                    .await;
                     if opened.wrong_passphrase {
                         check.writing = false;
-                        check.error = Some(fl!("import-passphrase-wrong"));
+                        check.wrong_passphrase();
                         return to_app(SessionsMessage::Import(ImportMessage::Changed(check)));
                     }
                     let work = store.run(move |c| {
@@ -1572,7 +1656,11 @@ impl SessionsPanel {
                             check.error = Some(fl!("import-changed"));
                             return Ok(Err(check));
                         }
-                        let summary = store::import_plan(c, &check.source, &plan)?;
+                        let summary = if plan.sessions.is_empty() {
+                            store::ImportSummary::default()
+                        } else {
+                            store::import_plan(c, &check.source, &plan)?
+                        };
                         let secrets = (summary.ids.iter().zip(opened.secrets).zip(plan.sessions))
                             .filter_map(|((id, secret), session)| {
                                 Some((id.clone()?, session.draft.name, secret?))
@@ -1581,6 +1669,7 @@ impl SessionsPanel {
                         Ok(Ok(Box::new(Written {
                             summary,
                             secrets,
+                            named: opened.named,
                             unread: opened.unread,
                         })))
                     });
@@ -1601,8 +1690,13 @@ impl SessionsPanel {
                     Ok(written) => {
                         let mut outcome = Box::new(review.outcome(*written));
                         let secrets = outcome.take_secrets();
+                        let named = outcome.take_named();
                         self.mode = Mode::Imported(outcome);
-                        return Task::batch([self.reload(), self.keep_secrets(secrets)]);
+                        return Task::batch([
+                            self.reload(),
+                            self.keep_secrets(secrets),
+                            self.keep_named(named),
+                        ]);
                     }
                     // One transaction: it was undone as a whole.
                     Err(error) => {
@@ -1615,9 +1709,14 @@ impl SessionsPanel {
                 outcome.kept(count, left, error);
                 self.reload()
             }
+            (Mode::Imported(outcome), ImportMessage::NamedKept(result)) => {
+                outcome.named_kept(result);
+                Task::none()
+            }
             (Mode::Imported(outcome), ImportMessage::RetryPasswords) => {
                 let secrets = outcome.take_secrets();
-                self.keep_secrets(secrets)
+                let named = outcome.take_named();
+                Task::batch([self.keep_secrets(secrets), self.keep_named(named)])
             }
             // The dialog was closed; the sessions are there all the same.
             (_, ImportMessage::Written(_) | ImportMessage::Kept(..)) => self.reload(),
@@ -1742,13 +1841,18 @@ impl SessionsPanel {
             Mode::Editing(_) => "session-editor",
             Mode::Importing(_) => "session-import",
             Mode::Imported(_) => "session-imported",
+            // Asking for the passwords leads to their passphrase.
+            Mode::Exporting(export) if export.passphrase().is_some() => "session-export",
             _ => "session",
         }
     }
 
     /// Focus target when an editor opens.
     pub fn first_field(&self) -> widget::Id {
-        Field::Name.id()
+        match self.mode {
+            Mode::Exporting(_) => widget::Id::new(export_view::FIELD_ID),
+            _ => Field::Name.id(),
+        }
     }
 
     /// Cancels an open editor or confirmation. Returns whether there was
@@ -2170,15 +2274,26 @@ impl SessionsPanel {
             SessionsMessage::AskExport => {
                 self.data_error = None;
                 self.exported = None;
-                self.mode = Mode::Exporting;
+                self.mode = Mode::Exporting(Box::new(Export::new(&self.catalog)));
+                cosmic::task::future(async move {
+                    let count = credentials::count_named().await.unwrap_or(0);
+                    to_app(SessionsMessage::Export(ExportMessage::Named(count)))
+                })
+            }
+            SessionsMessage::Export(message) => {
+                if let Mode::Exporting(export) = &mut self.mode {
+                    export.update(message);
+                }
                 Task::none()
             }
             SessionsMessage::OpenExported => {
-                let request = self.exported.clone().map(Request::OpenFolder);
+                let request = self.exported.as_ref().map(|e| e.path.clone());
+                let request = request.map(Request::OpenFolder);
                 return (Task::none(), request.into_iter().collect());
             }
             SessionsMessage::PickFile(purpose) => {
-                if matches!(self.mode, Mode::Exporting) {
+                if let Mode::Exporting(export) = &self.mode {
+                    self.export = Some(export.clone());
                     self.mode = Mode::Browse;
                 }
                 // A reading that goes on would open its dialog over this.
@@ -2213,6 +2328,10 @@ impl SessionsPanel {
                     }
                     task.unwrap_or_else(Task::none)
                 }
+                (Purpose::Export, None) => {
+                    self.export = None;
+                    Task::none()
+                }
                 (_, None) => Task::none(),
                 (Purpose::IdentityFile, Some(path)) => {
                     if let Mode::Editing(editor) = &mut self.mode {
@@ -2222,14 +2341,10 @@ impl SessionsPanel {
                     }
                     Task::none()
                 }
-                (Purpose::Export, Some(path)) => {
-                    let json = interchange::export(&self.catalog);
-                    cosmic::task::future(async move {
-                        to_app(SessionsMessage::Exported(
-                            write_private(&path, &json).map(|()| path),
-                        ))
-                    })
-                }
+                (Purpose::Export, Some(path)) => match self.export.take() {
+                    Some(export) => self.write_backup(&export, path),
+                    None => Task::none(),
+                },
                 (Purpose::ImportTermora, Some(path)) => {
                     self.import(fl!("data-termora-source"), path, |path| {
                         interchange::parse_termora(&read_text(path)?)
@@ -2245,8 +2360,9 @@ impl SessionsPanel {
                 }
             },
             SessionsMessage::Exported(result) => {
+                self.exporting = false;
                 match result {
-                    Ok(path) => self.exported = Some(path),
+                    Ok(exported) => self.exported = Some(exported),
                     Err(error) => {
                         self.data_error = Some(format!("{}\n{error}", fl!("data-export-failed")));
                     }
@@ -2619,7 +2735,10 @@ impl SessionsPanel {
             host: String::new(),
             port: String::new(),
             user: String::new(),
-            auth: 0,
+            auth: AuthMethod::ALL
+                .iter()
+                .position(|a| *a == AuthMethod::Password)
+                .unwrap_or(0),
             identity_file: String::new(),
             proxy_jump: String::new(),
             keepalive: String::new(),
@@ -3623,7 +3742,10 @@ impl SessionsPanel {
                 )
                 .into(),
             ]))
-            .push(caption(fl!("data-no-passwords")));
+            .push(caption(fl!("data-passwords")));
+        if self.exporting {
+            column = column.push(widget::text::body(fl!("data-export-writing")));
+        }
         if self.importing {
             column = column.push(widget::text::body(fl!("import-reading")));
         }
@@ -3633,16 +3755,30 @@ impl SessionsPanel {
                     .class(cosmic::theme::Text::Color(crate::design::error_text())),
             );
         }
-        if let Some(path) = &self.exported {
-            column = column
-                .push(widget::text::body(fl!(
-                    "data-exported",
-                    path = path.display().to_string()
-                )))
-                .push(
-                    widget::button::text(fl!("data-open-folder"))
-                        .on_press(SessionsMessage::OpenExported),
+        if let Some(exported) = &self.exported {
+            column = column.push(widget::text::body(fl!(
+                "data-exported",
+                path = exported.path.display().to_string()
+            )));
+            if exported.passwords > 0 {
+                column = column.push(widget::text::body(fl!(
+                    "data-exported-passwords",
+                    count = exported.passwords
+                )));
+            }
+            if !exported.missing.is_empty() {
+                column = column.push(
+                    widget::text::body(fl!(
+                        "data-exported-missing",
+                        names = exported.missing.join(", ")
+                    ))
+                    .class(cosmic::theme::Text::Color(crate::design::warning_text())),
                 );
+            }
+            column = column.push(
+                widget::button::text(fl!("data-open-folder"))
+                    .on_press(SessionsMessage::OpenExported),
+            );
         }
         column.into()
     }
@@ -4159,49 +4295,38 @@ impl SessionsPanel {
                         .into(),
                 )
             }
-            Mode::Imported(outcome) => Some(
-                widget::dialog()
+            Mode::Imported(outcome) => {
+                let mut dialog = widget::dialog()
                     .title(fl!("import-done"))
                     .control(outcome.view().map(SessionsMessage::Import))
                     .secondary_action(
                         widget::button::standard(fl!("settings-close"))
                             .on_press(SessionsMessage::Cancel),
-                    )
-                    .primary_action(
+                    );
+                if outcome.has_sessions() {
+                    dialog = dialog.primary_action(
                         widget::button::suggested(fl!("import-reveal"))
                             .on_press(SessionsMessage::Import(ImportMessage::Reveal)),
+                    );
+                }
+                Some(dialog.into())
+            }
+            Mode::Exporting(export) => Some(
+                widget::dialog()
+                    .title(fl!("data-export"))
+                    .control(export.view().map(SessionsMessage::Export))
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(SessionsMessage::Cancel),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("data-export-go")).on_press_maybe(
+                            export
+                                .ready()
+                                .then_some(SessionsMessage::PickFile(Purpose::Export)),
+                        ),
                     )
                     .into(),
             ),
-            Mode::Exporting => {
-                let count = self.catalog.sessions.len();
-                let body = if count == 0 {
-                    fl!("data-export-empty")
-                } else {
-                    [
-                        fl!("data-export-contents", count = count),
-                        fl!("data-export-folders", count = self.catalog.folders.len()),
-                        fl!("data-export-without"),
-                        fl!("data-export-warning"),
-                    ]
-                    .join("\n\n")
-                };
-                Some(
-                    widget::dialog()
-                        .title(fl!("data-export"))
-                        .body(body)
-                        .secondary_action(
-                            widget::button::standard(fl!("cancel"))
-                                .on_press(SessionsMessage::Cancel),
-                        )
-                        .primary_action(
-                            widget::button::suggested(fl!("data-export-go")).on_press_maybe(
-                                (count > 0).then_some(SessionsMessage::PickFile(Purpose::Export)),
-                            ),
-                        )
-                        .into(),
-                )
-            }
             Mode::ClearingHistory => Some(
                 widget::dialog()
                     .title(fl!("history-clear-connections-title"))
@@ -4449,8 +4574,9 @@ impl SessionsPanel {
             // Room for the scrollbar, which overlays the content.
             .padding(cosmic::iced::Padding::ZERO.right(spacing.space_s));
         // Dialog chrome (title, identity, actions, padding) takes about
-        // 230 px; 24 more keep a margin from the window edges.
-        let body_height = (max_height - 254.0).clamp(160.0, 500.0);
+        // 230 px; 24 more keep a margin from the window edges. The tallest
+        // page fits whole in 600 px.
+        let body_height = (max_height - 254.0).clamp(160.0, 600.0);
         let mut content = widget::column::with_capacity(2).spacing(spacing.space_s);
         if let Some(error) = &editor.error {
             content = content.push(
@@ -4479,7 +4605,11 @@ impl SessionsPanel {
             widget::scrollable(form)
                 // Named by page, so each one starts at its top.
                 .id(editor.page.id())
-                .height(Length::Fixed(form_height))
+                .height(if editor.is_folder {
+                    Length::Shrink
+                } else {
+                    Length::Fixed(form_height)
+                })
                 .width(Length::Fill),
         );
         let control: Element<'a, SessionsMessage> = if editor.is_folder {
@@ -5494,6 +5624,37 @@ mod tests {
         assert_eq!(first("", inherited.clone()), PathBuf::from("/home/u/OCI"));
         assert_eq!(first("/srv/keys/a", inherited), PathBuf::from("/srv/keys"));
         assert_eq!(first("a.key", Value::Unset), PathBuf::from("/home/u/.ssh"));
+    }
+
+    #[test]
+    fn a_new_session_starts_with_password_only_and_saved_ones_keep_theirs() {
+        let mut panel = panel();
+        let auth = |panel: &SessionsPanel| match &panel.mode {
+            Mode::Editing(editor) => AuthMethod::ALL[editor.auth],
+            _ => unreachable!(),
+        };
+        let _ = panel.start_editor(None, false, None);
+        assert_eq!(auth(&panel), AuthMethod::Password);
+        for session in &mut panel.catalog.sessions {
+            session.protocol = Protocol::Ssh(SshTarget {
+                host: "h".into(),
+                ..SshTarget::default()
+            });
+        }
+        let _ = panel.start_editor(Some("s1".into()), false, None);
+        assert_eq!(auth(&panel), AuthMethod::Auto);
+    }
+
+    #[test]
+    fn a_cancelled_backup_forgets_its_passphrase() {
+        let mut panel = panel();
+        let _ = panel.update(SessionsMessage::AskExport);
+        let phrase = |p: &str| SessionsMessage::Export(ExportMessage::Passphrase(p.into()));
+        let _ = panel.update(phrase("frase longa"));
+        let _ = panel.update(SessionsMessage::PickFile(Purpose::Export));
+        assert!(panel.export.is_some() && !panel.is_busy());
+        let _ = panel.update(SessionsMessage::Picked(Purpose::Export, Vec::new()));
+        assert!(panel.export.is_none() && !panel.exporting);
     }
 
     #[test]

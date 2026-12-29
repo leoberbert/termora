@@ -428,3 +428,17 @@ Niri em Wayland, RTX 3060, Flatpak instalado (runtime 26.08), perfil isolado, um
 | Pergunta ao host (`flatpak-spawn --host ps`) | 21 ms |
 
 A pergunta ao host ocorre ao fechar abas ou a janela, e no máximo uma vez por segundo com o broadcast aberto. Janela pronta, lote PTY e encerramento não foram medidos de novo.
+
+## Senhas no backup (2026-12-28)
+
+Niri em Wayland, RTX 3060, `--release`, 1280×860, perfil isolado, uma execução.
+
+| Medida | Valor |
+|---|---:|
+| Executável, sem símbolos | 52,8 → 53,6 MB |
+| CPU em repouso, 10 s | 0,00 % |
+| RSS com a janela aberta | 229 MiB |
+| Exportar com senha, do clique em Salvar ao arquivo gravado | 0,65 s |
+| Pico de RSS ao exportar | 538 MiB |
+
+O tempo e o pico vêm da derivação da senha do backup, lenta de propósito (scrypt com 256 MiB), fora da interface; restaurar repete o mesmo custo uma vez. Depois de exportar, o RSS ficou em 283 MiB, já contando o seletor de arquivos. Janela pronta, lote PTY e encerramento não foram medidos de novo.
