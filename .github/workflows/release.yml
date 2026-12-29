@@ -132,7 +132,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with: {path: artifacts}
       - name: Checksums
-        run: cd artifacts && find . -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' -o -name '*.flatpak' \) -exec sha256sum {} + | sed 's, \./[^/]*/,  ,' > SHA256SUMS
+        run: cd artifacts && find . -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' -o -name '*.flatpak' \) -exec sha256sum {} + | sed 's,  \./[^/]*/,  ,' | sort -k2 > SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
           draft: true
