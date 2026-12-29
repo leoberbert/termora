@@ -170,11 +170,11 @@ O modelo completo e os limites estão em [docs/SECURITY.md](docs/SECURITY.md).
 | --- | --- |
 | Arch / CachyOS | Homologado em contêiner limpo e usado em Wayland (niri) |
 | Flatpak | Testado em CachyOS, Fedora 45 e Ubuntu 26.04 ([limites](docs/PACKAGING.md#flatpak)) |
-| Debian 13+ / Ubuntu 24.04+ (`.deb`) | Ainda não homologado |
-| Fedora (`.rpm`) | Ainda não homologado |
-| Binário portátil (x86_64, aarch64) | Ainda não homologado; requer glibc 2.39+ |
+| Debian 13+ / Ubuntu 24.04+ (`.deb`) | Testado em contêineres Debian 13, Ubuntu 24.04 e 26.04 (X11) |
+| Fedora (`.rpm`) | Testado em contêiner Fedora 45 (X11) |
+| Binário portátil | x86_64 testado em contêineres Ubuntu 24.04, Debian 13 e Fedora 45 (X11); aarch64 não testado |
 
-O `.deb`, o `.rpm` e o binário portátil são gerados pelo workflow de release. A publicação no AUR e no Flathub está planejada.
+O binário portátil requer glibc 2.39+ e as bibliotecas de um desktop comum, como `libXi` e `libxkbcommon-x11`. A publicação no AUR e no Flathub está planejada. Notebooks com vídeo Intel ou AMD ainda não foram testados.
 
 Funciona em Wayland e X11. **Leitores de tela ainda não funcionam**, porque a libcosmic não expõe a árvore de acessibilidade ([validação](docs/validation/05-release-validation.md)). macOS e Windows estão fora do escopo.
 

@@ -235,7 +235,7 @@ Ver [medições](../PERFORMANCE.md).
 
 ## 05D
 
-NOT RUN. Prioridade: CachyOS/Arch com pacote nativo e Flatpak para as demais distribuições. Regressão em outras distribuições antes de cada versão, não a cada etapa.
+Executada na 1.0.0, abaixo. Regressão em outras distribuições antes de cada versão, não a cada etapa.
 
 ## Testes finais da 1.0.0-rc.1 (28/12/2026)
 
@@ -249,3 +249,26 @@ Executados no CachyOS com niri (Wayland), com perfil, D-Bus, chaveiro e servidor
 | Importação do SecureCRT com senhas | Senhas `02:` com e sem frase-mestra chegam certas ao chaveiro e conectam; frase errada não importa nada; nenhuma senha no banco. Pasta gerada para o teste: falta conferir com uma exportada pelo SecureCRT |
 
 Corrigido nesta rodada: uma senha do SecureCRT em formato não suportado (`03:` ou o antigo `Password`) aparecia como se a sessão não tivesse senha; agora é apontada na revisão e no resultado.
+
+## Pacotes da 1.0.0 (29/12/2026)
+
+Pacotes gerados pelo workflow Release. Instalados no CachyOS com niri (Wayland, NVIDIA), com perfil, D-Bus, chaveiro e servidores de teste; candidata `1.0.0rc1-2`:
+
+| Teste | Arch | Flatpak |
+|---|---|---|
+| Broadcast, SSH por chave, SFTP nos dois sentidos, túnel com dados | OK | OK |
+| Sair com conexão e túnel ativos | Avisa; nenhum processo ou porta restante | Idem |
+| Backup com 15 senhas de sessão e 4 do menu Senhas: exportar, apagar tudo, restaurar, conectar | 15 de 15 e 4 de 4 | 15 de 15 e 4 de 4 |
+| Restaurar o backup feito no outro pacote | 15 de 15 e 4 de 4 | 15 de 15 e 4 de 4 |
+
+Testes ponta a ponta (`e2e_`): 12 de 12.
+
+Em contêineres limpos, X11 (Xvfb), sem placa de vídeo: instalar só com as dependências declaradas, abrir, digitar no terminal, conectar por SSH, abrir o painel, encerrar e remover, com "Usar a placa de vídeo" ligada e desligada.
+
+| Pacote | Distribuições | Resultado |
+|---|---|---|
+| `.deb` | Debian 13, Ubuntu 24.04, Ubuntu 26.04 | OK; dados do usuário mantidos ao remover |
+| `.rpm` | Fedora 45 | OK; dados do usuário mantidos ao remover |
+| Portátil x86_64 | Ubuntu 24.04, Debian 13, Fedora 45 | OK com as bibliotecas do `.deb`; sem `libXi` não abre |
+
+Corrigido nesta rodada: no X11, com a placa de vídeo desligada, o aplicativo fechava ao abrir (ver [upstream](../UPSTREAM.md)). Não testados: `.deb` e `.rpm` em Wayland, vídeo Intel e AMD, portátil aarch64.

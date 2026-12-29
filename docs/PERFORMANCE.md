@@ -442,3 +442,16 @@ Niri em Wayland, RTX 3060, `--release`, 1280×860, perfil isolado, uma execuçã
 | Pico de RSS ao exportar | 538 MiB |
 
 O tempo e o pico vêm da derivação da senha do backup, lenta de propósito (scrypt com 256 MiB), fora da interface; restaurar repete o mesmo custo uma vez. Depois de exportar, o RSS ficou em 283 MiB, já contando o seletor de arquivos. Janela pronta, lote PTY e encerramento não foram medidos de novo.
+
+## Pacotes da 1.0.0 (2026-12-29)
+
+Uma execução por linha, janela recém-aberta. As duas primeiras são da candidata `1.0.0rc1-2`, em niri com RTX 3060; as outras, da 1.0.0 em contêiner, X11 e sem placa de vídeo.
+
+| Caso | RSS | CPU em repouso, 8 s |
+|---|---:|---:|
+| Arch | 230 MiB | 0,1 % |
+| Flatpak | 233 MiB | 0,0 % |
+| `.deb`, `.rpm` e portátil, opção da placa ligada (OpenGL por software) | 205–215 MiB | não medida |
+| Os mesmos, opção desligada | 45–48 MiB | não medida |
+
+Janela pronta, lote PTY e tempo de encerramento não foram medidos de novo.

@@ -25,7 +25,7 @@ Flatpak: `flatpak-builder --user --force-clean build packaging/flatpak/io.github
 
 `.github/workflows/release.yml` roda em tags `vX.Y.Z` (a tag precisa coincidir com a versão do `Cargo.toml`): gera o tarball, os quatro pacotes, o binário portátil para Linux (`termora-VERSÃO-linux-x86_64.tar.gz` e `-aarch64`) e um rascunho de release com `SHA256SUMS`. Rodar manualmente (`workflow_dispatch`) gera os artefatos sem publicar. O `.deb` e o binário portátil são construídos em Ubuntu 24.04 (glibc 2.39), a base mais antiga suportada.
 
-O binário portátil segue a estrutura de `/usr` (`bin/`, `share/applications`, `share/metainfo`, `share/icons`). Para instalar só para o usuário: `tar -xzf termora-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local`.
+O binário portátil segue a estrutura de `/usr` (`bin/`, `share/applications`, `share/metainfo`, `share/icons`). Ele não instala dependências: precisa das mesmas bibliotecas listadas em `debian/control`. Para instalar só para o usuário: `tar -xzf termora-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local`.
 
 ### CI e CD dos pacotes
 
