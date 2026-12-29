@@ -23,4 +23,4 @@ Pacotes Arch, Flatpak, `.deb`, `.rpm` e binário portátil x86_64 testados (ver 
 - Leitor de tela não funciona: a libcosmic não envia a árvore de acessibilidade ao sistema.
 - Sem teste em vídeo Intel ou AMD, no binário portátil aarch64 e com uma pasta exportada pelo próprio SecureCRT.
 
-Próximos: publicação no AUR e no Flathub; restaurar, mover e destacar abas; log automático; paleta de comandos; busca em todos os terminais; exportação seletiva.
+Próximos: publicação no Flathub; restaurar, mover e destacar abas; log automático; paleta de comandos; busca em todos os terminais; exportação seletiva.

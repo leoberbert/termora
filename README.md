@@ -27,7 +27,9 @@ Sem conta. Sem telemetria. Senhas só no chaveiro do sistema.
 
 ## Instalação
 
-Baixe o pacote da sua distribuição na [página de versões](https://github.com/leoberbert/termora/releases/latest) e instale na pasta em que o salvou:
+No Arch e derivados, instale pelo [AUR](https://aur.archlinux.org/packages/termora): `paru -S termora` ou `yay -S termora`.
+
+Nas demais, ou para não compilar, baixe o pacote da sua distribuição na [página de versões](https://github.com/leoberbert/termora/releases/latest) e instale na pasta em que o salvou:
 
 | Distribuição | Comando |
 | --- | --- |
@@ -174,7 +176,7 @@ O modelo completo e os limites estão em [docs/SECURITY.md](docs/SECURITY.md).
 | Fedora (`.rpm`) | Testado em contêiner Fedora 45 (X11) |
 | Binário portátil | x86_64 testado em contêineres Ubuntu 24.04, Debian 13 e Fedora 45 (X11); aarch64 não testado |
 
-O binário portátil requer glibc 2.39+ e as bibliotecas de um desktop comum, como `libXi` e `libxkbcommon-x11`. A publicação no AUR e no Flathub está planejada. Notebooks com vídeo Intel ou AMD ainda não foram testados.
+O binário portátil requer glibc 2.39+ e as bibliotecas de um desktop comum, como `libXi` e `libxkbcommon-x11`. A publicação no Flathub está planejada. Notebooks com vídeo Intel ou AMD ainda não foram testados.
 
 Funciona em Wayland e X11. **Leitores de tela ainda não funcionam**, porque a libcosmic não expõe a árvore de acessibilidade ([validação](docs/validation/05-release-validation.md)). macOS e Windows estão fora do escopo.
 
