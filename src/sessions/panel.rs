@@ -390,6 +390,8 @@ pub enum Request {
         target: SshTarget,
         credential: bool,
     },
+    /// Show the folder this tab's shell is in.
+    TerminalFolder(u64),
     /// End the connection behind this control socket.
     CloseSftp(PathBuf),
     /// Bring the open file manager of this tab to the front.
@@ -1172,6 +1174,40 @@ impl SessionsPanel {
         );
     }
 
+    /// The tab has a file manager, even if hidden.
+    pub fn files_open(&self, tab: u64) -> bool {
+        self.files.contains_key(&tab)
+    }
+
+    /// Gives a local terminal the files of this computer, starting in the
+    /// folder it is in.
+    pub fn open_local_files(
+        &mut self,
+        tab: u64,
+        dir: Option<PathBuf>,
+    ) -> Task<cosmic::Action<Message>> {
+        let mut view = SftpView::local(dir);
+        let list = view.connected();
+        self.open_sftp(tab, view, false);
+        list
+    }
+
+    pub fn go_to_folder(
+        &mut self,
+        tab: u64,
+        dir: Option<PathBuf>,
+    ) -> Task<cosmic::Action<Message>> {
+        let path = dir.and_then(|dir| dir.into_os_string().into_string().ok());
+        match (self.files.get_mut(&tab), path) {
+            (Some(files), Some(path)) => files.view.go(path),
+            (Some(files), None) => {
+                files.view.report(fl!("files-terminal-unknown"));
+                Task::none()
+            }
+            (None, _) => Task::none(),
+        }
+    }
+
     /// The focused tab changed, or what the panes show. Its file manager comes
     /// to the front; without one, a tab still on screen in another pane keeps
     /// its own there, so that a split does not make it come and go.
@@ -1305,7 +1341,8 @@ impl SessionsPanel {
         }
         let stays = self.files.get(&tab).is_some_and(|files| {
             let view = &files.view;
-            *view.target() == connection.target || (view.is_alive() && view.pending_transfers() > 0)
+            view.target() == Some(&connection.target)
+                || (view.is_alive() && view.pending_transfers() > 0)
         });
         (!stays).then(|| session.id.clone())
     }
@@ -1320,7 +1357,7 @@ impl SessionsPanel {
             && old.is_alive()
         {
             // Already open: show it again.
-            if old.session_id == id && old.target() == target {
+            if old.session_id == id && old.target() == Some(target) {
                 return Some(Request::ShowSftp(tab));
             }
             // Switching servers would stop transfers to the current one.
@@ -1362,9 +1399,12 @@ impl SessionsPanel {
         })
     }
 
-    /// Queued and running transfers of the browser on screen.
-    pub fn front_transfers(&self) -> usize {
-        self.sftp().map_or(0, SftpView::pending_transfers)
+    /// Queued and running transfers of the browser on screen, if it is of a
+    /// server.
+    pub fn front_transfers(&self) -> Option<usize> {
+        self.sftp()
+            .filter(|view| !view.is_local())
+            .map(SftpView::pending_transfers)
     }
 
     /// Queued and running transfers of a tab.
@@ -1416,16 +1456,15 @@ impl SessionsPanel {
 
     /// Control socket of the connection a tab's browser uses.
     pub fn sftp_control(&self, tab: u64) -> Option<PathBuf> {
-        self.files
-            .get(&tab)
-            .map(|files| files.view.control().to_path_buf())
+        let control = self.files.get(&tab)?.view.control()?;
+        Some(control.to_path_buf())
     }
 
     fn sftp_using(&mut self, control: &std::path::Path) -> Option<&mut SftpView> {
         self.files
             .values_mut()
             .map(|files| &mut files.view)
-            .find(|view| view.control() == control)
+            .find(|view| view.control() == Some(control))
     }
 
     pub fn sftp_connected(&mut self, control: &std::path::Path) -> Task<cosmic::Action<Message>> {
@@ -1452,11 +1491,12 @@ impl SessionsPanel {
     pub fn close_files(&mut self, tab: u64) -> Option<PathBuf> {
         let files = self.files.get_mut(&tab)?;
         let done = files.view.close();
-        let control = files.view.control().to_path_buf();
-        done.then(|| {
-            self.files.remove(&tab);
-            control
-        })
+        let control = files.view.control().map(PathBuf::from);
+        if !done {
+            return None;
+        }
+        self.files.remove(&tab);
+        control
     }
 
     pub fn needs_tick(&self) -> bool {
@@ -2162,6 +2202,7 @@ impl SessionsPanel {
                     Some(SftpRequest::PickDownloadDir) => {
                         vec![Request::Dialog(Purpose::SftpDownloadDir)]
                     }
+                    Some(SftpRequest::TerminalFolder) => vec![Request::TerminalFolder(tab)],
                     Some(SftpRequest::Hide) => {
                         files.hidden = true;
                         files.maximized = false;
@@ -2176,9 +2217,9 @@ impl SessionsPanel {
                         self.files_request(tab, &id).into_iter().collect()
                     }
                     Some(SftpRequest::Close) => {
-                        let control = files.view.control().to_path_buf();
+                        let control = files.view.control().map(PathBuf::from);
                         self.files.remove(&tab);
-                        vec![Request::CloseSftp(control)]
+                        control.map(Request::CloseSftp).into_iter().collect()
                     }
                     None => Vec::new(),
                 };
@@ -2977,7 +3018,11 @@ impl SessionsPanel {
     fn files_docked<'a>(&'a self, sftp: &'a SftpView) -> Element<'a, SessionsMessage> {
         empty_state(
             "folder-open-symbolic",
-            fl!("files-docked", name = sftp.name.as_str()),
+            if sftp.is_local() {
+                fl!("files-docked-local")
+            } else {
+                fl!("files-docked", name = sftp.name.as_str())
+            },
         )
     }
 
@@ -5867,6 +5912,23 @@ mod tests {
         assert!(!p.has_sftp());
         let _ = p.set_front(Some(2), &[2]);
         assert!(p.has_sftp() && !p.sftp_visible());
+    }
+
+    #[test]
+    fn a_local_terminal_has_the_files_of_this_computer() {
+        let mut p = panel();
+        let _ = p.set_front(Some(1), &[1]);
+        assert!(!p.files_open(1));
+        let _ = p.open_local_files(1, Some("/srv".into()));
+        assert!(p.files_open(1) && p.sftp_visible() && p.sftp().unwrap().is_local());
+        assert_eq!(p.front_transfers(), None);
+        // Nothing to disconnect when closed.
+        let close = files_message(&p, 1, SftpMessage::Close);
+        let (_, requests) = p.update(close);
+        assert!(requests.is_empty() && !p.has_sftp());
+        let _ = p.open_local_files(1, None);
+        assert_eq!(p.close_files(1), None);
+        assert!(!p.has_sftp());
     }
 
     #[test]

@@ -57,7 +57,7 @@ Para experimentar sem instalar: `cargo run --locked --release -- --no-daemon`.
 
 **Sessões organizadas.** Pastas e subpastas, favoritos, recentes, tags e busca. Uma pasta abre todas as suas sessões de uma vez, e um workspace reabre o conjunto de abas que você salvou.
 
-**Gerenciador de arquivos SFTP.** Cada aba SSH tem o próprio gerenciador de arquivos sob o terminal.
+**Gerenciador de arquivos.** Cada aba tem o seu, sob o terminal: por SFTP numa aba SSH, deste computador num terminal local.
 
 **Túneis SSH.** Encaminhamentos locais, remotos e dinâmicos (`-L`, `-R` e `-D`) por sessão, com aviso quando ficam expostos à rede.
 

@@ -73,6 +73,7 @@ mod design;
 mod history;
 mod host;
 mod identity;
+mod local_files;
 mod localize;
 mod renderer;
 mod session_log;
@@ -2859,7 +2860,9 @@ impl App {
                     && modifiers.shift()
                     && !modifiers.alt()
                     && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("e"))
-                    && (self.sessions.has_sftp() || self.focused_connection().is_some())
+                    && (self.sessions.has_sftp()
+                        || self.focused_connection().is_some()
+                        || self.focused_is_local())
                 {
                     return self.update(Message::ToggleFiles);
                 }
@@ -3220,8 +3223,13 @@ impl App {
                 }
             }
             Message::WindowSize(width, height) => {
+                let docked = self.sftp_docked();
                 self.window_height = height;
                 self.window_width = width;
+                // No longer fits on the right: the side panel takes it.
+                if docked && !self.sftp_docked() {
+                    return self.show_view(sessions::panel::View::Files);
+                }
             }
             Message::CloseRequested => return self.update(Message::AskExit(false)),
             Message::Exit => {
@@ -3257,7 +3265,7 @@ impl App {
                 if !show && !self.broadcast.open {
                     self.keyboard_to_terminal();
                 }
-                return Task::batch([load, self.update_focus()]);
+                return Task::batch([load, self.restore_files(), self.update_focus()]);
             }
             Message::ToggleSidebar => {
                 config_set!(show_sidebar, !self.config.show_sidebar);
@@ -3271,7 +3279,7 @@ impl App {
                 if !self.config.show_sidebar && !self.broadcast.open {
                     self.keyboard_to_terminal();
                 }
-                return Task::batch([load, self.update_focus()]);
+                return Task::batch([load, self.restore_files(), self.update_focus()]);
             }
             Message::SlideFrame => {}
             Message::SystemUsage(report) => self.system = report,
@@ -4246,7 +4254,8 @@ impl App {
                 self.term_event_tx_opt = Some(term_event_tx);
 
                 // Spawn first tab
-                return self.update(Message::TabNew);
+                let tab = self.update(Message::TabNew);
+                return Task::batch([tab, self.restore_files()]);
             }
             Message::ToggleContextPage(page) => {
                 let open = if page == ContextPage::About {
@@ -5074,17 +5083,73 @@ impl App {
             .filter(|connection| connection.state == connections::State::Connected)
     }
 
-    /// Opens the files of the server the focused terminal is connected to;
-    /// `None` if there is none or they are already on screen.
+    fn focused_is_local(&self) -> bool {
+        self.pane_model
+            .active()
+            .is_some_and(|tabs| tabs.data::<LocalTerminal>(tabs.active()).is_some())
+    }
+
+    /// Folder the shell of a tab is in.
+    fn tab_folder(&self, tab: u64) -> Option<PathBuf> {
+        let (pane, entity) = self.find_tab(tab)?;
+        let tabs = self.pane_model.panes.get(pane)?;
+        let terminal = tabs.data::<Mutex<Terminal>>(entity)?;
+        terminal.lock().unwrap().working_directory()
+    }
+
+    /// Opens the files of the server the focused terminal is connected to, or
+    /// of this computer; `None` if there are none or the tab has them already.
     fn open_focused_files(&mut self) -> Option<Task<Message>> {
         if self.sessions.raise_focused() {
             self.broadcast.open = false;
             return Some(self.sync_files());
         }
+        if self.focused_is_local() {
+            return self.open_local_files();
+        }
         self.focused_connection()?;
         let pane = self.pane_model.focused();
         let entity = self.pane_model.active()?.active();
         self.open_files_of(pane, entity)
+    }
+
+    /// The side panel came back on Files, which a local terminal can fill.
+    fn restore_files(&mut self) -> Task<Message> {
+        if self.config.panel_shown()
+            && self.sessions.current_view() == sessions::panel::View::Files
+            && self.focused_is_local()
+        {
+            self.open_local_files().unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// The side panel only explained how to open the files: it goes back to
+    /// the sessions, also for the next start.
+    fn leave_files_hint(&mut self) {
+        if self.sessions.current_view() == sessions::panel::View::Files {
+            let view = sessions::panel::View::Sessions;
+            self.sessions.set_view(view);
+            self.save_config("panel_view", |config, handler| {
+                config.set_panel_view(handler, view.key().to_string())
+            });
+        }
+    }
+
+    /// Opens the files of this computer for the focused local terminal;
+    /// `None` if it has them already.
+    fn open_local_files(&mut self) -> Option<Task<Message>> {
+        let entity = self.pane_model.active()?.active();
+        let tab = self.tab_id(self.pane_model.focused(), entity)?;
+        if self.sessions.files_open(tab) {
+            return None;
+        }
+        let folder = self.tab_folder(tab);
+        let list = self.sessions.open_local_files(tab, folder);
+        self.leave_files_hint();
+        let show = self.show_files(tab, sessions::sftp_view::FilesTab::Files);
+        Some(Task::batch([list, self.sync_files(), show]))
     }
 
     /// Opens the file manager of a tab on the server it is connected to.
@@ -5098,10 +5163,7 @@ impl App {
         let connection = tabs.data::<connections::Connection>(entity)?;
         let session = self.sessions.files_to_open(tab, connection)?;
         let request = self.sessions.files_request(tab, &session)?;
-        // The side panel only explained how to get here.
-        if self.sessions.current_view() == sessions::panel::View::Files {
-            self.sessions.set_view(sessions::panel::View::Sessions);
-        }
+        self.leave_files_hint();
         Some(self.handle_panel_request(request))
     }
 
@@ -5912,6 +5974,10 @@ impl App {
                 )
             }
             Request::ShowSftp(tab) => self.show_files(tab, sessions::sftp_view::FilesTab::Files),
+            Request::TerminalFolder(tab) => {
+                let folder = self.tab_folder(tab);
+                self.sessions.go_to_folder(tab, folder)
+            }
             Request::CloseSftp(control) => {
                 self.stop_files(&control);
                 Task::none()

@@ -681,7 +681,7 @@ impl Broadcast {
 
     /// Tabs and window actions of the bottom panel. `files` is the number of
     /// pending transfers when the file manager shares the panel.
-    pub fn header(&self, files: Option<usize>, width: f32) -> Element<'_, Message> {
+    pub fn header(&self, files: Option<Option<usize>>, width: f32) -> Element<'_, Message> {
         let wide = width >= 640.0;
         let tab = |label: String, active: bool, message: Message| -> Element<'_, Message> {
             let text = widget::text::body(label);
@@ -704,7 +704,9 @@ impl Broadcast {
                 false,
                 Message::ShowFiles(FilesTab::Files),
             ));
-            if wide || pending > 0 {
+            if let Some(pending) = pending
+                && (wide || pending > 0)
+            {
                 let label = match (wide, pending) {
                     (true, 0) => fl!("sftp-transfers"),
                     (true, n) => format!("{} ({n})", fl!("sftp-transfers")),

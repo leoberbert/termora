@@ -216,7 +216,7 @@ fn run_blocking(args: &[String], commands: &str) -> Result<String, String> {
 /// Last non-empty line of `sftp`'s stderr: its error message. Silence means
 /// the shared connection went away under it (or that it was cancelled, which
 /// the caller knows).
-fn failure(output: &std::process::Output) -> String {
+pub fn failure(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr)
         .lines()
         .map(str::trim)

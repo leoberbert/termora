@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Remote file browser, docked on the right of the window (or in the side
-//! panel when the window is too narrow).
+//! File browser, docked on the right of the window (or in the side panel when
+//! the window is too narrow). Each tab has its own: of the server it is
+//! connected to, or of this computer (see `local_files`), which has no
+//! connection nor transfers.
 //!
 //! The app opens the control connection (see `connections::sftp`); this view
 //! lists directories and runs file operations over it, each off the UI
@@ -15,7 +17,7 @@ use crate::{
         sftp::{self, Entry},
         ssh::SshTarget,
     },
-    fl, row_actions,
+    fl, local_files, row_actions,
     tree_view::with_menu,
 };
 use cosmic::{
@@ -82,6 +84,12 @@ pub enum SftpMessage {
     /// Download, choosing the local folder first.
     DownloadTo(String),
     Upload,
+    /// Opens a local file in the desktop's program for it.
+    Open(String),
+    Opened(Result<(), String>),
+    CopyPath(String),
+    /// Go to the folder the tab's shell is in.
+    TerminalFolder,
     StartRename(String),
     StartMkdir,
     StartChmod(String),
@@ -154,10 +162,70 @@ pub enum SftpRequest {
     PickUpload,
     /// Pick the local folder for a download.
     PickDownloadDir,
+    /// Show the folder the tab's shell is in.
+    TerminalFolder,
     Hide,
     ToggleMaximize,
     Reconnect,
     Close,
+}
+
+/// Whose files are shown.
+enum Place {
+    Server {
+        target: SshTarget,
+        /// Socket of the control connection.
+        control: PathBuf,
+    },
+    ThisComputer,
+}
+
+/// A change to the files, wherever they are.
+enum Operation {
+    Rename { from: String, to: String },
+    Mkdir(String),
+    Chmod { mode: String, path: String },
+    Delete { path: String, is_dir: bool },
+}
+
+impl Operation {
+    /// As `sftp` commands.
+    fn commands(&self) -> String {
+        match self {
+            // `-l`: the server refuses to replace a file.
+            Self::Rename { from, to } => {
+                format!("rename -l {} {}\n", sftp::quote(from), sftp::quote(to))
+            }
+            Self::Mkdir(path) => format!("mkdir {}\n", sftp::quote(path)),
+            Self::Chmod { mode, path } => format!("chmod {mode} {}\n", sftp::quote(path)),
+            Self::Delete { path, is_dir } => format!(
+                "{} {}\n",
+                if *is_dir { "rmdir" } else { "rm" },
+                sftp::quote(path)
+            ),
+        }
+    }
+
+    async fn run_here(self) -> Result<(), String> {
+        let name = match &self {
+            Self::Rename { to, .. } => to.rsplit('/').next().unwrap_or_default().to_string(),
+            _ => String::new(),
+        };
+        let result = match self {
+            Self::Rename { from, to } => local_files::rename(from, to).await,
+            Self::Mkdir(path) => local_files::mkdir(path).await,
+            Self::Chmod { mode, path } => local_files::chmod(mode, path).await,
+            Self::Delete { path, .. } => local_files::delete(path).await,
+        };
+        result.map(|_| ()).map_err(|e| local_error(e, &name))
+    }
+}
+
+fn local_error(error: local_files::Error, name: &str) -> String {
+    match error {
+        local_files::Error::Taken => fl!("sftp-name-exists", name = name),
+        local_files::Error::Command(text) => text,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -277,8 +345,7 @@ pub struct SftpView {
     notice: Option<String>,
     /// Partial uploads being removed.
     cleanups: usize,
-    target: SshTarget,
-    control: PathBuf,
+    place: Place,
     ready: bool,
     error: Option<String>,
     cwd: String,
@@ -348,6 +415,22 @@ fn transfer_error(error: String, upload: bool) -> String {
 
 impl SftpView {
     pub fn new(session_id: String, name: String, target: SshTarget, control: PathBuf) -> Self {
+        Self::of(session_id, name, Place::Server { target, control })
+    }
+
+    /// The files of this computer, starting in `dir` or, if it is gone, in
+    /// the home folder. [`Self::connected`] lists it.
+    pub fn local(dir: Option<PathBuf>) -> Self {
+        let mut view = Self::of(
+            String::new(),
+            fl!("files-this-computer"),
+            Place::ThisComputer,
+        );
+        view.resume = dir.and_then(|dir| dir.into_os_string().into_string().ok());
+        view
+    }
+
+    fn of(session_id: String, name: String, place: Place) -> Self {
         static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -371,8 +454,7 @@ impl SftpView {
             resume: None,
             notice: None,
             cleanups: 0,
-            target,
-            control,
+            place,
             ready: false,
             error: None,
             cwd: String::new(),
@@ -386,8 +468,21 @@ impl SftpView {
         }
     }
 
-    fn args(&self) -> Vec<String> {
-        sftp::batch_args(&self.target, &self.control)
+    /// Arguments of an `sftp` run; `None` without a server.
+    fn args(&self) -> Option<Vec<String>> {
+        match &self.place {
+            Place::Server { target, control } => Some(sftp::batch_args(target, control)),
+            Place::ThisComputer => None,
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self.place, Place::ThisComputer)
+    }
+
+    /// Where the server is, to be read.
+    fn address(&self) -> Option<String> {
+        self.target().map(SshTarget::display)
     }
 
     /// The control connection is up: list the remote home directory.
@@ -425,7 +520,7 @@ impl SftpView {
     /// the same server can be tried again.
     pub fn replace(&mut self, old: Self) {
         self.next_transfer = old.next_transfer;
-        if old.session_id != self.session_id || old.target != self.target {
+        if old.session_id != self.session_id || old.target() != self.target() {
             return;
         }
         // The same folder again: an upload must not end up somewhere else
@@ -446,24 +541,57 @@ impl SftpView {
     }
 
     /// Socket of the connection this view uses.
-    pub fn control(&self) -> &std::path::Path {
-        &self.control
+    pub fn control(&self) -> Option<&std::path::Path> {
+        match &self.place {
+            Place::Server { control, .. } => Some(control),
+            Place::ThisComputer => None,
+        }
+    }
+
+    /// Goes to a folder, as when its breadcrumb is clicked.
+    pub fn go(&mut self, path: String) -> Task<cosmic::Action<Message>> {
+        self.editing_path = false;
+        self.tab = FilesTab::Files;
+        self.list(Some(path))
+    }
+
+    /// A typed path: from the folder shown unless absolute, `~` for home.
+    fn typed_path(&self) -> Option<String> {
+        let path = self.path_input.trim();
+        if !self.is_local() {
+            return Some(path.to_string());
+        }
+        let home = || std::env::home_dir().map(|h| h.to_string_lossy().into_owned());
+        match path.strip_prefix('~') {
+            Some("") => None,
+            Some(rest) if rest.starts_with('/') => home().map(|home| home + rest),
+            _ if path.is_empty() || path.starts_with('/') => Some(path.to_string()),
+            _ => Some(sftp::join(&self.cwd, path)),
+        }
     }
 
     fn list(&mut self, path: Option<String>) -> Task<cosmic::Action<Message>> {
-        if path.as_deref().is_some_and(|p| !sftp::is_line(p)) {
+        let args = self.args();
+        if args.is_some() && path.as_deref().is_some_and(|p| !sftp::is_line(p)) {
             self.error = Some(fl!("sftp-invalid-name"));
             return Task::none();
         }
         self.busy = true;
         self.listing += 1;
         let (epoch, listing) = (self.epoch, self.listing);
+        let Some(args) = args else {
+            let work = local_files::list(path);
+            return cosmic::task::future(async move {
+                let result = work.await.map_err(|e| local_error(e, ""));
+                to_app(epoch, SftpMessage::Listed(listing, result))
+            });
+        };
         let mut commands = String::new();
         if let Some(path) = path {
             commands.push_str(&format!("cd {}\n", sftp::quote(&path)));
         }
         commands.push_str("pwd\nls -la\n");
-        let work = sftp::run(self.args(), commands);
+        let work = sftp::run(args, commands);
         cosmic::task::future(async move {
             let result = work.await.map(|out| {
                 let cwd = out
@@ -477,10 +605,15 @@ impl SftpView {
         })
     }
 
-    fn operation(&mut self, commands: String) -> Task<cosmic::Action<Message>> {
+    fn operation(&mut self, operation: Operation) -> Task<cosmic::Action<Message>> {
         self.busy = true;
         let epoch = self.epoch;
-        let work = sftp::run(self.args(), commands);
+        let Some(args) = self.args() else {
+            return cosmic::task::future(async move {
+                to_app(epoch, SftpMessage::OpDone(operation.run_here().await))
+            });
+        };
+        let work = sftp::run(args, operation.commands());
         cosmic::task::future(
             async move { to_app(epoch, SftpMessage::OpDone(work.await.map(|_| ()))) },
         )
@@ -619,8 +752,10 @@ impl SftpView {
         if !self.ready {
             return Task::none();
         }
+        let Some(args) = self.args() else {
+            return Task::none();
+        };
         let mut tasks = Vec::new();
-        let args = self.args();
         let epoch = self.epoch;
         let mut running = self.elsewhere + self.running_transfers();
         for row in &mut self.transfers {
@@ -708,8 +843,13 @@ impl SftpView {
         });
     }
 
+    /// This computer has no transfers to show.
     pub fn show_tab(&mut self, tab: FilesTab) {
-        self.tab = tab;
+        self.tab = if self.is_local() {
+            FilesTab::Files
+        } else {
+            tab
+        };
     }
 
     pub fn set_production(&mut self, production: bool) {
@@ -751,8 +891,11 @@ impl SftpView {
         self.pending_upload = None;
     }
 
-    pub fn target(&self) -> &SshTarget {
-        &self.target
+    pub fn target(&self) -> Option<&SshTarget> {
+        match &self.place {
+            Place::Server { target, .. } => Some(target),
+            Place::ThisComputer => None,
+        }
     }
 
     pub fn epoch(&self) -> u64 {
@@ -953,7 +1096,7 @@ impl SftpView {
                         self.error = self.notice.take();
                     }
                     // Why the connection ended is told by `failed`.
-                    Err(error) if sftp::connection_lost(&error) => {
+                    Err(error) if !self.is_local() && sftp::connection_lost(&error) => {
                         self.error = Some(fl!("sftp-connection-lost"));
                     }
                     // The folder is gone: start over, telling why.
@@ -971,8 +1114,8 @@ impl SftpView {
             }
             SftpMessage::PathSubmit => {
                 self.editing_path = false;
-                let path = self.path_input.trim().to_string();
-                self.list(Some(path))
+                let path = self.typed_path();
+                self.list(path)
             }
             SftpMessage::Up => {
                 let parent = sftp::parent(&self.cwd);
@@ -1010,7 +1153,12 @@ impl SftpView {
                 self.selected = Some(name.clone());
                 if double {
                     self.last_click = None;
-                    return (self.download_default(&name), None);
+                    let task = if self.is_local() {
+                        self.open(&name)
+                    } else {
+                        self.download_default(&name)
+                    };
+                    return (task, None);
                 }
                 self.last_click = Some((name, now));
                 Task::none()
@@ -1042,12 +1190,22 @@ impl SftpView {
                 Task::none()
             }
             SftpMessage::ShowTab(tab) => {
-                self.tab = tab;
+                self.show_tab(tab);
                 Task::none()
             }
-            SftpMessage::Go(path) => {
-                self.editing_path = false;
-                self.list(Some(path))
+            SftpMessage::Go(path) => self.go(path),
+            SftpMessage::Open(name) => self.open(&name),
+            SftpMessage::Opened(result) => {
+                if let Err(error) = result {
+                    self.error = Some(error);
+                }
+                Task::none()
+            }
+            SftpMessage::CopyPath(name) => {
+                cosmic::iced::clipboard::write(sftp::join(&self.cwd, &name))
+            }
+            SftpMessage::TerminalFolder => {
+                return (Task::none(), Some(SftpRequest::TerminalFolder));
             }
             SftpMessage::Upload => {
                 self.pending_upload = Some(self.cwd.clone());
@@ -1079,7 +1237,10 @@ impl SftpView {
                 widget::text_input::focus(widget::Id::new(FORM_ID))
             }
             SftpMessage::AskDelete(name) => {
-                let is_dir = self.entry(&name).is_some_and(|e| e.is_dir);
+                // Of a link to a folder, only the link goes.
+                let is_dir = self
+                    .entry(&name)
+                    .is_some_and(|e| e.is_dir && !e.mode.starts_with('l'));
                 self.selected = Some(name.clone());
                 self.mode = Mode::Delete {
                     dir: self.cwd.clone(),
@@ -1098,24 +1259,26 @@ impl SftpView {
                 Task::none()
             }
             SftpMessage::Confirm => {
-                let commands = match &self.mode {
+                let operation = match &self.mode {
                     Mode::Rename { dir, name, input } => {
                         let input = input.trim();
                         if input.is_empty() || input.contains('/') || !sftp::is_line(input) {
                             self.error = Some(fl!("sftp-invalid-name"));
                             return (Task::none(), None);
                         }
-                        // The listing may be old: `-l` below makes the server
-                        // refuse too.
-                        if input != name && *dir == self.cwd && self.entry(input).is_some() {
+                        if input == name {
+                            self.mode = Mode::Browse;
+                            return (Task::none(), None);
+                        }
+                        // The listing may be old: the operation refuses too.
+                        if *dir == self.cwd && self.entry(input).is_some() {
                             self.error = Some(fl!("sftp-name-exists", name = input));
                             return (Task::none(), None);
                         }
-                        format!(
-                            "rename -l {} {}\n",
-                            sftp::quote(&sftp::join(dir, name)),
-                            sftp::quote(&sftp::join(dir, input))
-                        )
+                        Operation::Rename {
+                            from: sftp::join(dir, name),
+                            to: sftp::join(dir, input),
+                        }
                     }
                     Mode::Mkdir { dir, input } => {
                         let input = input.trim();
@@ -1123,7 +1286,7 @@ impl SftpView {
                             self.error = Some(fl!("sftp-invalid-name"));
                             return (Task::none(), None);
                         }
-                        format!("mkdir {}\n", sftp::quote(&sftp::join(dir, input)))
+                        Operation::Mkdir(sftp::join(dir, input))
                     }
                     Mode::Chmod { dir, name, input } => {
                         let input = input.trim();
@@ -1133,13 +1296,15 @@ impl SftpView {
                             self.error = Some(fl!("sftp-invalid-mode"));
                             return (Task::none(), None);
                         }
-                        format!("chmod {input} {}\n", sftp::quote(&sftp::join(dir, name)))
+                        Operation::Chmod {
+                            mode: input.to_string(),
+                            path: sftp::join(dir, name),
+                        }
                     }
-                    Mode::Delete { dir, name, is_dir } => format!(
-                        "{} {}\n",
-                        if *is_dir { "rmdir" } else { "rm" },
-                        sftp::quote(&sftp::join(dir, name))
-                    ),
+                    Mode::Delete { dir, name, is_dir } => Operation::Delete {
+                        path: sftp::join(dir, name),
+                        is_dir: *is_dir,
+                    },
                     Mode::Disconnect => {
                         self.mode = Mode::Browse;
                         self.stop_all();
@@ -1149,7 +1314,7 @@ impl SftpView {
                     Mode::Browse => return (Task::none(), None),
                 };
                 self.mode = Mode::Browse;
-                self.operation(commands)
+                self.operation(operation)
             }
             SftpMessage::CancelMode => {
                 self.mode = Mode::Browse;
@@ -1157,9 +1322,8 @@ impl SftpView {
             }
             SftpMessage::OpDone(result) => {
                 self.busy = false;
-                if let Err(error) = result {
-                    self.error = Some(error);
-                }
+                // Listing again clears the error: it is told after that.
+                self.notice = result.err();
                 let cwd = self.cwd.clone();
                 self.list(Some(cwd))
             }
@@ -1194,10 +1358,10 @@ impl SftpView {
                     }
                 }
                 let next = self.pump();
-                if let Some(commands) = cleanup {
+                if let Some((commands, args)) = cleanup.zip(self.args()) {
                     self.cleanups += 1;
                     let epoch = self.epoch;
-                    let work = sftp::run(self.args(), commands);
+                    let work = sftp::run(args, commands);
                     let done = cosmic::task::future(async move {
                         let result = work.await.map(|_| ());
                         to_app(epoch, SftpMessage::CleanedUp(id, result))
@@ -1296,6 +1460,64 @@ impl SftpView {
         (task, None)
     }
 
+    fn open(&self, name: &str) -> Task<cosmic::Action<Message>> {
+        let epoch = self.epoch;
+        let work = local_files::open(sftp::join(&self.cwd, name));
+        cosmic::task::future(async move {
+            let result = work.await.map(|_| ()).map_err(|e| local_error(e, ""));
+            to_app(epoch, SftpMessage::Opened(result))
+        })
+    }
+
+    fn title(&self) -> String {
+        if self.is_local() {
+            fl!("files-local")
+        } else {
+            fl!("sftp-remote-files")
+        }
+    }
+
+    fn place_icon(&self) -> &'static str {
+        if self.is_local() {
+            "system-computer-symbolic"
+        } else {
+            "network-server-symbolic"
+        }
+    }
+
+    fn hide_tooltip(&self) -> String {
+        if self.is_local() {
+            fl!("files-hide")
+        } else {
+            fl!("sftp-hide")
+        }
+    }
+
+    fn close_tooltip(&self) -> String {
+        if self.is_local() {
+            fl!("files-close")
+        } else {
+            fl!("sftp-disconnect-tooltip")
+        }
+    }
+
+    /// Upload to a server; here, the way back to the shell's folder.
+    fn upload_button<'a>(&self) -> Element<'a, SftpMessage> {
+        if self.is_local() {
+            icon_button(
+                "utilities-terminal-symbolic",
+                fl!("files-terminal-folder"),
+                SftpMessage::TerminalFolder,
+            )
+        } else {
+            icon_button(
+                "document-send-symbolic",
+                fl!("sftp-upload"),
+                SftpMessage::Upload,
+            )
+        }
+    }
+
     /// `width`: room the browser gets, to shorten long names in the middle
     /// (the extension stays visible).
     pub fn view<'a>(
@@ -1309,13 +1531,13 @@ impl SftpView {
         let mut column = widget::column::with_capacity(8).spacing(spacing.space_xs);
 
         column = column.push(
-            widget::text::caption_heading(fl!("sftp-remote-files").to_uppercase())
+            widget::text::caption_heading(self.title().to_uppercase())
                 .class(cosmic::theme::Text::Color(muted)),
         );
         // Who the operations go to, always visible.
         let mut identity = widget::row::with_capacity(5)
             .push(
-                crate::icon_cache::from_name("network-server-symbolic")
+                crate::icon_cache::from_name(self.place_icon())
                     .size(16)
                     .icon()
                     .opacity(0.7),
@@ -1343,13 +1565,13 @@ impl SftpView {
         if docked {
             identity = identity.push(icon_button(
                 "go-next-symbolic",
-                fl!("sftp-hide"),
+                self.hide_tooltip(),
                 SftpMessage::Hide,
             ));
         }
         identity = identity.push(icon_button(
             "window-close-symbolic",
-            fl!("sftp-disconnect-tooltip"),
+            self.close_tooltip(),
             SftpMessage::Close,
         ));
         // While connected, an error belongs to an operation (shown in the
@@ -1359,16 +1581,16 @@ impl SftpView {
             (false, Some(_)) => (fl!("sftp-state-error"), crate::design::error_text()),
             (false, None) => (fl!("sftp-connecting"), crate::design::warning_text()),
         };
-        column = column.push(identity).push(
-            widget::row::with_capacity(3)
-                .push(widget::text::caption(state).class(cosmic::theme::Text::Color(color)))
-                .push(widget::text::caption("·").class(cosmic::theme::Text::Color(muted)))
-                .push(
-                    widget::text::caption(self.target.display())
-                        .class(cosmic::theme::Text::Color(muted)),
-                )
-                .spacing(6),
-        );
+        column = column.push(identity);
+        if let Some(address) = self.address() {
+            column = column.push(
+                widget::row::with_capacity(3)
+                    .push(widget::text::caption(state).class(cosmic::theme::Text::Color(color)))
+                    .push(widget::text::caption("·").class(cosmic::theme::Text::Color(muted)))
+                    .push(widget::text::caption(address).class(cosmic::theme::Text::Color(muted)))
+                    .spacing(6),
+            );
+        }
         if let Some(banner) = self.error_banner() {
             column = column.push(banner);
         }
@@ -1435,11 +1657,7 @@ impl SftpView {
                     fl!("sftp-mkdir"),
                     SftpMessage::StartMkdir,
                 ))
-                .push(icon_button(
-                    "document-send-symbolic",
-                    fl!("sftp-upload"),
-                    SftpMessage::Upload,
-                ))
+                .push(self.upload_button())
                 .push(widget::Space::new().width(Length::Fill).height(1))
                 // No hidden-files icon in the system theme: the dotfile
                 // glob reads as one, highlighted while on.
@@ -1528,7 +1746,7 @@ impl SftpView {
         let wide = width >= 900.0;
         let medium = width >= 640.0;
         let files_label = if medium {
-            fl!("sftp-remote-files")
+            self.title()
         } else {
             fl!("files-title")
         };
@@ -1552,7 +1770,7 @@ impl SftpView {
         let mut identity = widget::row::with_capacity(6)
             .push(widget::Space::new().width(Length::Fill).height(1))
             .push(
-                crate::icon_cache::from_name("network-server-symbolic")
+                crate::icon_cache::from_name(self.place_icon())
                     .size(16)
                     .icon()
                     .opacity(0.7),
@@ -1569,6 +1787,7 @@ impl SftpView {
             );
         }
         identity = identity.push(widget::text::heading(self.name.clone()));
+        let address = self.address();
         let state_view: Element<'a, SftpMessage> = if medium {
             widget::text::caption(state.clone())
                 .class(cosmic::theme::Text::Color(color))
@@ -1583,16 +1802,16 @@ impl SftpView {
             .class(cosmic::theme::Text::Color(color))
             .into()
         };
-        identity = identity.push(widget::tooltip(
-            state_view,
-            widget::text::caption(format!("{state} · {}", self.target.display())),
-            widget::tooltip::Position::Top,
-        ));
-        if wide {
-            identity = identity.push(
-                widget::text::caption(self.target.display())
-                    .class(cosmic::theme::Text::Color(muted)),
-            );
+        if let Some(address) = address {
+            identity = identity.push(widget::tooltip(
+                state_view,
+                widget::text::caption(format!("{state} · {address}")),
+                widget::tooltip::Position::Top,
+            ));
+            if wide {
+                identity = identity
+                    .push(widget::text::caption(address).class(cosmic::theme::Text::Color(muted)));
+            }
         }
         let broadcast: Element<'a, SftpMessage> = if medium {
             widget::button::custom(widget::text::body(fl!("broadcast-title")))
@@ -1607,9 +1826,11 @@ impl SftpView {
                 SftpMessage::ShowBroadcast,
             )
         };
-        let header = widget::row::with_capacity(7)
-            .push(tab(files_label, FilesTab::Files))
-            .push(tab(transfers_label, FilesTab::Transfers))
+        let mut header = widget::row::with_capacity(7).push(tab(files_label, FilesTab::Files));
+        if !self.is_local() {
+            header = header.push(tab(transfers_label, FilesTab::Transfers));
+        }
+        let header = header
             .push(broadcast)
             .push(widget::container(identity).width(Length::Fill).clip(true))
             .push(icon_button(
@@ -1627,12 +1848,12 @@ impl SftpView {
             ))
             .push(icon_button(
                 "go-down-symbolic",
-                fl!("sftp-hide"),
+                self.hide_tooltip(),
                 SftpMessage::Hide,
             ))
             .push(icon_button(
                 "window-close-symbolic",
-                fl!("sftp-disconnect-tooltip"),
+                self.close_tooltip(),
                 SftpMessage::Close,
             ))
             .spacing(8)
@@ -2016,11 +2237,7 @@ impl SftpView {
                 fl!("sftp-mkdir"),
                 SftpMessage::StartMkdir,
             ))
-            .push(icon_button(
-                "document-send-symbolic",
-                fl!("sftp-upload"),
-                SftpMessage::Upload,
-            ))
+            .push(self.upload_button())
             .push(path)
             .push(icon_button(
                 "edit-symbolic",
@@ -2130,7 +2347,23 @@ impl SftpView {
         // Transfers first, then changes, then the destructive one apart.
         let name = entry.name.clone();
         let mut menu: Vec<Option<(&'static str, String, SftpMessage)>> = Vec::with_capacity(7);
-        if !entry.is_dir {
+        if self.is_local() {
+            menu.push(Some((
+                "folder-open-symbolic",
+                fl!("files-open"),
+                if entry.is_dir {
+                    SftpMessage::Enter(name.clone())
+                } else {
+                    SftpMessage::Open(name.clone())
+                },
+            )));
+            menu.push(Some((
+                "edit-copy-symbolic",
+                fl!("files-copy-path"),
+                SftpMessage::CopyPath(name.clone()),
+            )));
+            menu.push(None);
+        } else if !entry.is_dir {
             menu.push(Some((
                 "folder-download-symbolic",
                 fl!("sftp-download"),
@@ -2405,10 +2638,21 @@ impl SftpView {
                 .class(cosmic::theme::Container::custom(crate::design::badge_style)),
             );
         }
-        server = server.push(
-            widget::text::caption(self.target.display())
-                .class(cosmic::theme::Text::Color(crate::design::secondary_text())),
-        );
+        if let Some(address) = self.address() {
+            server = server.push(
+                widget::text::caption(address)
+                    .class(cosmic::theme::Text::Color(crate::design::secondary_text())),
+            );
+        }
+        let (title, note) = match (self.is_local(), *is_dir) {
+            (true, true) => (fl!("files-delete-dir-title"), fl!("files-delete-dir-note")),
+            (true, false) => (
+                fl!("files-delete-file-title"),
+                fl!("files-delete-file-note"),
+            ),
+            (false, true) => (fl!("sftp-delete-dir-title"), fl!("sftp-delete-dir-note")),
+            (false, false) => (fl!("sftp-delete-file-title"), fl!("sftp-delete-file-note")),
+        };
         let control = widget::column::with_capacity(3)
             .push(server)
             .push(
@@ -2417,19 +2661,11 @@ impl SftpView {
                     .width(Length::Fill)
                     .class(cosmic::theme::Container::Card),
             )
-            .push(widget::text::body(if *is_dir {
-                fl!("sftp-delete-dir-note")
-            } else {
-                fl!("sftp-delete-file-note")
-            }))
+            .push(widget::text::body(note))
             .spacing(10);
         Some(
             widget::dialog()
-                .title(if *is_dir {
-                    fl!("sftp-delete-dir-title")
-                } else {
-                    fl!("sftp-delete-file-title")
-                })
+                .title(title)
                 .control(control)
                 .secondary_action(
                     widget::button::standard(fl!("cancel")).on_press(SftpMessage::CancelMode),
@@ -2592,6 +2828,43 @@ mod tests {
             modified: String::new(),
             modified_key: 0,
         }
+    }
+
+    #[test]
+    fn local_files_need_no_connection_and_have_no_transfers() {
+        let mut v = SftpView::local(Some("/srv".into()));
+        assert!(v.is_local() && v.control().is_none() && v.target().is_none());
+        let _ = v.connected();
+        assert!(v.ready && v.busy);
+        v.show_tab(FilesTab::Transfers);
+        assert_eq!(v.tab, FilesTab::Files);
+        assert!(v.close(), "nothing to wait for");
+    }
+
+    #[test]
+    fn typed_paths_start_from_the_folder_shown() {
+        let mut v = SftpView::local(None);
+        v.cwd = "/srv".into();
+        let mut typed = |text: &str| {
+            v.path_input = text.into();
+            v.typed_path()
+        };
+        assert_eq!(typed("app").as_deref(), Some("/srv/app"));
+        assert_eq!(typed(" /etc ").as_deref(), Some("/etc"));
+        assert_eq!(typed("~"), None);
+        assert!(typed("~/x").unwrap().ends_with("/x"));
+        assert_eq!(typed("~x").as_deref(), Some("/srv/~x"));
+    }
+
+    #[test]
+    fn of_a_link_to_a_folder_only_the_link_is_deleted() {
+        let mut v = SftpView::local(None);
+        let mut link = file("atalho");
+        link.is_dir = true;
+        link.mode = "lrwxrwxrwx".into();
+        v.entries = vec![link];
+        let _ = v.update(SftpMessage::AskDelete("atalho".into()));
+        assert!(matches!(v.mode, Mode::Delete { is_dir: false, .. }));
     }
 
     #[test]
