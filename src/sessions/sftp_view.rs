@@ -343,6 +343,8 @@ pub struct SftpView {
     resume: Option<String>,
     /// Shown with the next listing.
     notice: Option<String>,
+    /// Folder the local terminal was last seen in.
+    terminal_dir: Option<String>,
     /// Partial uploads being removed.
     cleanups: usize,
     place: Place,
@@ -427,6 +429,7 @@ impl SftpView {
             Place::ThisComputer,
         );
         view.resume = dir.and_then(|dir| dir.into_os_string().into_string().ok());
+        view.terminal_dir.clone_from(&view.resume);
         view
     }
 
@@ -453,6 +456,7 @@ impl SftpView {
             closing: false,
             resume: None,
             notice: None,
+            terminal_dir: None,
             cleanups: 0,
             place,
             ready: false,
@@ -553,6 +557,17 @@ impl SftpView {
         self.editing_path = false;
         self.tab = FilesTab::Files;
         self.list(Some(path))
+    }
+
+    /// The terminal is in this folder; the files go along when it changes, not
+    /// before: the user may be looking at others. A form that is open keeps
+    /// the folder it was opened for, and a path being typed stays.
+    pub fn follow(&mut self, path: &str) -> Task<cosmic::Action<Message>> {
+        if !self.is_local() || self.terminal_dir.as_deref() == Some(path) {
+            return Task::none();
+        }
+        self.terminal_dir = Some(path.to_string());
+        self.list(Some(path.to_string()))
     }
 
     /// A typed path: from the folder shown unless absolute, `~` for home.
@@ -2839,6 +2854,21 @@ mod tests {
         v.show_tab(FilesTab::Transfers);
         assert_eq!(v.tab, FilesTab::Files);
         assert!(v.close(), "nothing to wait for");
+    }
+
+    #[test]
+    fn local_files_go_along_only_when_the_terminal_moves() {
+        let mut v = SftpView::local(Some("/srv".into()));
+        let _ = v.connected();
+        let first = v.listing;
+        // The user is elsewhere and the terminal only printed something.
+        v.cwd = "/etc".into();
+        let _ = v.follow("/srv");
+        assert_eq!(v.listing, first);
+        let _ = v.follow("/tmp");
+        assert_eq!(v.listing, first + 1);
+        let _ = v.follow("/tmp");
+        assert_eq!(v.listing, first + 1);
     }
 
     #[test]

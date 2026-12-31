@@ -1,7 +1,7 @@
 # Changelog
 ## Não publicado
 
-- O gerenciador de arquivos também funciona em terminais locais. O botão Arquivos (ou `Ctrl+Shift+E`) abre os arquivos deste computador na pasta em que o terminal está. Dá para navegar, filtrar, ordenar, criar pasta, renomear, mudar permissões, excluir, copiar o caminho e abrir um arquivo no programa padrão com dois cliques. Um botão volta à pasta atual do terminal.
+- O gerenciador de arquivos também funciona em terminais locais. O botão Arquivos (ou `Ctrl+Shift+E`) abre os arquivos deste computador na pasta em que o terminal está. Dá para navegar, filtrar, ordenar, criar pasta, renomear, mudar permissões, excluir, copiar o caminho e abrir um arquivo no programa padrão com dois cliques. A lista acompanha o `cd` do terminal (exceto no Flatpak), e um botão volta à pasta dele depois de navegar por outras.
 - Corrigido: com o gerenciador de arquivos à direita, ele sumia quando a janela ficava estreita demais. Agora passa para o painel lateral.
 - Corrigido: no gerenciador de arquivos, o erro de uma operação recusada (por exemplo, excluir uma pasta com arquivos) sumia assim que a lista era atualizada.
 

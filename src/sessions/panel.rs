@@ -1208,6 +1208,19 @@ impl SessionsPanel {
         }
     }
 
+    /// Tells the files of a local terminal the folder its shell is in: they
+    /// go along when it changes.
+    pub fn follow_terminal(
+        &mut self,
+        tab: u64,
+        dir: &std::path::Path,
+    ) -> Task<cosmic::Action<Message>> {
+        match (self.files.get_mut(&tab), dir.to_str()) {
+            (Some(files), Some(path)) => files.view.follow(path),
+            _ => Task::none(),
+        }
+    }
+
     /// The focused tab changed, or what the panes show. Its file manager comes
     /// to the front; without one, a tab still on screen in another pane keeps
     /// its own there, so that a split does not make it come and go.

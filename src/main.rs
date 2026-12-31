@@ -6508,26 +6508,32 @@ impl App {
         }
     }
 
-    /// Renames the tabs whose shells went to another directory. Read from the
-    /// system, so it works with any shell and prompt.
+    /// Renames the tabs whose shells went to another directory, and takes
+    /// their files there. Read from the system, so it works with any shell and
+    /// prompt.
     fn check_directories(&mut self) -> Task<Message> {
         let mut moved = Vec::new();
+        let mut tasks = Vec::new();
         for (pane, tabs) in self.pane_model.panes.iter() {
             for entity in tabs.iter() {
                 let now = shell_directory(tabs, entity);
+                // Not only if moved: a shell title may have renamed the tab.
+                if let (Some(tab), Some(folder)) = (tabs.data::<TabId>(entity), &now) {
+                    tasks.push(self.sessions.follow_terminal(tab.0, folder));
+                }
                 if now.is_some() && now.as_ref() != tabs.data(entity).map(|d: &ShellDirectory| &d.0)
                 {
                     moved.push((*pane, entity));
                 }
             }
         }
-        if moved.is_empty() {
-            return Task::none();
+        if !moved.is_empty() {
+            for (pane, entity) in moved {
+                self.name_tab(pane, entity);
+            }
+            tasks.push(self.show_title(self.pane_model.focused()));
         }
-        for (pane, entity) in moved {
-            self.name_tab(pane, entity);
-        }
-        self.show_title(self.pane_model.focused())
+        Task::batch(tasks)
     }
 
     /// The log slot of a tab of the focused pane.
