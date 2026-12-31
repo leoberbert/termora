@@ -455,3 +455,17 @@ Uma execução por linha, janela recém-aberta. As duas primeiras são da candid
 | Os mesmos, opção desligada | 45–48 MiB | não medida |
 
 Janela pronta, lote PTY e tempo de encerramento não foram medidos de novo.
+
+## Gerenciador local e pacote da 1.1.0 (2026-12-31)
+
+Pacotes Arch da 1.0.0 e da 1.1.0 no niri (Wayland, RTX 3060), perfil vazio, 5 execuções alternadas depois de uma de aquecimento. Mediana (mínimo a máximo).
+
+| Medida | 1.0.0 | 1.1.0 |
+|---|---:|---:|
+| Janela pronta | 556 ms (535–625) | 585 ms (544–615) |
+| RSS em repouso | 237 MiB | 237 MiB |
+| CPU em repouso, 8 s | 0,0 % | 0,1 % |
+| Lote PTY, 400 mil linhas | 1295 ms (1271–1341) | 1288 ms (1233–1297) |
+| Encerramento | 157 ms (146–314) | 162 ms (146–173) |
+
+As faixas se sobrepõem: sem diferença além da variação entre execuções. O gerenciador de arquivos ficou fechado. Acompanhar o `cd` usa a leitura de pasta que já existia para o nome da aba.

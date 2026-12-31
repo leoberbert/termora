@@ -272,3 +272,18 @@ Em contêineres limpos, X11 (Xvfb), sem placa de vídeo: instalar só com as dep
 | Portátil x86_64 | Ubuntu 24.04, Debian 13, Fedora 45 | OK com as bibliotecas do `.deb`; sem `libXi` não abre |
 
 Corrigido nesta rodada: no X11, com a placa de vídeo desligada, o aplicativo fechava ao abrir (ver [upstream](../UPSTREAM.md)). Não testados: `.deb` e `.rpm` em Wayland, vídeo Intel e AMD, portátil aarch64.
+
+## Pacotes da 1.1.0 (31/12/2026)
+
+Pacotes gerados pelo workflow Release, sem publicar. Gerenciador de arquivos local no Flatpak instalado, no niri (Wayland, NVIDIA), com perfil, D-Bus e servidor de teste:
+
+| Teste | Resultado |
+|---|---|
+| Listar `/tmp` e `/etc` do sistema, não do sandbox | OK |
+| Criar, renomear, permissões, excluir arquivo e pasta vazia | OK |
+| Renomear para um nome existente, excluir pasta com arquivos | Recusados, com o motivo na tela |
+| Abrir pelo menu e com dois cliques | OK, caminho certo entregue ao `xdg-open` do sistema (substituído no teste) |
+| Ir para a pasta do terminal | OK; no Flatpak a lista não acompanha o `cd` |
+| Iniciar com a área Arquivos salva; alternar com uma aba SSH; 800×600 | OK |
+
+O `.deb` instala, responde `--version` e é removido em Debian 13, Ubuntu 24.04 e 26.04; o `.rpm`, em Fedora 45 (não instala no 44, que tem glibc mais antiga). Não testados nesta versão: interface dos pacotes `.deb`, `.rpm` e portátil.
